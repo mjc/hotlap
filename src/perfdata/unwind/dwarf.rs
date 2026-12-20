@@ -125,7 +125,7 @@ impl Registers<17> {
         ];
         let mut caller = Self::empty();
         for (number, register) in order.into_iter().enumerate() {
-            caller.set(number, Some(regs.get(register)));
+            caller.set(number, regs.get(register));
         }
         caller.pc = regs.ip();
         caller

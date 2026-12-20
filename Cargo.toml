@@ -22,8 +22,7 @@ addr2line = { version = "0.26.1", path = "vendor/addr2line" }
 blake3 = "1"
 cargo_metadata = "0.23"
 clap = { version = "4", features = ["derive"] }
-framehop = "0.16.0"
-framehop-object = "0.2.0"
+framehop = "0.17.3"
 gimli = "0.34.0"
 hashbrown = "0.17.1"
 inferno = { version = "0.12.7", path = "vendor/inferno" }
