@@ -1266,10 +1266,28 @@ async fn connect_client(
                                 (Ok(local), Ok(peer)) => Some((local, peer)),
                                 _ => None,
                             };
-                            verify_tcp_connection_owned_by_group(&endpoint_for_conn, tuple, pgid)
-                                .map_err(|msg| {
-                                std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
-                            })?;
+                            // Right after TCP connect(), the server may not have returned from
+                            // accept() yet (inode 0 on Linux or no fd in lsof on macOS). Retry
+                            // briefly while staying strictly fail-closed.
+                            let verify_deadline = Instant::now() + Duration::from_millis(150);
+                            loop {
+                                match verify_tcp_connection_owned_by_group(
+                                    &endpoint_for_conn,
+                                    tuple,
+                                    pgid,
+                                ) {
+                                    Ok(()) => break,
+                                    Err(msg) if Instant::now() >= verify_deadline => {
+                                        return Err(std::io::Error::new(
+                                            std::io::ErrorKind::PermissionDenied,
+                                            msg,
+                                        ));
+                                    }
+                                    Err(_) => {
+                                        tokio::time::sleep(Duration::from_millis(15)).await;
+                                    }
+                                }
+                            }
                         }
                         Ok::<_, std::io::Error>(TokioIo::new(stream))
                     }
