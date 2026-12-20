@@ -710,6 +710,16 @@ fn block_on_root_task_excludes_unreliable_scheduled_time_from_ranking() {
     assert!(text.contains("(includes idle; no task waker)"));
     // Duplicate `at <location>` must not appear for unnamed block_on task.
     assert_eq!(text.matches("src/main.rs:36:13").count(), 1);
+
+    let busy_folded = summary.folded_busy_stacks();
+    assert!(
+        busy_folded.contains("tokio;completed;src/main.rs:45:18;blocking_poll_task 1017479916")
+    );
+    assert!(busy_folded.contains("tokio;idle;src/main.rs:36:13 162916"));
+    let sched_folded = summary.folded_scheduled_stacks();
+    assert!(sched_folded.contains("blocking_poll_task 84707"));
+    // Unreliable block_on scheduled_ns must be excluded from the scheduled flamegraph lane.
+    assert!(!sched_folded.contains("src/main.rs:36:13"));
 }
 
 #[test]

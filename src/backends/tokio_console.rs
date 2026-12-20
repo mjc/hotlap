@@ -868,6 +868,7 @@ fn write_capture_result(
         build_capture_completion(launching, outcome, zero_updates, child_exit_status);
     let mut artifacts = layout.standard_manifest_artifacts();
     artifacts.push(raw_path.to_path_buf());
+    write_task_flamegraph_artifacts(request, &layout, &summary, &mut artifacts)?;
     let mut diagnostics = vec![
         format!("tokio-console endpoint: {}", endpoint.uri()),
         format!("scope: {ASYNC_TASKS_SCOPE} ({ASYNC_TASKS_SCOPE_NOTE})"),
@@ -909,6 +910,64 @@ fn write_capture_result(
         manifest,
         completion,
     })
+}
+
+fn write_task_flamegraph_artifacts(
+    request: &ProfileRequest,
+    layout: &ArtifactLayout,
+    summary: &AsyncTaskSummary,
+    artifacts: &mut Vec<std::path::PathBuf>,
+) -> BackendResult<()> {
+    let mut lanes = Vec::new();
+    let busy_folded = summary.folded_busy_stacks();
+    if !busy_folded.is_empty() {
+        let path = layout.stacks_tasks_busy_folded();
+        std::fs::write(&path, &busy_folded)?;
+        artifacts.push(path);
+        lanes.push(crate::flamegraph::render::FlamegraphLane {
+            id: "tasks_busy".to_owned(),
+            title: "Tokio Tasks (Busy poll time)".to_owned(),
+            scope: "tasks_busy".to_owned(),
+            unit: "nanoseconds".to_owned(),
+            count_name: "ns".to_owned(),
+            folded_stacks: busy_folded,
+        });
+    }
+    let sched_folded = summary.folded_scheduled_stacks();
+    if !sched_folded.is_empty() {
+        let path = layout.stacks_tasks_scheduled_folded();
+        std::fs::write(&path, &sched_folded)?;
+        artifacts.push(path);
+        lanes.push(crate::flamegraph::render::FlamegraphLane {
+            id: "tasks_scheduled".to_owned(),
+            title: "Tokio Tasks (Scheduled queue wait)".to_owned(),
+            scope: "tasks_scheduled".to_owned(),
+            unit: "nanoseconds".to_owned(),
+            count_name: "ns".to_owned(),
+            folded_stacks: sched_folded,
+        });
+    }
+    if !lanes.is_empty() {
+        let flamegraph_path = layout.flamegraph_svg();
+        let req = crate::flamegraph::MultiLaneFlamegraphRequest {
+            title: request
+                .name
+                .clone()
+                .unwrap_or_else(|| "Hot Lap Async (Tokio tasks)".to_owned()),
+            subtitle: Some(
+                "Each lane uses its own independent scale; do not sum across lanes.".to_owned(),
+            ),
+            lanes,
+            output: flamegraph_path.clone(),
+        };
+        if crate::flamegraph::BuiltinFlamegraphRenderer
+            .render_lanes(&req)
+            .is_ok()
+        {
+            artifacts.push(flamegraph_path);
+        }
+    }
+    Ok(())
 }
 
 fn record_outcome_diagnostics(

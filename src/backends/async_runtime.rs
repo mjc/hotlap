@@ -298,6 +298,51 @@ impl AsyncTaskSummary {
     }
 
     #[must_use]
+    pub fn folded_busy_stacks(&self) -> String {
+        self.render_folded_metric(|task| (task.busy_ns > 0).then_some(task.busy_ns))
+    }
+
+    #[must_use]
+    pub fn folded_scheduled_stacks(&self) -> String {
+        // Exclude tasks whose scheduled_ns is flagged unreliable (e.g. Tokio block_on)
+        // so the scheduled lane never conflates idle wait time with executor queue delay.
+        self.render_folded_metric(|task| {
+            (!task.has_unreliable_scheduled_time() && task.scheduled_ns > 0)
+                .then_some(task.scheduled_ns)
+        })
+    }
+
+    fn render_folded_metric(&self, weight: impl Fn(&AsyncTaskEntry) -> Option<u64>) -> String {
+        let mut lines = Vec::new();
+        let runtime = self.runtime.as_str();
+        for task in &self.tasks {
+            let Some(value) = weight(task) else {
+                continue;
+            };
+            let label = task.display_label();
+            let mut frames = vec![runtime, task.state.as_str()];
+            if let Some(location) = task.spawn_location.as_deref()
+                && !location.is_empty()
+                && location != label
+            {
+                frames.push(location);
+            }
+            frames.push(label.as_str());
+            let escaped: Vec<String> = frames
+                .into_iter()
+                .map(crate::folded::escape_frame)
+                .collect();
+            let refs: Vec<&str> = escaped.iter().map(String::as_str).collect();
+            lines.push(crate::folded::render_folded_stack(refs, value));
+        }
+        if lines.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", lines.join("\n"))
+        }
+    }
+
+    #[must_use]
     pub fn text(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(out, "runtime: {}", self.runtime.as_str());

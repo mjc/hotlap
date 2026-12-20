@@ -5,6 +5,8 @@ pub const STDOUT_LOG: &str = "stdout.log";
 pub const STDERR_LOG: &str = "stderr.log";
 pub const COMMAND_TXT: &str = "command.txt";
 pub const STACKS_FOLDED: &str = "stacks.folded";
+pub const STACKS_TASKS_BUSY_FOLDED: &str = "stacks.tasks.busy.folded";
+pub const STACKS_TASKS_SCHEDULED_FOLDED: &str = "stacks.tasks.scheduled.folded";
 pub const FLAMEGRAPH_SVG: &str = "flamegraph.svg";
 pub const SUMMARY_TXT: &str = "summary.txt";
 pub const SUMMARY_JSON: &str = "summary.json";
@@ -48,6 +50,8 @@ impl ArtifactLayout {
                         | STDERR_LOG
                         | COMMAND_TXT
                         | STACKS_FOLDED
+                        | STACKS_TASKS_BUSY_FOLDED
+                        | STACKS_TASKS_SCHEDULED_FOLDED
                         | FLAMEGRAPH_SVG
                         | SUMMARY_TXT
                         | SUMMARY_JSON
@@ -95,6 +99,16 @@ impl ArtifactLayout {
     #[must_use]
     pub fn stacks_folded(&self) -> PathBuf {
         self.root.join(STACKS_FOLDED)
+    }
+
+    #[must_use]
+    pub fn stacks_tasks_busy_folded(&self) -> PathBuf {
+        self.root.join(STACKS_TASKS_BUSY_FOLDED)
+    }
+
+    #[must_use]
+    pub fn stacks_tasks_scheduled_folded(&self) -> PathBuf {
+        self.root.join(STACKS_TASKS_SCHEDULED_FOLDED)
     }
 
     #[must_use]
