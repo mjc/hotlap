@@ -191,6 +191,10 @@ fn classifies_tokio_console_failures_actionably() {
     let proto =
         classify_tokio_failure("tonic status Unimplemented", "http://127.0.0.1:6669", false);
     assert!(proto.contains("console-api"));
+
+    let transport = classify_tokio_failure("transport error", "http://127.0.0.1:53504", false);
+    assert!(transport.contains("RUSTFLAGS=\"--cfg tokio_unstable\""));
+    assert!(transport.contains("console_subscriber::init()"));
 }
 
 #[test]

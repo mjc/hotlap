@@ -298,7 +298,7 @@ impl AsyncTaskSummary {
                     task.display_label(),
                 );
                 if let Some(location) = &task.spawn_location
-                    && task.name.is_some()
+                    && task.display_label() != *location
                 {
                     let _ = writeln!(out, "    at {location}");
                 }
@@ -511,9 +511,13 @@ pub fn classify_tokio_failure(stderr: &str, addr: &str, timed_out: bool) -> Stri
             "timed out waiting for `console-subscriber` gRPC listener at {addr}; confirm the target enables `tokio` feature `tracing`, builds with `RUSTFLAGS=\"--cfg tokio_unstable\"`, and calls `console_subscriber::init()`"
         );
     }
-    if stderr.trim().is_empty() {
+    if stderr.trim().is_empty()
+        || lowered == "transport error"
+        || lowered.contains("connection refused")
+        || lowered.contains("connect error")
+    {
         format!(
-            "could not connect to `console-subscriber` at {addr}; verify the target is instrumented with `console-subscriber` and built with `RUSTFLAGS=\"--cfg tokio_unstable\"`"
+            "could not connect to `console-subscriber` at {addr}; verify the target enables `tokio` feature `tracing`, builds with `RUSTFLAGS=\"--cfg tokio_unstable\"`, and calls `console_subscriber::init()`"
         )
     } else {
         format!(

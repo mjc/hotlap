@@ -287,8 +287,17 @@ async fn stream_updates(
                 } else {
                     false
                 };
-                if !child_exited || aggregator.updates_received == 0 {
-                    stream_error = Some(status.to_string());
+                let status_text = status.to_string();
+                let lowered = status_text.to_ascii_lowercase();
+                let clean_disconnect = aggregator.updates_received > 0
+                    && (child_exited
+                        || (child.is_none()
+                            && (lowered.contains("broken pipe")
+                                || lowered.contains("connection reset")
+                                || lowered.contains("h2 protocol error")
+                                || lowered.contains("unexpected eof"))));
+                if !clean_disconnect {
+                    stream_error = Some(status_text);
                 }
                 break;
             }
