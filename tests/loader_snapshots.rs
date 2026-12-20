@@ -682,5 +682,22 @@ fn loader_default_constructor_still_loads_regular_dwarf() {
     )
     .unwrap();
     let loader = retained_loader::Loader::new(&path).unwrap();
+    // Owned bytes remain valid even if the on-disk file is truncated or removed.
+    std::fs::write(&path, b"").unwrap();
     assert_eq!(frame_names(&loader, BASE + 1), ["default_name"]);
+}
+
+#[test]
+fn loader_find_location_range_handles_inverted_and_saturating_bounds() {
+    let main_path = Path::new("snapshot-main.so");
+    let main = dwarf_elf(&dwarf_parts("range_fn", BASE, None, false), false);
+    let (loader, _) = loader(main_path, None, vec![(main_path.into(), main)]);
+    assert_eq!(
+        loader.find_location_range(BASE + 16, BASE).unwrap().count(),
+        0
+    );
+    assert_eq!(
+        loader.find_location_range(BASE, u64::MAX).unwrap().count(),
+        0
+    );
 }

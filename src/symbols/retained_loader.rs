@@ -10,11 +10,9 @@ use std::vec::Vec;
 use addr2line::gimli;
 use core::cell::OnceCell;
 use std::ffi::OsStr;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use gimli::Reader;
-use memmap2::Mmap;
 use object::{Object, ObjectMapFile, ObjectSection, SymbolMap, SymbolMapName};
 use typed_arena::Arena;
 
@@ -34,41 +32,26 @@ type Result<T> = std::result::Result<T, Error>;
 
 type Opener = dyn Fn(&Path) -> Result<Arc<Vec<u8>>> + Send + Sync;
 
-enum LoaderData {
-    Mapped(Mmap),
-    Shared(Arc<Vec<u8>>),
-}
-
-impl AsRef<[u8]> for LoaderData {
-    fn as_ref(&self) -> &[u8] {
-        match self {
-            Self::Mapped(map) => map,
-            Self::Shared(bytes) => bytes,
-        }
-    }
-}
-
 #[derive(Default)]
 struct LoaderArena {
     data: Arena<Vec<u8>>,
-    input: Arena<LoaderData>,
+    input: Arena<Arc<Vec<u8>>>,
     relocation: Arena<LoaderRelocationMap>,
     opener: Option<Box<Opener>>,
 }
 
 impl LoaderArena {
-    fn open(&self, path: &Path) -> Result<LoaderData> {
+    fn open(&self, path: &Path) -> Result<Arc<Vec<u8>>> {
         if let Some(opener) = &self.opener {
-            Ok(LoaderData::Shared(opener(path)?))
+            opener(path)
         } else {
-            let file = File::open(path)?;
-            Ok(LoaderData::Mapped(unsafe { Mmap::map(&file)? }))
+            Ok(Arc::new(std::fs::read(path)?))
         }
     }
 
     fn load(&self, path: &Path) -> Result<&[u8]> {
-        let data: &LoaderData = self.input.alloc(self.open(path)?);
-        Ok(data.as_ref())
+        let data: &Arc<Vec<u8>> = self.input.alloc(self.open(path)?);
+        Ok(data.as_slice())
     }
 }
 
@@ -86,6 +69,9 @@ impl LoaderArena {
 /// - Loads Mach-O dSYM files that are located next to the executable file.
 /// - Locates and loads split DWARF files (DWO and DWP).
 pub struct Loader {
+    // Field declaration order is load-bearing: `internal` borrows heap-stable
+    // allocations owned by `arena`, so `internal` must be declared first so
+    // Rust drops it before `arena`.
     internal: LoaderInternal<'static>,
     arena: LoaderArena,
 }
@@ -132,22 +118,31 @@ impl Loader {
 
     fn with_arena(path: &Path, sup_path: Option<&Path>, arena: LoaderArena) -> Result<Self> {
         let internal = LoaderInternal::new(path, sup_path, &arena)?;
-        Ok(Loader {
-            // Convert to static lifetime to allow self-reference by `internal`.
-            // `internal` is only accessed through `borrow_internal`, which ensures
-            // that the static lifetime does not leak.
-            internal: unsafe {
-                core::mem::transmute::<LoaderInternal<'_>, LoaderInternal<'static>>(internal)
-            },
-            arena,
-        })
+        // SAFETY: Every borrowed reference inside `internal` points exclusively
+        // to heap-stable allocations owned by `arena` (backing buffers of
+        // `Arc<Vec<u8>>`/`Vec<u8>` or elements inside `typed_arena::Arena` heap
+        // chunks, which never relocate when `Loader` or `LoaderArena` is moved).
+        // `internal` is declared before `arena` on `Loader`, so Rust drops
+        // `internal` completely before `arena` frees those allocations.
+        // `internal` is private and only accessed through `borrow_internal`,
+        // which re-ties the erased lifetime to `&'a self`.
+        let internal = unsafe {
+            core::mem::transmute::<LoaderInternal<'_>, LoaderInternal<'static>>(internal)
+        };
+        Ok(Loader { internal, arena })
     }
 
     fn borrow_internal<'a, F, T>(&'a self, f: F) -> T
     where
         F: FnOnce(&'a LoaderInternal<'a>, &'a LoaderArena) -> T,
     {
-        // Do not leak the static lifetime.
+        // SAFETY: `self.internal` borrows only from `self.arena`, which outlives
+        // `self.internal` and stays alive for all of `'a`. Shortening the erased
+        // `'static` lifetime to `'a` prevents any returned reference from
+        // outliving `&'a self`. Although `LoaderInternal` is invariant in its
+        // lifetime due to `OnceCell<Option<ObjectContext<'a>>>`, `objects` is
+        // private and only populated via `ObjectContext::new` using `self.arena`,
+        // preserving the invariant that all stored references come from `self.arena`.
         let internal = unsafe {
             core::mem::transmute::<&LoaderInternal<'static>, &'a LoaderInternal<'a>>(&self.internal)
         };
@@ -248,7 +243,7 @@ impl<'a> LoaderInternal<'a> {
                     let candidate = candidate.ok()?;
                     let path = candidate.path();
                     let map = arena.open(&path).ok()?;
-                    let object = object::File::parse(map.as_ref()).ok()?;
+                    let object = object::File::parse(map.as_slice()).ok()?;
                     if object.mach_uuid() == Ok(Some(uuid)) {
                         Some(map)
                     } else {
@@ -257,8 +252,8 @@ impl<'a> LoaderInternal<'a> {
                 })
             })
         })() {
-            let map: &LoaderData = arena.input.alloc(map);
-            Some(object::File::parse(map.as_ref())?)
+            let map: &Arc<Vec<u8>> = arena.input.alloc(map);
+            Some(object::File::parse(map.as_slice())?)
         } else {
             None
         };
@@ -329,10 +324,12 @@ impl<'a> LoaderInternal<'a> {
         arena: &'a LoaderArena,
     ) -> Option<(&Context<LoaderReader<'a>>, u64)> {
         let symbol = self.object_map.get(probe)?;
-        let object_context = self.objects[symbol.object_index()]
+        let object_context = self
+            .objects
+            .get(symbol.object_index())?
             .get_or_init(|| ObjectContext::new(symbol.object(&self.object_map), arena))
             .as_ref()?;
-        object_context.ctx(symbol.name(), probe - symbol.address())
+        object_context.ctx(symbol.name(), probe.checked_sub(symbol.address())?)
     }
 
     fn find_symbol_info(&self, probe: u64) -> Option<Symbol<'a>> {
@@ -345,10 +342,10 @@ impl<'a> LoaderInternal<'a> {
     fn get_section_range(&self, section_name: &[u8]) -> Option<gimli::Range> {
         self.object
             .section_by_name_bytes(section_name)
-            .map(|section| {
+            .and_then(|section| {
                 let begin = section.address();
-                let end = begin + section.size();
-                gimli::Range { begin, end }
+                let end = begin.checked_add(section.size())?;
+                Some(gimli::Range { begin, end })
             })
     }
 
@@ -365,7 +362,7 @@ impl<'a> LoaderInternal<'a> {
     ) -> Result<LocationRangeIter<'_, LoaderReader<'a>>> {
         let (ctx, probe) = self.ctx(probe_low, arena);
         // TODO: handle ranges that cover multiple objects
-        let probe_high = probe + (probe_high - probe_low);
+        let probe_high = probe.saturating_add(probe_high.saturating_sub(probe_low));
         Ok(ctx.find_location_range(probe, probe_high)?)
     }
 
@@ -472,7 +469,7 @@ impl<'a> ObjectContext<'a> {
             .symbols()
             .iter()
             .find(|symbol| symbol.name().as_bytes() == symbol_name)
-            .map(|symbol| (&self.ctx, probe + symbol.address()))
+            .and_then(|symbol| Some((&self.ctx, probe.checked_add(symbol.address())?)))
     }
 }
 
@@ -543,11 +540,15 @@ impl LoaderRelocationMap {
                 && !warned
             {
                 warned = true;
+                let section_name = match section.name() {
+                    Ok(name) => Cow::Borrowed(name),
+                    Err(_) => section
+                        .name_bytes()
+                        .map(String::from_utf8_lossy)
+                        .unwrap_or(Cow::Borrowed("<invalid section name>")),
+                };
                 std::eprintln!(
-                    "Relocation error for section {} at offset 0x{:08x}: {}",
-                    section.name().unwrap(),
-                    offset,
-                    e
+                    "Relocation error for section {section_name} at offset 0x{offset:08x}: {e}",
                 );
             }
         }
