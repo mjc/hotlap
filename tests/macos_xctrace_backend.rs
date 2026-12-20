@@ -196,6 +196,10 @@ fn default_cli_request_replays_captured_xcode_cpu_profile() {
     let commands = runner.commands.lock().unwrap();
     let record = &commands[0];
     assert!(
+        record.capture_output,
+        "default profiles retain recorder output"
+    );
+    assert!(
         record
             .args
             .ends_with(&["--launch".into(), "--".into(), "workload".into()])

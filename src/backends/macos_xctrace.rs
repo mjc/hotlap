@@ -296,16 +296,6 @@ fn record_and_export(
         ),
     )?;
 
-    if record_output.status_code != Some(0) {
-        let error = format!(
-            "xctrace record exited with {:?}: {}",
-            record_output.status_code,
-            String::from_utf8_lossy(&record_output.stderr)
-        );
-        std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
-        return Err(error.into());
-    }
-
     let export_output = runner.run(export)?;
     if export_output.status_code != Some(0) {
         let error = format!(
@@ -317,6 +307,9 @@ fn record_and_export(
         return Err(error.into());
     }
 
+    if record_output.status_code != Some(0) && !record_output.stderr.is_empty() {
+        std::fs::write(layout.tool_errors_log(), &record_output.stderr)?;
+    }
     Ok(record_output)
 }
 
@@ -340,11 +333,7 @@ fn target_command(request: &ProfileRequest, trace_path: &Path, template: &str) -
         }
         launch(record, args)
     };
-    if request.json {
-        record_command.capture_output()
-    } else {
-        record_command
-    }
+    record_command.capture_output()
 }
 
 fn summarize(

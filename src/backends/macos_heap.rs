@@ -33,12 +33,8 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
             .arg(format!("--outputGraph={}", graph.display()))
             .args(["--atExit", "--"])
             .args(request.command.clone())
-            .interactive();
-        let record = if request.json {
-            record.capture_output()
-        } else {
-            record
-        };
+            .interactive()
+            .capture_output();
         let output = self.0.run(&record)?;
         std::fs::write(
             layout.command_txt(),

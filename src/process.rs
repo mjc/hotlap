@@ -384,6 +384,15 @@ fn spawn_process(command: &CommandSpec) -> std::io::Result<std::process::Child> 
     }
     let mut std_command = std::process::Command::new(&command.program);
     std_command.args(&command.args);
+    // Nix shells often set DEVELOPER_DIR to an SDK-only store path. That
+    // overrides the usable Xcode selected by xcode-select and makes Apple's
+    // xctrace fail even though the host has Xcode installed.
+    if std::path::Path::new(&command.program)
+        .file_name()
+        .is_some_and(|name| name == "xctrace")
+    {
+        std_command.env_remove("DEVELOPER_DIR");
+    }
     if command.interactive {
         std_command.stdin(std::process::Stdio::inherit());
     }
