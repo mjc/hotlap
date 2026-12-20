@@ -55,6 +55,10 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
             std::fs::write(layout.tool_errors_log(), &error)?;
             return Err(error.into());
         }
+        if let Err(error) = ensure_uncompacted_stderr(&String::from_utf8_lossy(&output.stderr)) {
+            std::fs::write(layout.tool_errors_log(), error.to_string())?;
+            return Err(error);
+        }
         summarize_graph(self.0, &layout, &graph, &events)?;
         let mut artifacts = layout.standard_manifest_artifacts();
         artifacts.extend([graph, events, layout.raw_profile("leaks")]);
@@ -78,6 +82,7 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
             artifacts,
             diagnostics: vec![
                 "Uncompacted malloc history. Peak live allocation bytes exclude VM regions.".into(),
+                "Temporary allocations count process-wide immediately adjacent ALLOC/FREE pairs (matching heaptrack), including runtime and library activity alongside the workload.".into(),
             ],
         };
         std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
@@ -137,9 +142,14 @@ fn summarize_graph(
             peak_heap_bytes: summary.peak_heap_bytes,
         },
     );
+    let temporary = summary
+        .temporary_allocations
+        .map_or_else(|| "unknown".to_string(), |value| value.to_string());
     std::fs::write(
         layout.summary_txt(),
-        format!("{totals}leaks reported: {leaked} bytes\n"),
+        format!(
+            "{totals}temporary memory allocations: {temporary} (process-wide adjacent ALLOC/FREE pairs)\nleaks reported: {leaked} bytes\n"
+        ),
     )?;
     Ok(())
 }
@@ -171,6 +181,18 @@ fn now_ms() -> u128 {
         .as_millis()
 }
 
+fn ensure_uncompacted_stderr(stderr: &str) -> BackendResult<()> {
+    if stderr.contains("MallocStackLogging:")
+        && !stderr.contains("stack logging compaction turned off")
+    {
+        return Err(
+            "leaks did not confirm uncompacted malloc stack history (compaction enabled or lite mode)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn address(text: &str) -> BackendResult<u64> {
     Ok(u64::from_str_radix(
         text.strip_prefix("0x")
@@ -179,24 +201,64 @@ fn address(text: &str) -> BackendResult<u64> {
     )?)
 }
 
+fn parse_alloc_line(entry: &str) -> BackendResult<(u64, u64)> {
+    let (range, rest) = entry
+        .trim_start()
+        .split_once(" [size=")
+        .ok_or("invalid malloc_history ALLOC")?;
+    let size = rest
+        .split_once("]:")
+        .ok_or("missing malloc_history size terminator")?
+        .0
+        .parse::<u64>()?;
+    let start = match range.split_once('-') {
+        Some((start_str, end_str)) => {
+            let start = address(start_str)?;
+            let end = address(end_str)?;
+            let span = end
+                .checked_sub(start)
+                .and_then(|diff| diff.checked_add(1))
+                .ok_or("invalid malloc_history address range")?;
+            if span != size {
+                return Err("malloc_history ALLOC range does not match size".into());
+            }
+            start
+        }
+        None => address(range)?,
+    };
+    Ok((start, size))
+}
+
 fn parse_history(text: &str) -> BackendResult<HeapProfileSummary> {
     let mut live = HashMap::new();
     let mut current = 0_u64;
-    let mut peak = 0;
-    let mut count = 0;
+    let mut peak = 0_u64;
+    let mut count = 0_u64;
+    let mut temporary = 0_u64;
+    // Matches heaptrack's temporary allocation rule (heaptrack_interpret.cpp):
+    // a FREE is temporary iff its pointer equals the immediately preceding ALLOC pointer.
+    let mut last_alloc: Option<u64> = None;
+    let mut has_header = false;
+    let mut in_body = false;
+    let mut has_footer = false;
     for line in text.lines() {
+        if !has_header && line.starts_with("malloc_history Report Version:") {
+            has_header = true;
+            continue;
+        }
+        if has_header && !in_body {
+            if line == "----" {
+                in_body = true;
+            }
+            continue;
+        }
+        if has_header && line.starts_with("Binary Images:") {
+            has_footer = true;
+            break;
+        }
         if let Some(entry) = line.strip_prefix("ALLOC ") {
-            let (range, rest) = entry
-                .trim_start()
-                .split_once(" [size=")
-                .ok_or("invalid malloc_history ALLOC")?;
-            let start = range.split_once('-').map_or(range, |(start, _)| start);
-            let size = rest
-                .split_once(']')
-                .ok_or("missing malloc_history size")?
-                .0
-                .parse::<u64>()?;
-            if live.insert(address(start)?, size).is_some() {
+            let (addr, size) = parse_alloc_line(entry)?;
+            if live.insert(addr, size).is_some() {
                 return Err("duplicate live malloc_history address".into());
             }
             current = current
@@ -204,15 +266,42 @@ fn parse_history(text: &str) -> BackendResult<HeapProfileSummary> {
                 .ok_or("malloc_history size overflow")?;
             peak = peak.max(current);
             count += 1;
+            last_alloc = Some(addr);
         } else if let Some(entry) = line.strip_prefix("FREE ") {
             let (start, _) = entry
                 .trim_start()
                 .split_once(':')
                 .ok_or("invalid malloc_history FREE")?;
-            current -= live
-                .remove(&address(start)?)
+            let addr = address(start)?;
+            let size = live
+                .remove(&addr)
                 .ok_or("malloc_history FREE without allocation")?;
+            current = current
+                .checked_sub(size)
+                .ok_or("malloc_history size underflow")?;
+            if last_alloc == Some(addr) {
+                temporary += 1;
+            }
+            last_alloc = None;
+        } else if line.starts_with("VM_ALLOC ") || line.starts_with("VM_DEALLOC ") {
+            // VM region events are excluded from heap counts, peak bytes, and
+            // temporary allocation adjacency (matching heaptrack's malloc stream).
+        } else if has_header && !line.trim().is_empty() {
+            return Err("unexpected or truncated line in malloc_history report".into());
+        } else if !has_header
+            && (line == "ALLOC"
+                || line == "FREE"
+                || line.starts_with("ALLOC\t")
+                || line.starts_with("FREE\t"))
+        {
+            return Err("truncated malloc_history event line".into());
         }
+    }
+    if has_header && !in_body {
+        return Err("truncated malloc_history report: missing event separator".into());
+    }
+    if has_header && !has_footer {
+        return Err("truncated malloc_history report: missing Binary Images footer".into());
     }
     if count == 0 {
         return Err("no heap allocations in malloc_history export".into());
@@ -220,7 +309,7 @@ fn parse_history(text: &str) -> BackendResult<HeapProfileSummary> {
     Ok(HeapProfileSummary {
         total_allocations: Some(count),
         peak_heap_bytes: Some(peak),
-        temporary_allocations: None,
+        temporary_allocations: Some(temporary),
         leaked_bytes: None,
         peak_rss_bytes: None,
         runtime_seconds: None,
@@ -239,5 +328,53 @@ mod tests {
             super::leaked_bytes("Process 8: 2 leaks for 64 total leaked bytes.", Some(1)).unwrap(),
             64
         );
+    }
+
+    #[test]
+    fn rejects_compacted_or_lite_malloc_stack_logging_stderr() {
+        assert!(super::ensure_uncompacted_stderr("").is_ok());
+        assert!(
+            super::ensure_uncompacted_stderr(
+                "leaks(1) MallocStackLogging: stack logging compaction turned off; size of log files on disk can increase rapidly\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            super::ensure_uncompacted_stderr(
+                "leaks(1) MallocStackLogging: recording malloc and VM allocation stacks to disk using standard recorder\n"
+            )
+            .is_err()
+        );
+        assert!(
+            super::ensure_uncompacted_stderr(
+                "leaks(1) MallocStackLogging: recording malloc (and VM allocation) stacks using lite mode\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_real_report_framing_and_rejects_truncation() {
+        let full = "malloc_history Report Version:  2.0\nProcess: test [1]\n----\nVM_ALLOC 0x500-0x5ff [size=256]: vm\nALLOC 0x10-0x1f [size=16]: a\nVM_DEALLOC  0x500: vm\nFREE  0x10: release\nBinary Images:\n0x1000 - 0x2000 test\n";
+        let summary = super::parse_history(full).unwrap();
+        assert_eq!(summary.total_allocations, Some(1));
+        assert_eq!(summary.peak_heap_bytes, Some(16));
+        assert_eq!(summary.temporary_allocations, Some(1));
+
+        for truncated in [
+            "malloc_history Report Version:  2.0\nProcess: test [1]\n",
+            "malloc_history Report Version:  2.0\n----\nALLOC 0x10-0x1f [size=16]: a\n",
+            "malloc_history Report Version:  2.0\n----\nALLOC 0x10-0x1f [size=16]: a\nunexpected partial\nBinary Images:\n",
+            "ALLOC 0x10-0x1f [size=16]",
+            "ALLOC 0x10-0x2f [size=16]: bad range",
+            "ALLOC 0x20-0x10 [size=16]: inverted",
+            "ALLOC\n",
+            "FREE\n",
+        ] {
+            assert!(
+                super::parse_history(truncated).is_err(),
+                "expected error for: {truncated:?}"
+            );
+        }
     }
 }
