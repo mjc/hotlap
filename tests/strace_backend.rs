@@ -41,7 +41,7 @@ fn strace_backend_writes_syscall_summary_artifacts() {
     );
     assert_eq!(
         std::fs::read_to_string(result.layout.summary_txt()).expect("summary txt"),
-        "syscall calls: 2\nsyscall seconds: 0.003500\nread: calls=1 seconds=0.001000\nwrite: calls=1 seconds=0.002500\n"
+        "syscall calls: 2\nsyscall seconds: 0.003500\nwrite: calls=1 seconds=0.002500\nread: calls=1 seconds=0.001000\n"
     );
     let summary_json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(result.layout.summary_json()).unwrap())

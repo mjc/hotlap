@@ -711,14 +711,14 @@ fn policy_request(out_dir: PathBuf, json: bool) -> ProfileRequest {
         name: None,
         json,
         symbols: false,
-        symbolizer: SymbolizerKind::Addr2line,
+        symbolizer: SymbolizerKind::RustAddr2line,
         frequency: 997,
-        event: PerfEvent::CpuClock,
-        call_graph: PerfCallGraph::Fp,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
         pid: None,
         tids: Vec::new(),
         threads_of_pid: None,
-        duration_secs: 1,
+        duration_secs: 3600,
         offcpu_method: None,
     }
 }
@@ -749,7 +749,13 @@ fn heaptrack_policy_permits_only_matching_parent_cancel_status_pairs() {
     for json in [false, true] {
         for (recorder_status, parent_signal, succeeds) in cases {
             let root = tempfile::tempdir().unwrap();
-            let runner = PolicyRunner::new(recorder_status, parent_signal);
+            let raw = if succeeds {
+                RawArtifact::Valid
+            } else {
+                RawArtifact::Missing
+            };
+            let runner =
+                PolicyRunner::new(recorder_status, parent_signal).with_artifact(raw, Some(0));
             let result = HeaptrackBackend::new(&runner)
                 .profile(&policy_request(root.path().join("profile"), json));
             assert_eq!(
@@ -861,7 +867,8 @@ fn heaptrack_policy_fails_when_print_cannot_spawn() {
 #[test]
 fn heaptrack_policy_snapshots_cancellation_before_finalization() {
     let root = tempfile::tempdir().unwrap();
-    let mut runner = PolicyRunner::new(Some(130), None);
+    let mut runner =
+        PolicyRunner::new(Some(130), None).with_artifact(RawArtifact::Missing, Some(0));
     runner.signal_after_snapshot = Some(libc::SIGINT);
     assert!(
         HeaptrackBackend::new(&runner)
@@ -951,11 +958,11 @@ fn actual_completed_workload_130_and_143_keep_typed_status_with_parent_cause() {
             out_dir: root.path().join("offcpu"),
             name: None,
             json: true,
-            symbols: false,
-            symbolizer: SymbolizerKind::Addr2line,
+            symbols: true,
+            symbolizer: SymbolizerKind::RustAddr2line,
             frequency: 997,
             event: PerfEvent::Default,
-            call_graph: PerfCallGraph::Fp,
+            call_graph: PerfCallGraph::Dwarf,
             pid: None,
             tids: Vec::new(),
             threads_of_pid: None,

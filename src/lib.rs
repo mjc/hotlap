@@ -3,8 +3,6 @@ pub mod backends;
 pub mod benchmarks;
 pub mod cargo_cli;
 pub mod cli;
-pub mod config;
-pub mod errors;
 pub mod flamegraph;
 pub mod folded;
 pub mod manifest;
@@ -463,7 +461,6 @@ where
     } else {
         None
     };
-    ArtifactLayout::new(out_dir.clone()).prepare()?;
     let request = ProfileRequest {
         kind: invocation.kind,
         command: invocation.command,

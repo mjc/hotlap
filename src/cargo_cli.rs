@@ -301,6 +301,7 @@ fn leading_cargo_build_arg_len(args: &[OsString], index: usize) -> Option<usize>
             | "--package"
             | "-p"
             | "--bin"
+            | "-b"
             | "--example"
             | "--test"
             | "--bench"

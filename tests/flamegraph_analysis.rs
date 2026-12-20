@@ -579,9 +579,14 @@ fn malformed_title_metadata_never_panics_in_analyzer_modes() {
             stderr.contains("malformed flamegraph title metadata"),
             "{mode}: {stderr}"
         );
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("JSON error envelope on stdout");
+        assert_eq!(envelope["status"], "failed", "{mode}: {envelope}");
         assert!(
-            output.stdout.is_empty(),
-            "{mode} must not emit a success report"
+            envelope["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("malformed flamegraph title metadata")),
+            "{mode}: {envelope}"
         );
     }
 }
