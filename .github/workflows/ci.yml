@@ -41,7 +41,9 @@ jobs:
           -A clippy::map_unwrap_or -A clippy::manual_bit_width
           -A clippy::assert_is_empty
       - name: Run tests
-        run: cargo nextest run --locked
+        # gnu_selected_input requires the optional Nix-built hotlap-addr2line
+        # helper and PYRO_GNU_ORACLE from devenv.nix.
+        run: cargo nextest run --locked --no-fail-fast -E 'not binary(gnu_selected_input)'
       - name: Verify package archive
         run: cargo package --locked
       - name: Verify packaged readme tests
