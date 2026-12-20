@@ -238,6 +238,29 @@ impl crate::backends::async_runtime::AsyncCollector for TokioConsoleBackend {
     fn collect(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
         self.profile(request)
     }
+
+    fn collect_dual(
+        &self,
+        request: &ProfileRequest,
+        pid_path: &std::path::Path,
+        os_done: &std::sync::atomic::AtomicBool,
+    ) -> BackendResult<ProfileResult> {
+        let _signals = crate::process::CancellationScope::enter()?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let mut capture = std::pin::pin!(self.profile_async(request, Some(pid_path)));
+            loop {
+                if let Ok(result) = tokio::time::timeout(CANCEL_POLL_INTERVAL, &mut capture).await {
+                    return result;
+                }
+                if os_done.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("OS capture ended before Tokio Console finished; check console-subscriber and tokio_unstable".into());
+                }
+            }
+        })
+    }
 }
 
 impl TokioConsoleBackend {
@@ -258,11 +281,15 @@ impl TokioConsoleBackend {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        runtime.block_on(self.profile_async(request))
+        runtime.block_on(self.profile_async(request, None))
     }
 
     #[allow(clippy::too_many_lines)]
-    async fn profile_async(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
+    async fn profile_async(
+        &self,
+        request: &ProfileRequest,
+        pid_path: Option<&std::path::Path>,
+    ) -> BackendResult<ProfileResult> {
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
         let launching = !request.command.is_empty();
@@ -291,6 +318,7 @@ impl TokioConsoleBackend {
         let (mut child, mut stdout_handle, mut stderr_handle) =
             spawn_target(request, launching, bind_env.as_deref())?;
         let client_res = wait_for_client(
+            pid_path,
             &endpoint,
             deadline,
             &layout,
@@ -489,8 +517,11 @@ fn spawn_target(
     })?;
     #[cfg(unix)]
     let terminal = if let Some(pgid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
-        let term = rustix::process::Pid::from_raw(pgid)
-            .and_then(|pid| crate::process::TerminalForeground::handoff(pid).ok().flatten());
+        let term = rustix::process::Pid::from_raw(pgid).and_then(|pid| {
+            crate::process::TerminalForeground::handoff(pid)
+                .ok()
+                .flatten()
+        });
         if term.is_some() {
             // Resume the whole group in case a child or descendant hit SIGTTIN before handoff.
             // SAFETY: child has not been waited on yet, pinning pgid.
@@ -557,6 +588,7 @@ enum ConnectResult {
 }
 
 async fn wait_for_client(
+    pid_path: Option<&std::path::Path>,
     endpoint: &AsyncEndpoint,
     deadline: Instant,
     layout: &ArtifactLayout,
@@ -569,14 +601,35 @@ async fn wait_for_client(
     } else {
         deadline
     };
-    let launch_pgid = child.as_ref().and_then(OwnedChild::pgid);
+    let mut owner = child
+        .as_ref()
+        .and_then(OwnedChild::pgid)
+        .map(SocketOwner::Group);
     loop {
         if let Some(sig) = crate::process::cancellation_signal() {
             return Ok(ConnectResult::Interrupted(sig));
         }
+        if owner.is_none()
+            && let Some(path) = pid_path
+        {
+            // The recorder's exec wrapper publishes its own PID before the
+            // target starts. Never make an unchecked connection while waiting.
+            if let Some(pid) = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .filter(|pid| *pid > 0)
+            {
+                owner = Some(SocketOwner::Process(pid));
+            } else if Instant::now() >= connect_deadline {
+                return Err("timed out waiting for the OS recorder to launch the workload".into());
+            } else {
+                tokio::time::sleep(CONNECT_POLL_INTERVAL).await;
+                continue;
+            }
+        }
         let connect_err = match run_cancellable(
             connect_deadline,
-            Box::pin(connect_client(endpoint, launch_pgid)),
+            Box::pin(connect_client(endpoint, owner)),
         )
         .await
         {
@@ -1163,11 +1216,18 @@ fn parse_proc_net_ip_port(field: &str) -> Option<(std::net::IpAddr, u16)> {
     Some((ip, port))
 }
 
+#[derive(Clone, Copy)]
+enum SocketOwner {
+    Group(i32),
+    Process(i32),
+}
+
 #[cfg(target_os = "linux")]
-fn verify_tcp_connection_owned_by_group(
+fn verify_socket_owner(
     endpoint: &AsyncEndpoint,
     tuple: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
-    pgid: i32,
+    owner: SocketOwner,
+    _deadline: Instant,
 ) -> Result<(), String> {
     let AsyncEndpoint::Tcp(url) = endpoint else {
         return Ok(());
@@ -1229,7 +1289,13 @@ fn verify_tcp_connection_owned_by_group(
         let mut fields = after_comm.split_whitespace();
         let _state = fields.next();
         let _ppid = fields.next();
-        if fields.next().and_then(|s| s.parse::<i32>().ok()) != Some(pgid) {
+        let matches = match owner {
+            SocketOwner::Group(group) => {
+                fields.next().and_then(|s| s.parse::<i32>().ok()) == Some(group)
+            }
+            SocketOwner::Process(pid) => pid_str.parse::<i32>() == Ok(pid),
+        };
+        if !matches {
             continue;
         }
         let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
@@ -1244,15 +1310,56 @@ fn verify_tcp_connection_owned_by_group(
         }
     }
     Err(format!(
-        "endpoint {url} ({client_local}->{server_peer}) is owned by another process outside the launched workload's process group; refusing to attribute its tasks"
+        "endpoint {url} ({client_local}->{server_peer}) is owned by another process outside the launched workload; refusing to attribute its tasks"
     ))
 }
 
 #[cfg(target_os = "macos")]
-fn verify_tcp_connection_owned_by_group(
+fn bounded_output(
+    command: &mut std::process::Command,
+    deadline: Instant,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek};
+    // A pipe can fill before try_wait sees the exit. Spool to an unnamed file.
+    let mut file = tempfile::tempfile()?;
+    let mut child = command
+        .stdout(file.try_clone()?)
+        .stderr(Stdio::null())
+        .spawn()?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(status)) => {
+                return Err(std::io::Error::other(format!("lsof exited with {status}")));
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(2)),
+                );
+            }
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(result
+                    .err()
+                    .unwrap_or_else(|| std::io::ErrorKind::TimedOut.into()));
+            }
+        }
+    }
+    file.rewind()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_socket_owner(
     endpoint: &AsyncEndpoint,
     tuple: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
-    pgid: i32,
+    owner: SocketOwner,
+    deadline: Instant,
 ) -> Result<(), String> {
     let AsyncEndpoint::Tcp(url) = endpoint else {
         return Ok(());
@@ -1263,23 +1370,19 @@ fn verify_tcp_connection_owned_by_group(
         ));
     };
     let port = server_peer.port();
-    let output = std::process::Command::new("/usr/sbin/lsof")
-        .args([
+    let output = bounded_output(
+        std::process::Command::new("/usr/sbin/lsof").args([
             "-nP",
             &format!("-iTCP:{port}"),
             "-sTCP:ESTABLISHED",
             "-F",
             "pn",
-        ])
-        .output()
-        .map_err(|err| {
-            format!("failed to run /usr/sbin/lsof to verify endpoint {url} ownership: {err}")
-        })?;
-    if !output.status.success() {
-        return Err(format!(
-            "/usr/sbin/lsof failed to verify endpoint {url} ({client_local}->{server_peer}) ownership"
-        ));
-    }
+        ]),
+        deadline,
+    )
+    .map_err(|err| {
+        format!("failed to run /usr/sbin/lsof to verify endpoint {url} ownership: {err}")
+    })?;
     let parse_addr = |raw: &str| -> Option<std::net::SocketAddr> {
         let (host, port_str) = raw.rsplit_once(':')?;
         let port = port_str.parse::<u16>().ok()?;
@@ -1290,7 +1393,7 @@ fn verify_tcp_connection_owned_by_group(
             .ok()?;
         Some(std::net::SocketAddr::new(ip, port))
     };
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&output);
     let mut current_pid: Option<i32> = None;
     for line in stdout.lines() {
         if let Some(pid_str) = line.strip_prefix('p') {
@@ -1302,22 +1405,27 @@ fn verify_tcp_connection_owned_by_group(
             && socket_addr_eq(remote, client_local)
             && let Some(pid) = current_pid
         {
-            // SAFETY: getpgid is read-only and returns -1 on error.
-            if unsafe { libc::getpgid(pid) } == pgid {
+            let matches = match owner {
+                SocketOwner::Process(expected) => pid == expected,
+                // SAFETY: getpgid is read-only and returns -1 on error.
+                SocketOwner::Group(group) => unsafe { libc::getpgid(pid) == group },
+            };
+            if matches {
                 return Ok(());
             }
         }
     }
     Err(format!(
-        "endpoint {url} ({client_local}->{server_peer}) is owned by another process outside the launched workload's process group; refusing to attribute its tasks"
+        "endpoint {url} ({client_local}->{server_peer}) is owned by another process outside the launched workload; refusing to attribute its tasks"
     ))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn verify_tcp_connection_owned_by_group(
+fn verify_socket_owner(
     endpoint: &AsyncEndpoint,
     _tuple: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
-    _pgid: i32,
+    _owner: SocketOwner,
+    _deadline: Instant,
 ) -> Result<(), String> {
     Err(format!(
         "cannot verify TCP endpoint {} ownership on this platform",
@@ -1335,7 +1443,7 @@ fn bind_env_value(endpoint: &AsyncEndpoint) -> String {
 async fn verify_tcp_connection_with_budget(
     endpoint: &AsyncEndpoint,
     tuple: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
-    pgid: i32,
+    owner: SocketOwner,
 ) -> std::io::Result<()> {
     let verify_deadline = Instant::now() + Duration::from_millis(150);
     let timeout_err = || {
@@ -1354,7 +1462,7 @@ async fn verify_tcp_connection_with_budget(
         }
         let ep = endpoint.clone();
         let check = tokio::task::spawn_blocking(move || {
-            verify_tcp_connection_owned_by_group(&ep, tuple, pgid)
+            verify_socket_owner(&ep, tuple, owner, verify_deadline)
         });
         match tokio::time::timeout(remaining, check).await {
             Ok(Ok(Ok(()))) => {
@@ -1389,7 +1497,7 @@ async fn verify_tcp_connection_with_budget(
 
 async fn connect_client(
     endpoint: &AsyncEndpoint,
-    launch_pgid: Option<i32>,
+    owner: Option<SocketOwner>,
 ) -> BackendResult<InstrumentClient<Channel>> {
     match endpoint {
         AsyncEndpoint::Tcp(url) => {
@@ -1409,7 +1517,7 @@ async fn connect_client(
                         let stream = tokio::net::TcpStream::connect(&host_port).await?;
                         // Verify every initial and reconnected socket inside the connector
                         // before Tonic can send WatchUpdates over it.
-                        if let Some(pgid) = launch_pgid {
+                        if let Some(owner) = owner {
                             let tuple = match (stream.local_addr(), stream.peer_addr()) {
                                 (Ok(local), Ok(peer)) => Some((local, peer)),
                                 _ => None,
@@ -1417,7 +1525,7 @@ async fn connect_client(
                             // Right after TCP connect(), the server may not have returned from
                             // accept() yet (inode 0 on Linux or no fd in lsof on macOS). Retry
                             // briefly while staying strictly fail-closed.
-                            verify_tcp_connection_with_budget(&endpoint_for_conn, tuple, pgid)
+                            verify_tcp_connection_with_budget(&endpoint_for_conn, tuple, owner)
                                 .await?;
                         }
                         Ok::<_, std::io::Error>(TokioIo::new(stream))
@@ -1853,6 +1961,40 @@ mod tests {
     use tonic::transport::Server;
     use tonic::{Request, Response, Status};
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ownership_probe_kills_a_stalled_child() {
+        let start = Instant::now();
+        let err = bounded_output(
+            std::process::Command::new("/bin/sleep").arg("10"),
+            start + Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn dual_socket_requires_the_workload_pid() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let (_server, peer) = listener.accept().unwrap();
+        let endpoint = AsyncEndpoint::Tcp(format!("http://{addr}"));
+        let check = |pid| {
+            verify_socket_owner(
+                &endpoint,
+                Some((peer, addr)),
+                SocketOwner::Process(pid),
+                Instant::now() + Duration::from_secs(3),
+            )
+        };
+        check(i32::try_from(std::process::id()).unwrap()).unwrap();
+        assert!(check(-1).is_err());
+        drop(client);
+    }
+
     fn ts(secs: i64, nanos: i32) -> prost_types::Timestamp {
         prost_types::Timestamp {
             seconds: secs,
@@ -2135,6 +2277,18 @@ mod tests {
         let summary_txt = std::fs::read_to_string(out.join("summary.txt")).unwrap();
         assert!(summary_txt.contains("http_handler"));
         assert!(summary_txt.contains("src/worker.rs:42:5"));
+
+        let graph = result.layout.flamegraph_svg();
+        std::fs::remove_file(&graph).unwrap();
+        std::fs::create_dir(&graph).unwrap();
+        let summary: AsyncTaskSummary = serde_json::from_value(summary_json).unwrap();
+        let mut paths = Vec::new();
+        assert!(
+            write_task_flamegraph_artifacts(&request, &result.layout, &summary, &mut paths)
+                .is_err()
+        );
+        assert!(result.layout.stacks_tasks_busy_folded().is_file());
+        assert!(!paths.contains(&graph));
     }
 
     #[test]

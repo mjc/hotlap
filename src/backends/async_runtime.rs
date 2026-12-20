@@ -450,6 +450,17 @@ pub trait AsyncCollector: Sync {
     /// Returns an error if setup, connection, target execution, or artifact
     /// serialization fails.
     fn collect(&self, request: &ProfileRequest) -> BackendResult<ProfileResult>;
+
+    /// Attach only to the process launched by the OS recorder.
+    ///
+    /// # Errors
+    /// Returns an error if ownership cannot be established or the peer stops.
+    fn collect_dual(
+        &self,
+        request: &ProfileRequest,
+        pid_path: &Path,
+        os_done: &std::sync::atomic::AtomicBool,
+    ) -> BackendResult<ProfileResult>;
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

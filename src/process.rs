@@ -410,7 +410,39 @@ pub fn cancellation_signal() -> Option<i32> {
     None
 }
 
+thread_local! {
+    static PEER_FAILURE: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Bound child processes to a concurrent recorder without synthesizing a user signal.
+pub(crate) fn with_peer_failure<T>(
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PEER_FAILURE.set(self.0.take());
+        }
+    }
+    let _reset = Reset(PEER_FAILURE.replace(Some(flag)));
+    run()
+}
+
+fn check_peer_failure() -> std::io::Result<()> {
+    if PEER_FAILURE.with_borrow(|flag| {
+        flag.as_ref()
+            .is_some_and(|x| x.load(std::sync::atomic::Ordering::Acquire))
+    }) {
+        return Err(std::io::Error::other(
+            "task capture failed; cancelling OS recorder",
+        ));
+    }
+    Ok(())
+}
+
 fn check_cancellation(command: &CommandSpec) -> std::io::Result<()> {
+    check_peer_failure()?;
     #[cfg(unix)]
     let repeated = cancellation::repeated();
     #[cfg(not(unix))]
@@ -1045,6 +1077,7 @@ fn run_owned_process(
     let mut leader_completed = false;
     let has_terminal = terminal.is_some();
     loop {
+        check_peer_failure()?;
         let now = Instant::now();
         if let Some(signal) = scope.signal()
             && !forwarded
@@ -1196,6 +1229,32 @@ mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::{ChildStdout, Command, Stdio};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn peer_failure_stops_an_active_recorder_without_cancelling_later_commands() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let failed = Arc::new(AtomicBool::new(false));
+        let command = super::CommandSpec::new("/bin/sh")
+            .args(["-c", "kill -STOP $$; exec /bin/sleep 10"])
+            .recording();
+        let start = Instant::now();
+        let err = super::with_peer_failure(Arc::clone(&failed), || {
+            super::run_process_with_stop(
+                &command,
+                Some(&mut |_| {
+                    failed.store(true, Ordering::Release);
+                    Ok(())
+                }),
+            )
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("task capture failed"));
+        assert!(start.elapsed() < Duration::from_secs(4));
+        super::check_peer_failure().unwrap();
+    }
 
     fn recorder_ack(stdout: &mut ChildStdout) -> u8 {
         let deadline = Instant::now() + Duration::from_secs(4);

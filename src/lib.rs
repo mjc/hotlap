@@ -678,7 +678,9 @@ fn run_dual_async_profile(
     let (endpoint_url, bind_value) =
         resolve_dual_tcp_endpoint(request.tokio_console_addr.as_deref())?;
 
-    let os_out = request.out_dir.join("os_threads");
+    let private = tempfile::tempdir()?;
+    let pid_path = private.path().join("workload.pid");
+    let os_out = std::path::absolute(&request.out_dir)?.join("os_threads");
     let os_stitch_log = os_out.join(backends::task_stitch::STITCH_LOG_FILE);
     let mut os_request = request.clone();
     os_request.out_dir.clone_from(&os_out);
@@ -687,6 +689,11 @@ fn run_dual_async_profile(
         os_request.duration_secs = cli::DEFAULT_PROFILE_DURATION_SECS;
     }
     let mut wrapped_command = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        r#"printf '%s\n' "$$" > "$1" || exit 1; shift; exec "$@""#.to_owned(),
+        "hotlap-dual".to_owned(),
+        pid_path.to_string_lossy().into_owned(),
         "env".to_owned(),
         format!("TOKIO_CONSOLE_BIND={bind_value}"),
         format!(
@@ -706,17 +713,9 @@ fn run_dual_async_profile(
         attach_request.duration_secs = request.duration_secs.max(60);
     }
 
-    let (os_res, task_res) = std::thread::scope(|scope| {
-        let task_handle = scope.spawn(|| collector.collect(&attach_request));
-        let os_res = run_async_os_threads(&mut os_request, offcpu_choice, runner, platform);
-        let task_res = task_handle
-            .join()
-            .unwrap_or_else(|_| Err("async task collector thread panicked".into()));
-        (os_res, task_res)
-    });
-
-    let os_result = os_res?;
-    let mut task_result = task_res?;
+    let (os_result, mut task_result) = collect_dual(collector, &attach_request, &pid_path, || {
+        run_async_os_threads(&mut os_request, offcpu_choice, runner, platform)
+    })?;
     merge_dual_async_artifacts(
         request,
         &os_result,
@@ -726,6 +725,58 @@ fn run_dual_async_profile(
         platform,
     )?;
     Ok(task_result)
+}
+
+fn collect_dual(
+    collector: &dyn backends::async_runtime::AsyncCollector,
+    request: &ProfileRequest,
+    pid_path: &std::path::Path,
+    run_os: impl FnOnce() -> backends::BackendResult<backends::ProfileResult>,
+) -> backends::BackendResult<(backends::ProfileResult, backends::ProfileResult)> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct NotifyOnDrop<'a>(&'a AtomicBool);
+    impl Drop for NotifyOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let os_done = AtomicBool::new(false);
+    let task_failed = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let task_handle = scope.spawn(|| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                collector.collect_dual(request, pid_path, &os_done)
+            }))
+            .unwrap_or_else(|_| Err("async task collector thread panicked".into()));
+            if !os_done.load(Ordering::Acquire)
+                && !result
+                    .as_ref()
+                    .is_ok_and(|r| r.completion.exit_code() == Ok(0))
+            {
+                task_failed.store(true, Ordering::Release);
+            }
+            result
+        });
+        let os = {
+            let _notify = NotifyOnDrop(&os_done);
+            process::with_peer_failure(Arc::clone(&task_failed), run_os)
+        };
+        let task = task_handle
+            .join()
+            .map_err(|_| "async task collector thread panicked")?;
+        if task_failed.load(Ordering::Acquire) && os.is_err() {
+            let task = task?;
+            return Err(format!(
+                "Tokio task capture failed; see {}",
+                task.layout.tool_errors_log().display()
+            )
+            .into());
+        }
+        Ok((os?, task?))
+    })
 }
 
 fn resolve_dual_tcp_endpoint(raw: Option<&str>) -> backends::BackendResult<(String, String)> {
@@ -746,16 +797,26 @@ fn resolve_dual_tcp_endpoint(raw: Option<&str>) -> backends::BackendResult<(Stri
         let bind = addr.to_string();
         (format!("http://{bind}"), bind)
     };
-    if let Ok(addr) = bind.parse::<std::net::SocketAddr>()
-        && std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
-            .is_ok()
-    {
-        return Err(format!(
-            "endpoint {url} is already accepting connections; choose a free address for --with-os-threads"
-        )
-        .into());
+    let addrs = std::net::ToSocketAddrs::to_socket_addrs(bind.as_str())?.collect::<Vec<_>>();
+    let chosen = addrs
+        .first()
+        .ok_or_else(|| format!("no addresses for {url}"))?;
+    for addr in &addrs {
+        if addr.port() == 0 {
+            return Err("dual capture requires a nonzero endpoint port".into());
+        }
+        if std::net::TcpStream::connect_timeout(addr, std::time::Duration::from_millis(100)).is_ok()
+            || std::net::TcpListener::bind(addr)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+        {
+            return Err(format!(
+                "endpoint {url} is already in use; choose a free address for --with-os-threads"
+            )
+            .into());
+        }
     }
-    Ok((url, bind))
+    // Pin both sides to the same resolution even when localhost is dual-stack.
+    Ok((format!("http://{chosen}"), chosen.to_string()))
 }
 
 fn detect_os_threads_lane_unit(os_dir: &std::path::Path) -> (String, String) {
@@ -979,12 +1040,19 @@ fn merge_dual_async_artifacts(
         "dual capture: OS worker threads + Tokio tasks (separate lanes; do not sum across scopes)"
             .to_owned(),
     );
-    task_result.completion.workload = os_result.completion.workload;
+    task_result.completion = dual_completion(task_result.completion, os_result.completion);
     std::fs::write(
         layout.run_json(),
         serde_json::to_string_pretty(&task_result.manifest)?,
     )?;
     Ok(())
+}
+
+fn dual_completion(
+    task: backends::ProfileCompletion,
+    os: backends::ProfileCompletion,
+) -> backends::ProfileCompletion {
+    if task.exit_code() == Ok(0) { os } else { task }
 }
 
 fn validate_profile_target(
@@ -1749,6 +1817,26 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::io;
+
+    #[test]
+    fn dual_completion_preserves_failures_and_workload_exit() {
+        use backends::{ProfileCompletion, WorkloadOutcome};
+        let success = ProfileCompletion::from_recorder(Some(0), None);
+        let failed = ProfileCompletion {
+            recorder_status: Some(1),
+            workload: WorkloadOutcome::Incomplete,
+            cancellation_signal: None,
+        };
+        for status in [0, 7] {
+            let os = ProfileCompletion {
+                workload: WorkloadOutcome::Completed(status),
+                ..success
+            };
+            assert_eq!(dual_completion(failed, os), failed);
+            assert_eq!(dual_completion(success, os), os);
+        }
+        assert_eq!(dual_completion(success, failed), failed);
+    }
 
     struct BrokenPipeWriter;
 

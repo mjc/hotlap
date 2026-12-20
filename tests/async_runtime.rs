@@ -902,3 +902,52 @@ fn analyze_selects_one_task_lane_and_preserves_frame_names() {
     }
     assert!(hotlap::run_cli(["hotlap", "analyze", dir, "--lane", "missing"]).is_err());
 }
+
+#[cfg(feature = "tokio-console")]
+#[test]
+fn dual_rejects_an_occupied_hostname_before_starting_recorders() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let root = tempfile::tempdir().unwrap();
+    let cli = Cli::parse_from([
+        "hotlap",
+        "async",
+        "--with-os-threads",
+        "--async-endpoint",
+        &endpoint,
+        "--out",
+        root.path().to_str().unwrap(),
+        "--",
+        "workload",
+    ]);
+    let runner = RecordingAsyncRunner::default();
+    let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("already"), "{error}");
+    assert!(runner.programs().is_empty());
+}
+
+#[cfg(feature = "tokio-console")]
+#[test]
+fn dual_os_setup_failure_stops_the_waiting_collector() {
+    let root = tempfile::tempdir().unwrap();
+    let cli = Cli::parse_from([
+        "hotlap",
+        "async",
+        "--with-os-threads",
+        "--frequency",
+        "998",
+        "--out",
+        root.path().to_str().unwrap(),
+        "--",
+        "workload",
+    ]);
+    let runner = RecordingAsyncRunner::default();
+    let start = std::time::Instant::now();
+    let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--frequency"), "{error}");
+    assert!(start.elapsed() < std::time::Duration::from_secs(3));
+}
