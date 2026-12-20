@@ -339,11 +339,11 @@ pub struct ProfileArgs {
 #[derive(Debug, Args)]
 pub struct InlineFrameArgs {
     /// Show DWARF inline frames, matching `perf script`'s default.
-    #[arg(long, action = ArgAction::SetTrue, default_value_t = true)]
+    #[arg(long, action = ArgAction::SetTrue, default_value_t = true, overrides_with = "no_inline")]
     pub inline: bool,
 
     /// Disable DWARF inline frames, matching `perf script --no-inline`.
-    #[arg(long = "no-inline", action = ArgAction::SetTrue)]
+    #[arg(long = "no-inline", action = ArgAction::SetTrue, overrides_with = "inline")]
     pub no_inline: bool,
 }
 
@@ -371,11 +371,11 @@ pub struct FoldArgs {
     pub xctrace_pid: Option<u32>,
 
     /// Weight folded samples by perf sample period (default).
-    #[arg(long, action = ArgAction::SetTrue, default_value_t = true)]
+    #[arg(long, action = ArgAction::SetTrue, default_value_t = true, overrides_with = "no_count_periods")]
     pub count_periods: bool,
 
     /// Count each sample as 1 instead of weighting by sample period.
-    #[arg(long = "no-count-periods", action = ArgAction::SetTrue)]
+    #[arg(long = "no-count-periods", action = ArgAction::SetTrue, overrides_with = "count_periods")]
     pub no_count_periods: bool,
 
     #[arg(long = "no-symbols", action = ArgAction::SetFalse, default_value_t = true)]
@@ -575,7 +575,7 @@ pub struct ParseFlamegraphTopArgs {
     #[arg(long, default_value_t = 30)]
     pub limit: usize,
 
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = 1.0, value_parser = parse_coverage_percent)]
     pub min_percent: f64,
 
     pub input: PathBuf,
@@ -671,7 +671,7 @@ pub struct ParseFlamegraphDiffArgs {
     #[arg(long)]
     pub json: bool,
 
-    #[arg(long, default_value_t = 1.0)]
+    #[arg(long, default_value_t = 1.0, value_parser = parse_coverage_percent)]
     pub min_percent: f64,
 
     pub before: PathBuf,

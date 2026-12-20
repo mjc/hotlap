@@ -189,20 +189,30 @@ where
                 .map(|()| output.exit_code)
                 .map_err(Into::into),
             Err(error) => {
-                if json_output {
-                    std::io::Write::write_all(&mut stream, json_error_envelope(&error).as_bytes())?;
+                if json_output
+                    && let Err(write_error) = std::io::Write::write_all(
+                        &mut stream,
+                        json_error_envelope(&error).as_bytes(),
+                    )
+                    && write_error.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(write_error.into());
                 }
                 Err(error)
             }
         },
     };
     if stream.broken_pipe() {
-        return Ok(cancellation.exit_code().unwrap_or(result.unwrap_or(0)));
+        return Ok(cancellation
+            .exit_code()
+            .unwrap_or_else(|| result.unwrap_or(0)));
     }
     // Flush even on a parse error: samples already delivered are valid text.
     let flushed = std::io::Write::flush(&mut stream);
     if stream.broken_pipe() {
-        return Ok(cancellation.exit_code().unwrap_or(result.unwrap_or(0)));
+        return Ok(cancellation
+            .exit_code()
+            .unwrap_or_else(|| result.unwrap_or(0)));
     }
     flushed?;
     if let Some(exit_code) = cancellation.exit_code() {
@@ -553,44 +563,46 @@ fn validate_profile_target(
 }
 
 fn probe_perf_sched(runner: &impl CommandRunner) -> Result<(), String> {
-    runner
+    let resolved = runner
         .resolve_tool(&tools::PERF)
         .map_err(|error| error.to_string())?;
     let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let command = process::CommandSpec::new("perf").args([
-        "sched".to_string(),
-        "record".to_string(),
-        "-o".to_string(),
-        temporary
-            .path()
-            .join("probe.perf.data")
-            .display()
-            .to_string(),
-        "--".to_string(),
-        "sh".to_string(),
-        "-c".to_string(),
-        ":".to_string(),
-    ]);
+    let command = process::CommandSpec::new(&resolved.launch_program)
+        .args(resolved.launch_args)
+        .args([
+            "sched".to_string(),
+            "record".to_string(),
+            "-o".to_string(),
+            temporary
+                .path()
+                .join("probe.perf.data")
+                .display()
+                .to_string(),
+            "--".to_string(),
+            "sh".to_string(),
+            "-c".to_string(),
+            ":".to_string(),
+        ]);
     check_recorder_probe(runner, &command)
 }
 
 fn probe_bpftrace_offcpu(runner: &impl CommandRunner) -> Result<(), String> {
-    runner
+    let resolved = runner
         .resolve_tool(&tools::BPFTRACE)
         .map_err(|error| error.to_string())?;
     let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
     let output_path = temporary.path().join("probe.bpftrace");
-    // Match the real offcpu_bpftrace_program(duration_secs, true) tracepoints,
-    // helpers, and CLI flags before launching the requested workload.
-    let command = process::CommandSpec::new("bpftrace").args([
-        "-e".to_string(),
-        "tracepoint:sched:sched_process_fork /args->parent_pid == cpid/ { @workload_pid = args->child_pid; } tracepoint:sched:sched_switch { if (pid == @workload_pid && args->prev_state != 0) { @start[args->prev_pid] = nsecs; @stack[args->prev_pid] = kstack(perf); } if (@start[args->next_pid]) { @offcpu[@stack[args->next_pid]] = sum((int64)(nsecs - @start[args->next_pid])); delete(@start[args->next_pid]); delete(@stack[args->next_pid]); } } END { clear(@start); clear(@stack); clear(@workload_pid); clear(@offcpu); }".to_string(),
-        "-c".to_string(),
-        "sh -c :".to_string(),
-        "--unsafe".to_string(),
-        "-o".to_string(),
-        output_path.display().to_string(),
-    ]);
+    let command = process::CommandSpec::new(&resolved.launch_program)
+        .args(resolved.launch_args)
+        .args([
+            "-e".to_string(),
+            backends::offcpu::offcpu_bpftrace_program(1, true),
+            "-c".to_string(),
+            "sh -c :".to_string(),
+            "--unsafe".to_string(),
+            "-o".to_string(),
+            output_path.display().to_string(),
+        ]);
     check_recorder_probe(runner, &command)
 }
 
@@ -1193,4 +1205,87 @@ fn write_perfdata_for_cli<R: CommandRunner>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io;
+
+    struct BrokenPipeWriter;
+
+    impl io::Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ProbeRunner {
+        commands: RefCell<Vec<process::CommandSpec>>,
+    }
+
+    impl CommandRunner for ProbeRunner {
+        fn resolve_tool(&self, tool: &tools::ToolSpec) -> io::Result<tools::ResolvedTool> {
+            Ok(tools::ResolvedTool {
+                name: tool.name.to_string(),
+                path: format!("/opt/bin/{}", tool.name),
+                source: tools::ToolSource::Path,
+                version: None,
+                launch_program: "/opt/bin/wrapper".to_string(),
+                launch_args: vec![tool.name.to_string()],
+            })
+        }
+
+        fn run(&self, command: &process::CommandSpec) -> io::Result<process::CommandOutput> {
+            self.commands.borrow_mut().push(command.clone());
+            Ok(process::CommandOutput {
+                status_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn json_error_emission_ignores_broken_pipe() {
+        let mut stderr = Vec::new();
+        let exit_code = run_cli_to_writers(
+            [
+                "hotlap",
+                "plumbing",
+                "summarize",
+                "--json",
+                "/nonexistent/hotlap-broken-pipe-dir",
+            ],
+            BrokenPipeWriter,
+            &mut stderr,
+        )
+        .expect("broken pipe during JSON error emission should not fail");
+        assert_eq!(exit_code, 0);
+    }
+
+    #[test]
+    fn offcpu_probes_use_resolved_launcher_and_shared_bpftrace_program() {
+        let runner = ProbeRunner {
+            commands: RefCell::new(Vec::new()),
+        };
+        probe_perf_sched(&runner).expect("perf probe");
+        probe_bpftrace_offcpu(&runner).expect("bpftrace probe");
+
+        let commands = runner.commands.borrow();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0].program, "/opt/bin/wrapper");
+        assert_eq!(commands[0].args[0], "perf");
+        assert_eq!(commands[1].program, "/opt/bin/wrapper");
+        assert_eq!(commands[1].args[0], "bpftrace");
+        assert_eq!(
+            commands[1].args[2],
+            backends::offcpu::offcpu_bpftrace_program(1, true)
+        );
+    }
 }

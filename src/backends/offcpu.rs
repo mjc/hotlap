@@ -134,7 +134,7 @@ pub fn build_perf_cpu_clock_command(
     )
 }
 
-fn offcpu_bpftrace_program(duration_secs: u32, supervised: bool) -> String {
+pub(crate) fn offcpu_bpftrace_program(duration_secs: u32, supervised: bool) -> String {
     let (setup, target, cleanup) = if supervised {
         (
             "tracepoint:sched:sched_process_fork /args->parent_pid == cpid/ { @workload_pid = args->child_pid; }",

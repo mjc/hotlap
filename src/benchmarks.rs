@@ -492,7 +492,10 @@ fn parse_folded_counts(folded: &str) -> Result<BTreeMap<String, u64>, String> {
         let count = count
             .parse::<u64>()
             .map_err(|error| format!("folded stack count is invalid: {error}"))?;
-        *counts.entry(stack.to_string()).or_insert(0) += count;
+        let entry = counts.entry(stack.to_string()).or_insert(0_u64);
+        *entry = (*entry)
+            .checked_add(count)
+            .ok_or_else(|| format!("folded stack count overflow for stack: {stack}"))?;
     }
     Ok(counts)
 }
@@ -555,8 +558,10 @@ where
 {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let written = self.inner.write(buf)?;
-        self.bytes += written;
-        self.lines += buf[..written].iter().filter(|byte| **byte == b'\n').count();
+        self.bytes = self.bytes.saturating_add(written);
+        self.lines = self
+            .lines
+            .saturating_add(buf[..written].iter().filter(|byte| **byte == b'\n').count());
         Ok(written)
     }
 
@@ -628,6 +633,19 @@ impl LineChannelWriter {
         }
         Ok(())
     }
+
+    fn finish(&mut self) -> std::io::Result<()> {
+        self.emit_complete_lines()?;
+        if !self.buffer.is_empty() {
+            let line = std::mem::take(&mut self.buffer);
+            let line = String::from_utf8(line)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            self.sender.send(line).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "receiver closed")
+            })?;
+        }
+        Ok(())
+    }
 }
 
 impl Write for LineChannelWriter {
@@ -675,6 +693,74 @@ type SpawnedFlamegraph = (
     thread::JoinHandle<Result<Vec<u8>, String>>,
 );
 
+struct HashedChildGuard {
+    child: std::process::Child,
+    svg_thread: Option<thread::JoinHandle<Result<SvgDigest, String>>>,
+    stderr_thread: Option<thread::JoinHandle<Result<Vec<u8>, String>>>,
+    program: &'static str,
+}
+
+impl HashedChildGuard {
+    fn finish(mut self) -> Result<SvgDigest, String> {
+        let svg_thread = self
+            .svg_thread
+            .take()
+            .ok_or_else(|| format!("{} stdout thread already joined", self.program))?;
+        let stderr_thread = self
+            .stderr_thread
+            .take()
+            .ok_or_else(|| format!("{} stderr thread already joined", self.program))?;
+        finish_hashed_child(&mut self.child, svg_thread, stderr_thread, self.program)
+    }
+}
+
+impl Drop for HashedChildGuard {
+    fn drop(&mut self) {
+        if self.svg_thread.is_some() || self.stderr_thread.is_some() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(handle) = self.svg_thread.take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = self.stderr_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+struct CollapseChildGuard {
+    child: std::process::Child,
+    stderr_thread: Option<thread::JoinHandle<Result<Vec<u8>, String>>>,
+}
+
+impl CollapseChildGuard {
+    fn finish(mut self) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+        let status = self
+            .child
+            .wait()
+            .map_err(|error| format!("failed to wait for inferno-collapse-perf: {error}"))?;
+        let stderr_thread = self
+            .stderr_thread
+            .take()
+            .ok_or_else(|| "inferno-collapse-perf stderr thread already joined".to_string())?;
+        let stderr = join_io_thread(stderr_thread, "inferno-collapse-perf stderr")?;
+        Ok((status, stderr))
+    }
+}
+
+impl Drop for CollapseChildGuard {
+    fn drop(&mut self) {
+        if self.stderr_thread.is_some() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(handle) = self.stderr_thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 fn run_hotlap_stream<R>(
     perf_data: &Path,
     runner: &R,
@@ -687,8 +773,15 @@ where
 {
     let perf_data = perf_data.to_path_buf();
     let started = Instant::now();
-    let (mut flamegraph, flamegraph_stdin, svg_thread, stderr_thread) =
+    // Declared before `writer` so the child's stdin pipe closes before Drop kills/joins.
+    let (flamegraph, flamegraph_stdin, svg_thread, stderr_thread) =
         spawn_inferno_flamegraph_process(runner, "Hot Lap comparison")?;
+    let flamegraph_guard = HashedChildGuard {
+        child: flamegraph,
+        svg_thread: Some(svg_thread),
+        stderr_thread: Some(stderr_thread),
+        program: "inferno-flamegraph",
+    };
     let line_writer = LineChannelWriter::new(line_sender);
     let tee = TeeWriter::new(
         line_writer,
@@ -714,14 +807,12 @@ where
         .flush()
         .map_err(|error| format!("failed to flush hotlap comparison output: {error}"))?;
     let elapsed = started.elapsed();
-    let (tee, (folded_bytes, folded_lines)) = writer.into_inner_and_counts();
+    let (mut tee, (folded_bytes, folded_lines)) = writer.into_inner_and_counts();
+    tee.left
+        .finish()
+        .map_err(|error| format!("failed to flush final hotlap comparison line: {error}"))?;
     drop(tee);
-    let svg = finish_hashed_child(
-        &mut flamegraph,
-        svg_thread,
-        stderr_thread,
-        "inferno-flamegraph",
-    )?;
+    let svg = flamegraph_guard.finish()?;
     Ok(ProducerResult {
         report: FoldBenchmarkReport {
             input: perf_data,
@@ -766,19 +857,32 @@ where
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("failed to run inferno-collapse-perf: {error}"))?;
-    let mut collapse_stdout = collapse
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture inferno-collapse-perf stdout".to_string())?;
-    let collapse_stderr = collapse
-        .stderr
-        .take()
-        .ok_or_else(|| "failed to capture inferno-collapse-perf stderr".to_string())?;
-    let collapse_stderr_thread = thread::spawn(move || read_all(collapse_stderr));
+    let Some(mut collapse_stdout) = collapse.stdout.take() else {
+        let _ = collapse.kill();
+        let _ = collapse.wait();
+        return Err("failed to capture inferno-collapse-perf stdout".to_string());
+    };
+    let Some(collapse_stderr) = collapse.stderr.take() else {
+        let _ = collapse.kill();
+        let _ = collapse.wait();
+        return Err("failed to capture inferno-collapse-perf stderr".to_string());
+    };
     let mut collapse_stdin = collapse.stdin.take();
+    let collapse_stderr_thread = thread::spawn(move || read_all(collapse_stderr));
+    let collapse_guard = CollapseChildGuard {
+        child: collapse,
+        stderr_thread: Some(collapse_stderr_thread),
+    };
 
-    let (mut flamegraph, flamegraph_stdin, svg_thread, stderr_thread) =
+    // Declared before `writer` so stdin pipes close before Drop kills/joins.
+    let (flamegraph, flamegraph_stdin, svg_thread, stderr_thread) =
         spawn_inferno_flamegraph_process(runner, "Hot Lap comparison")?;
+    let flamegraph_guard = HashedChildGuard {
+        child: flamegraph,
+        svg_thread: Some(svg_thread),
+        stderr_thread: Some(stderr_thread),
+        program: "inferno-flamegraph",
+    };
     let line_writer = LineChannelWriter::new(line_sender);
     let tee = TeeWriter::new(
         line_writer,
@@ -814,23 +918,26 @@ where
             }
             None => None,
         };
-        std::io::copy(&mut collapse_stdout, &mut writer)
-            .map_err(|error| format!("failed to stream inferno-collapse-perf output: {error}"))?;
-        writer
-            .flush()
-            .map_err(|error| format!("failed to flush inferno comparison output: {error}"))?;
-        if let Some(thread) = export_thread {
-            match thread.join() {
-                Ok(result) => result?,
-                Err(_) => return Err("perf script export thread panicked".to_string()),
-            }
-        }
+        let copy_result = std::io::copy(&mut collapse_stdout, &mut writer)
+            .map_err(|error| format!("failed to stream inferno-collapse-perf output: {error}"))
+            .and_then(|_| {
+                writer
+                    .flush()
+                    .map_err(|error| format!("failed to flush inferno comparison output: {error}"))
+            });
+        // Join export thread even if streaming failed so pipes/errors are collected cleanly.
+        let export_result = match export_thread {
+            Some(thread) => match thread.join() {
+                Ok(result) => result,
+                Err(_) => Err("perf script export thread panicked".to_string()),
+            },
+            None => Ok(()),
+        };
+        copy_result?;
+        export_result?;
         Ok(())
     })?;
-    let status = collapse
-        .wait()
-        .map_err(|error| format!("failed to wait for inferno-collapse-perf: {error}"))?;
-    let stderr = join_io_thread(collapse_stderr_thread, "inferno-collapse-perf stderr")?;
+    let (status, stderr) = collapse_guard.finish()?;
     if !status.success() {
         return Err(format!(
             "inferno-collapse-perf exited with {status}: {}",
@@ -838,14 +945,12 @@ where
         ));
     }
     let elapsed = started.elapsed();
-    let (tee, (folded_bytes, folded_lines)) = writer.into_inner_and_counts();
+    let (mut tee, (folded_bytes, folded_lines)) = writer.into_inner_and_counts();
+    tee.left
+        .finish()
+        .map_err(|error| format!("failed to flush final inferno comparison line: {error}"))?;
     drop(tee);
-    let svg = finish_hashed_child(
-        &mut flamegraph,
-        svg_thread,
-        stderr_thread,
-        "inferno-flamegraph",
-    )?;
+    let svg = flamegraph_guard.finish()?;
     Ok(ProducerResult {
         report: FoldBenchmarkReport {
             input: perf_script.unwrap_or(perf_data),
@@ -877,18 +982,24 @@ where
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("failed to run inferno-flamegraph: {error}"))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "failed to open inferno-flamegraph stdin".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "failed to capture inferno-flamegraph stdout".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "failed to capture inferno-flamegraph stderr".to_string())?;
+    let Some(stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("failed to open inferno-flamegraph stdin".to_string());
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("failed to capture inferno-flamegraph stdout".to_string());
+    };
+    let Some(stderr) = child.stderr.take() else {
+        drop(stdin);
+        drop(stdout);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("failed to capture inferno-flamegraph stderr".to_string());
+    };
     let svg_thread = thread::spawn(move || hash_reader(stdout));
     let stderr_thread = thread::spawn(move || read_all(stderr));
     Ok((child, stdin, svg_thread, stderr_thread))
@@ -1079,5 +1190,24 @@ mod tests {
         assert!(!diff.matches);
         assert_eq!(diff.only_hotlap, vec!["c 2"]);
         assert_eq!(diff.only_inferno, vec!["b 3"]);
+    }
+
+    #[test]
+    fn line_channel_writer_finish_emits_trailing_line_without_newline() {
+        let (tx, rx) = sync_channel(4);
+        let mut writer = LineChannelWriter::new(tx);
+        writer.write_all(b"first 1\nsecond 2").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(rx.recv().unwrap(), "first 1");
+        assert!(rx.try_recv().is_err());
+
+        writer.finish().unwrap();
+        assert_eq!(rx.recv().unwrap(), "second 2");
+    }
+
+    #[test]
+    fn parse_folded_counts_rejects_u64_overflow() {
+        let input = format!("app {}\napp 1\n", u64::MAX);
+        assert!(parse_folded_counts(&input).is_err());
     }
 }

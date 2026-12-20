@@ -132,6 +132,20 @@ fn parses_xctrace_cpu_symbols() {
     assert!((profile.total_weight - 15.5).abs() < f64::EPSILON);
 }
 
+#[test]
+fn invalid_weight_row_does_not_lock_weight_unit() {
+    let xml = "\
+<table>
+  <row><symbol>bad::row</symbol><cycle-weight>N/A</cycle-weight></row>
+  <row><symbol>good::row</symbol><weight>10</weight></row>
+</table>";
+
+    let profile = parse_cpu_profile_for_pid(xml, None).expect("valid nanoseconds profile");
+    assert_eq!(profile.weight_unit, XctraceWeightUnit::Nanoseconds);
+    assert_eq!(profile.rows.len(), 1);
+    assert_eq!(profile.rows[0].symbol, "good::row");
+}
+
 proptest! {
     #[test]
     fn property_parses_all_well_formed_rows_in_order(

@@ -57,14 +57,14 @@ impl<'a> CpuSummary<'a> {
         for s in samples {
             let weight = if unit == "samples" { 1 } else { s.weight };
             if let Some(time) = s.time {
-                let offset = (time - first.unwrap_or(time)) / width * width;
+                let offset = time.saturating_sub(first.unwrap_or(time)) / width * width;
                 let bucket = buckets.entry(offset).or_insert(TimelineBucket {
                     start_offset_ns: offset,
                     samples: 0,
                     weighted_samples: 0,
                 });
-                bucket.samples += 1;
-                bucket.weighted_samples += weight;
+                bucket.samples = bucket.samples.saturating_add(1);
+                bucket.weighted_samples = bucket.weighted_samples.saturating_add(weight);
             } else {
                 untimed += 1;
             }
@@ -82,8 +82,8 @@ impl<'a> CpuSummary<'a> {
                 last_sample_ns: None,
                 cpus: Vec::new(),
             });
-            t.samples += 1;
-            t.weighted_samples += weight;
+            t.samples = t.samples.saturating_add(1);
+            t.weighted_samples = t.weighted_samples.saturating_add(weight);
             if let Some(time) = s.time {
                 t.first_sample_ns = Some(t.first_sample_ns.map_or(time, |v| v.min(time)));
                 t.last_sample_ns = Some(t.last_sample_ns.map_or(time, |v| v.max(time)));
@@ -103,7 +103,7 @@ impl<'a> CpuSummary<'a> {
             bucket_width_ns: width,
             first_sample_ns: first,
             last_sample_ns: last,
-            duration_ns: first.zip(last).map(|(a, b)| b - a),
+            duration_ns: first.zip(last).map(|(a, b)| b.saturating_sub(a)),
             untimed_samples: untimed,
             buckets: buckets.into_values().collect(),
         };

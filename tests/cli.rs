@@ -958,3 +958,125 @@ proptest! {
         prop_assert_eq!(profile.command, command);
     }
 }
+
+#[test]
+fn boolean_pair_flags_honor_last_flag_order() {
+    let cases = [
+        (vec!["hotlap", "plumbing", "fold", "perf.data"], true, true),
+        (
+            vec!["hotlap", "plumbing", "fold", "--no-inline", "perf.data"],
+            false,
+            true,
+        ),
+        (
+            vec![
+                "hotlap",
+                "plumbing",
+                "fold",
+                "--no-inline",
+                "--inline",
+                "perf.data",
+            ],
+            true,
+            true,
+        ),
+        (
+            vec![
+                "hotlap",
+                "plumbing",
+                "fold",
+                "--inline",
+                "--no-inline",
+                "perf.data",
+            ],
+            false,
+            true,
+        ),
+        (
+            vec![
+                "hotlap",
+                "plumbing",
+                "fold",
+                "--no-count-periods",
+                "perf.data",
+            ],
+            true,
+            false,
+        ),
+        (
+            vec![
+                "hotlap",
+                "plumbing",
+                "fold",
+                "--no-count-periods",
+                "--count-periods",
+                "perf.data",
+            ],
+            true,
+            true,
+        ),
+        (
+            vec![
+                "hotlap",
+                "plumbing",
+                "fold",
+                "--count-periods",
+                "--no-count-periods",
+                "perf.data",
+            ],
+            true,
+            false,
+        ),
+    ];
+    for (args, expected_inline, expected_count_periods) in cases {
+        let cli = Cli::parse_from(args.clone());
+        match cli.command {
+            CliCommand::Plumbing {
+                command: PlumbingCommand::Fold(fold),
+            } => {
+                assert_eq!(fold.inline_frames.enabled(), expected_inline, "{args:?}");
+                assert_eq!(
+                    fold.count_periods_enabled(),
+                    expected_count_periods,
+                    "{args:?}"
+                );
+            }
+            other => panic!("unexpected command for {args:?}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn plumbing_parse_flamegraph_validates_min_percent() {
+    for bad in ["-1", "101", "NaN", "inf"] {
+        assert!(
+            Cli::try_parse_from([
+                "hotlap",
+                "plumbing",
+                "parse",
+                "flamegraph",
+                "top",
+                "--min-percent",
+                bad,
+                "profile.svg",
+            ])
+            .is_err(),
+            "top should reject min-percent={bad}"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hotlap",
+                "plumbing",
+                "parse",
+                "flamegraph",
+                "diff",
+                "--min-percent",
+                bad,
+                "before.svg",
+                "after.svg",
+            ])
+            .is_err(),
+            "diff should reject min-percent={bad}"
+        );
+    }
+}

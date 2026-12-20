@@ -76,7 +76,7 @@ impl ProfileAggregate {
         }
         if let Some(time) = sample.time {
             self.last = Some(self.last.map_or(time, |last| last.max(time)));
-            let start_offset_ns = (time - first.unwrap_or(time)) / width * width;
+            let start_offset_ns = time.saturating_sub(first.unwrap_or(time)) / width * width;
             let bucket = self
                 .buckets
                 .entry(start_offset_ns)
@@ -128,7 +128,9 @@ impl ProfileAggregate {
                 bucket_width_ns,
                 first_sample_ns: first,
                 last_sample_ns: self.last,
-                duration_ns: first.zip(self.last).map(|(first, last)| last - first),
+                duration_ns: first
+                    .zip(self.last)
+                    .map(|(first, last)| last.saturating_sub(first)),
                 untimed_samples: self.untimed_samples,
                 buckets: self.buckets.into_values().collect(),
             },

@@ -31,6 +31,9 @@ pub struct XctraceCpuRow {
     pub weight: f64,
 }
 
+/// Parses exported CPU samples, returning an empty profile on error.
+///
+/// Prefer [`parse_cpu_profile_for_pid`] when callers need explicit parse errors.
 #[must_use]
 pub fn parse_cpu_profile(xml: &str) -> XctraceCpuProfile {
     parse_cpu_profile_for_pid(xml, None).unwrap_or(XctraceCpuProfile {
@@ -94,20 +97,22 @@ pub(crate) fn visit_cpu_profile(
         } else {
             XctraceWeightUnit::Nanoseconds
         };
+        let raw = resolve_cell(weight, &ids)?
+            .text()
+            .unwrap_or_default()
+            .trim();
+        let weight_value = raw.parse::<f64>().ok();
+        let Some(weight_value) = weight_value.filter(|value| value.is_finite() && *value >= 0.0)
+        else {
+            continue;
+        };
         if weight_unit.is_some_and(|unit| unit != row_unit)
             || weight_cells.any(|cell| cell.tag_name() != weight.tag_name())
         {
             return Err("mixed xctrace weight units (nanoseconds and cycles)".to_string());
         }
         weight_unit = Some(row_unit);
-        let raw = resolve_cell(weight, &ids)?
-            .text()
-            .unwrap_or_default()
-            .trim();
-        let weight = raw.parse::<f64>().ok();
-        let Some(weight) = weight.filter(|value| value.is_finite() && *value >= 0.0) else {
-            continue;
-        };
+        let weight = weight_value;
         let mut frames = Vec::new();
         if let Some(symbol) = row.children().find(|node| node.has_tag_name("symbol")) {
             frames.extend(
