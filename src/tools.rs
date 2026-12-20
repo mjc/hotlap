@@ -61,12 +61,23 @@ impl ToolSpec {
 
     fn probe_command(self, program: &str) -> CommandSpec {
         match self.name {
+            "leaks" | "malloc_history" => CommandSpec::new(program).arg("-help"),
             "xctrace" => CommandSpec::new(program).arg("version"),
             "inferno-flamegraph" | "inferno-collapse-perf" => {
                 CommandSpec::new(program).arg("--help")
             }
             _ => CommandSpec::new(program).arg("--version"),
         }
+    }
+
+    fn probe_succeeded(self, output: &crate::process::CommandOutput) -> bool {
+        // malloc_history prints its usage and exits 255 when asked for help.
+        output.status_code == Some(0)
+            || (self.name == "malloc_history"
+                && output.status_code == Some(255)
+                && [&output.stdout, &output.stderr]
+                    .iter()
+                    .any(|bytes| String::from_utf8_lossy(bytes).contains("Usage: malloc_history")))
     }
 
     fn accepts_probe_output(self, probe_output: Option<&str>) -> bool {
@@ -83,7 +94,7 @@ impl ToolSpec {
 
     fn reported_version(self, stdout: &[u8], stderr: &[u8]) -> Option<String> {
         match self.name {
-            "inferno-flamegraph" | "inferno-collapse-perf" => None,
+            "inferno-flamegraph" | "inferno-collapse-perf" | "leaks" | "malloc_history" => None,
             _ => first_output_line(stdout, stderr),
         }
     }
@@ -91,6 +102,12 @@ impl ToolSpec {
     fn missing_tool_error(self) -> String {
         if self.name == "pyroclast-addr2line" {
             return "the optional GNU backend requires pyroclast-addr2line; install the repository's .#pyroclast-addr2line package, or use the default --symbolizer rust-addr2line".to_owned();
+        }
+        if matches!(self.name, "leaks" | "malloc_history") {
+            return format!(
+                "{} is required for macOS heap profiling. Check /usr/bin on PATH",
+                self.name
+            );
         }
         match self.kind {
             ToolKind::AppleProvided => format!(
@@ -364,7 +381,7 @@ where
         program: &str,
     ) -> std::io::Result<Option<String>> {
         let output = self.runner.run(&tool.probe_command(program))?;
-        if output.status_code != Some(0) {
+        if !tool.probe_succeeded(&output) {
             return Err(command_probe_error(
                 &format!("{program} probe failed"),
                 &output,
@@ -453,7 +470,7 @@ where
     }
     let output = runner.run(&tool.probe_command(&resolved.path));
     match output {
-        Ok(output) if output.status_code == Some(0) => ToolVersion {
+        Ok(output) if tool.probe_succeeded(&output) => ToolVersion {
             name: tool.name.to_string(),
             path: Some(resolved.path),
             source: Some(resolved.source),
@@ -557,6 +574,8 @@ pub const HEAPTRACK_PRINT: ToolSpec = nix_utility("heaptrack_print", "heaptrack"
 pub const STRACE: ToolSpec = nix_tool("strace");
 pub const BPFTRACE: ToolSpec = nix_tool("bpftrace");
 pub const VALGRIND: ToolSpec = nix_tool("valgrind");
+pub const LEAKS: ToolSpec = ToolSpec::apple_provided("leaks");
+pub const MALLOC_HISTORY: ToolSpec = ToolSpec::apple_provided("malloc_history");
 pub const XCTRACE: ToolSpec = ToolSpec::apple_provided("xctrace");
 
 const COMMON_TOOLS: &[ToolSpec] = &[
@@ -585,6 +604,8 @@ const MACOS_TOOLS: &[ToolSpec] = &[
     TOKIO_CONSOLE,
     ADDR2LINE,
     XCTRACE,
+    LEAKS,
+    MALLOC_HISTORY,
 ];
 
 #[must_use]
@@ -602,6 +623,8 @@ pub fn tool_spec_named(name: &str) -> Option<ToolSpec> {
         "bpftrace" => Some(BPFTRACE),
         "valgrind" => Some(VALGRIND),
         "xctrace" => Some(XCTRACE),
+        "leaks" => Some(LEAKS),
+        "malloc_history" => Some(MALLOC_HISTORY),
         _ => None,
     }
 }

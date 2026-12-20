@@ -470,6 +470,9 @@ where
         cli::ProfileKind::Latency if platform == "linux" => {
             StraceBackend::new(runner).profile(&request)?
         }
+        cli::ProfileKind::Memory if platform == "macos" => {
+            backends::macos_heap::MacosHeapBackend(runner).profile(&request)?
+        }
         cli::ProfileKind::Memory if platform == "linux" => {
             HeaptrackBackend::new(runner).profile(&request)?
         }

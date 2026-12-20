@@ -530,8 +530,7 @@ proptest! {
                     .iter()
                     .filter(|tool| tool.kind == ToolKind::AppleProvided)
                     .collect::<Vec<_>>();
-                prop_assert_eq!(apple_provided.len(), 1);
-                prop_assert_eq!(apple_provided[0].name, "xctrace");
+                prop_assert_eq!(apple_provided.iter().map(|t| t.name).collect::<Vec<_>>(), ["xctrace","leaks","malloc_history"]);
             }
             _ => {
                 prop_assert!(tools.iter().all(|tool| tool.kind == ToolKind::NixManaged));

@@ -13,6 +13,7 @@ pub enum BackendName {
     Fake,
     LinuxPerf,
     MacosXctrace,
+    MacosMallocHistory,
     Heaptrack,
     Strace,
     Offcpu,

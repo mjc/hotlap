@@ -1,6 +1,7 @@
 pub mod fake;
 pub mod heaptrack;
 pub mod linux_perf;
+pub(crate) mod macos_heap;
 pub mod macos_xctrace;
 pub mod offcpu;
 pub mod strace;

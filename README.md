@@ -109,19 +109,36 @@ applied per category. Their coverage overlaps and must not be added together.
 Profile runs write a Pyroclast artifact directory containing the command, stdout/stderr logs,
 raw profiler output, summaries, tool diagnostics, and a `run.json` manifest.
 The manifest separates `requested_controls` from native `measurement` metadata.
-For xctrace, measurement records the CPU Profiler template and exported weight unit,
-not perf sampling or unwinding settings. Unsupported overrides are rejected before recording.
+On macOS, xctrace records the template and native unit. CPU profiles include
+`stacks.folded` and `flamegraph.svg`. The graph uses cycles for CPU Profiler and
+nanoseconds for Time Profiler. Legacy fractional weights use sample counts in the
+graph. Compare profiles with matching units.
 
-CPU profiling on Linux records with `perf`; on macOS it uses Apple's `xctrace`. Memory
-profiling currently uses `heaptrack`, and syscall latency uses `strace` on Linux. Blocked-time
-profiling checks `perf sched` access first, falling back to a checked `bpftrace`; use
-`--offcpu-method perf-sched|bpftrace` to override that choice. The scheduler report tracks the
-launched process and its threads. Bpftrace captures kernel stacks at switch-out and charges
-them when the thread resumes. These modes do not include child processes.
+To profile a running process on Linux or macOS, give its PID and recording duration.
+Linux also accepts individual thread IDs. The other profiles launch a command.
 
-`async` runs the blocked-time path for executor and worker-thread stalls. It reports OS thread
-waiting rather than individual futures or runtime tasks. Linux CPU profiling supports process
-and thread attachment; the other backends reject attachment before launching a workload.
+```sh
+pyroclast cpu --pid 1234 --duration-secs 30 --out run
+pyroclast analyze run/flamegraph.svg top --self
+```
+
+On macOS, `latency` reports elapsed time in system calls and Mach traps for the target
+PID. `offcpu` and `async` report per-thread nanoseconds in each scheduler state.
+Blocked time excludes the initial suspension at trace time zero. Runnable and
+preempted time appear separately. Waits on different threads can overlap.
+`async` measures worker threads and cannot attribute waits to individual futures.
+
+On Linux, blocked-time profiling checks `perf sched` access first, then tries
+`bpftrace`. Use `--offcpu-method perf-sched|bpftrace` to select one. Both track the
+launched process and its threads. Bpftrace captures kernel stacks at switch-out
+and charges them when the thread resumes.
+
+macOS heap profiling records allocation and free stacks with
+`MallocStackLoggingNoCompact`, saves a memory graph at normal exit and computes
+the peak live heap from `malloc_history`. It excludes VM regions. Leave
+`MallocStackLogging` unset so adjacent allocations and frees are retained.
+Full histories can take substantial disk space and memory. The graph omits
+allocation contents, but the artifacts can still contain symbols and paths.
 
 `--name` labels the saved run. `--json` returns the run manifest with artifact paths on stdout;
 failed CLI profiles return a JSON error and a nonzero exit status. A rerun clears prior generated
@@ -138,20 +155,23 @@ Supported recorder selection:
 | Question | Host | Target | Automatic recorder | Requirements |
 | --- | --- | --- | --- | --- |
 | CPU hotspots | Linux | Command, PID, or thread IDs | perf; direct folding and built-in SVG | perf access, usable stacks/symbols |
-| CPU hotspots | macOS | Command | xctrace | Xcode, recording permission |
+| CPU hotspots | macOS | Command or PID | xctrace CPU Profiler | Xcode, recording permission |
+| Allocation growth | macOS | Command | leaks and malloc_history | Target permits stack logging and exits normally |
+| Syscall latency | macOS | Command | xctrace System Trace | Xcode, syscall intervals |
+| Blocked or async worker threads | macOS | Command | xctrace System Trace | Xcode, thread-state intervals |
 | Allocation growth | Linux | Command | heaptrack | heaptrack and heaptrack_print |
 | Syscall latency | Linux | Command | strace | ptrace permission |
 | Blocked or async worker threads | Linux | Command | perf sched, then bpftrace if perf is unavailable or unusable | scheduler trace access; bpftrace for stack attribution |
 
 Other host/question/target combinations report an unsupported case before launching. Tool
-availability is checked before recording. Automatic blocked-time selection probes recorder access
+availability is checked before recording. On Linux, automatic blocked-time selection probes recorder access
 using a disposable recording or a brief tracepoint/stack-helper check before launching the workload.
 Permission or recording failures after launch are reported rather
 than retrying a workload that may already have run. Missing tools identify the package to install;
 generic profiling does not require Cargo or a Rust toolchain. `perf sched` provides scheduler
 wait totals, while the bpftrace alternative additionally attributes waiting to captured kernel stacks.
 
-Default CPU profile summaries aggregate file metadata with bounded read windows. Their storage
+Default Linux CPU profile summaries aggregate file metadata with bounded read windows. Their storage
 grows with distinct threads, CPUs, and sparse timeline buckets, rather than sample count. The
 explicit detailed perf analysis and retained-summary APIs still retain samples and callchains.
 Folding uses bounded read windows. Performance claims must compare equivalent

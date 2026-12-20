@@ -18,7 +18,7 @@ pyroclast cpu --pid PID --duration-secs 120 --out artifacts/attach
 cargo pyroclast --profile profiling cpu -- ARGS
 ```
 
-Linux backends: perf, heaptrack, perf sched, strace respectively. macOS CPU uses xctrace. Cargo's `profiling` profile must exist; use optimized builds with debug symbols. `--duration-secs` bounds CPU attachment, not launched commands. Bound long workloads themselves. Keep artifacts in the project, not `/tmp`; time the profiled run instead of repeating it solely for timing.
+Linux backends: perf, heaptrack, perf sched, strace respectively. macOS uses xctrace CPU Profiler for commands and PID attachment, System Trace for syscall and worker waits, and leaks with malloc_history for heap capture. Leave MallocStackLogging unset. Compare CPU graphs with matching weight units. Cargo's `profiling` profile must exist; use optimized builds with debug symbols. `--duration-secs` bounds CPU attachment, not launched commands. Bound long workloads themselves. Keep artifacts in the project, not `/tmp`; time the profiled run instead of repeating it solely for timing.
 
 ## Existing Data
 

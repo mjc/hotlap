@@ -141,12 +141,13 @@ fn relative_path_from_segments(segments: &[String]) -> PathBuf {
 }
 
 fn backend_name_from_case(case: u8) -> BackendName {
-    match case % 6 {
+    match case % 7 {
         0 => BackendName::Fake,
         1 => BackendName::LinuxPerf,
         2 => BackendName::MacosXctrace,
         3 => BackendName::Heaptrack,
         4 => BackendName::Strace,
+        5 => BackendName::MacosMallocHistory,
         _ => BackendName::Offcpu,
     }
 }
@@ -156,6 +157,7 @@ fn backend_name_json(name: BackendName) -> &'static str {
         BackendName::Fake => "fake",
         BackendName::LinuxPerf => "linux_perf",
         BackendName::MacosXctrace => "macos_xctrace",
+        BackendName::MacosMallocHistory => "macos_malloc_history",
         BackendName::Heaptrack => "heaptrack",
         BackendName::Strace => "strace",
         BackendName::Offcpu => "offcpu",
