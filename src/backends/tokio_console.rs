@@ -544,7 +544,10 @@ async fn wait_for_client(
         )
         .await
         {
-            Ok((Ok(client), _)) => {
+            Ok((_, Some(sig))) | Err(CancelOrTimeout::Cancelled(sig)) => {
+                return Ok(ConnectResult::Interrupted(sig));
+            }
+            Ok((Ok(client), None)) => {
                 // Reject a connection if the launched child already exited (its listener
                 // ownership is verified inside the connector on every connect/reconnect).
                 if let Some(c) = child.as_mut()
@@ -564,10 +567,7 @@ async fn wait_for_client(
                 }
                 return Ok(ConnectResult::Connected(client));
             }
-            Ok((Err(error), _)) => error.to_string(),
-            Err(CancelOrTimeout::Cancelled(sig)) => {
-                return Ok(ConnectResult::Interrupted(sig));
-            }
+            Ok((Err(error), None)) => error.to_string(),
             Err(CancelOrTimeout::TimedOut) => "connect timed out".to_owned(),
         };
         let exited = if let Some(c) = child.as_mut() {
@@ -619,8 +619,11 @@ async fn open_update_stream(
 ) -> BackendResult<StreamOpenResult> {
     let call = Box::pin(client.watch_updates(InstrumentRequest {}));
     match run_cancellable(deadline, call).await {
-        Ok((Ok(response), _)) => Ok(StreamOpenResult::Opened(response.into_inner())),
-        Ok((Err(status), _)) => {
+        Ok((_, Some(sig))) | Err(CancelOrTimeout::Cancelled(sig)) => {
+            Ok(StreamOpenResult::Interrupted(sig))
+        }
+        Ok((Ok(response), None)) => Ok(StreamOpenResult::Opened(response.into_inner())),
+        Ok((Err(status), None)) => {
             if let Some(mut c) = child.take() {
                 c.terminate_and_wait().await;
             }
@@ -630,7 +633,6 @@ async fn open_update_stream(
             write_failure_logs(layout, &stdout, &stderr, &message)?;
             Err(message.into())
         }
-        Err(CancelOrTimeout::Cancelled(sig)) => Ok(StreamOpenResult::Interrupted(sig)),
         Err(CancelOrTimeout::TimedOut) => {
             if let Some(mut c) = child.take() {
                 c.terminate_and_wait().await;
@@ -1239,6 +1241,61 @@ fn bind_env_value(endpoint: &AsyncEndpoint) -> String {
     }
 }
 
+async fn verify_tcp_connection_with_budget(
+    endpoint: &AsyncEndpoint,
+    tuple: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
+    pgid: i32,
+) -> std::io::Result<()> {
+    let verify_deadline = Instant::now() + Duration::from_millis(150);
+    let timeout_err = || {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "timed out verifying TCP ownership for endpoint {}",
+                endpoint.uri()
+            ),
+        )
+    };
+    loop {
+        let remaining = verify_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(timeout_err());
+        }
+        let ep = endpoint.clone();
+        let check = tokio::task::spawn_blocking(move || {
+            verify_tcp_connection_owned_by_group(&ep, tuple, pgid)
+        });
+        match tokio::time::timeout(remaining, check).await {
+            Ok(Ok(Ok(()))) => {
+                if Instant::now() >= verify_deadline {
+                    return Err(timeout_err());
+                }
+                return Ok(());
+            }
+            Ok(Ok(Err(msg))) if Instant::now() >= verify_deadline => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    msg,
+                ));
+            }
+            Ok(Ok(Err(_))) => {
+                let step = verify_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(15));
+                if !step.is_zero() {
+                    tokio::time::sleep(step).await;
+                }
+            }
+            Ok(Err(join_err)) => {
+                return Err(std::io::Error::other(format!(
+                    "TCP ownership check task failed: {join_err}"
+                )));
+            }
+            Err(_) => return Err(timeout_err()),
+        }
+    }
+}
+
 async fn connect_client(
     endpoint: &AsyncEndpoint,
     launch_pgid: Option<i32>,
@@ -1269,25 +1326,8 @@ async fn connect_client(
                             // Right after TCP connect(), the server may not have returned from
                             // accept() yet (inode 0 on Linux or no fd in lsof on macOS). Retry
                             // briefly while staying strictly fail-closed.
-                            let verify_deadline = Instant::now() + Duration::from_millis(150);
-                            loop {
-                                match verify_tcp_connection_owned_by_group(
-                                    &endpoint_for_conn,
-                                    tuple,
-                                    pgid,
-                                ) {
-                                    Ok(()) => break,
-                                    Err(msg) if Instant::now() >= verify_deadline => {
-                                        return Err(std::io::Error::new(
-                                            std::io::ErrorKind::PermissionDenied,
-                                            msg,
-                                        ));
-                                    }
-                                    Err(_) => {
-                                        tokio::time::sleep(Duration::from_millis(15)).await;
-                                    }
-                                }
-                            }
+                            verify_tcp_connection_with_budget(&endpoint_for_conn, tuple, pgid)
+                                .await?;
                         }
                         Ok::<_, std::io::Error>(TokioIo::new(stream))
                     }
