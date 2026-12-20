@@ -693,51 +693,46 @@ impl NativeDsoRegistry {
     }
 
     fn sort(&mut self) {
-        let mut ordered = self
-            .order
-            .iter()
-            .map(|&id| &self.entries[id])
-            .collect::<Vec<_>>();
-        // Match perf's pointer-array qsort on Unix. The wildcard comparator
-        // is not a total order, which Rust's slice sorting APIs require.
-        #[cfg(unix)]
-        unsafe {
-            // SAFETY: qsort only rearranges initialized references in this
-            // exclusive buffer. Their referents remain live and immutable;
-            // compare_native_dsos uses this exact element type and cannot panic.
-            libc::qsort(
-                ordered.as_mut_ptr().cast(),
-                ordered.len(),
-                std::mem::size_of::<&NativeDso>(),
-                Some(compare_native_dsos),
-            );
+        // Match perf's pointer-array merge sort (glibc qsort) without C UB.
+        // The wildcard comparator is antisymmetric but non-transitive, which
+        // is UB under libc::qsort and can panic in std::slice::sort_by.
+        if self.order.len() > 1 {
+            let mut scratch = vec![0; self.order.len()];
+            merge_sort_dsos(&mut self.order, &mut scratch, &self.entries);
         }
-        #[cfg(not(unix))]
-        for index in 1..ordered.len() {
-            let mut position = index;
-            while position > 0 && ordered[position].compare_dso(ordered[position - 1]).is_lt() {
-                ordered.swap(position - 1, position);
-                position -= 1;
-            }
-        }
-        self.order = ordered.iter().map(|dso| dso.id).collect();
         self.sorted = true;
     }
 }
 
-#[cfg(unix)]
-unsafe extern "C" fn compare_native_dsos(
-    a: *const libc::c_void,
-    b: *const libc::c_void,
-) -> libc::c_int {
-    // SAFETY: only NativeDsoRegistry::sort calls this with pointers to live
-    // elements of its Vec<&NativeDso>.
-    let (a, b) = unsafe { (*a.cast::<&NativeDso>(), *b.cast::<&NativeDso>()) };
-    match a.compare_dso(b) {
-        Ordering::Less => -1,
-        Ordering::Equal => 0,
-        Ordering::Greater => 1,
+fn merge_sort_dsos(ids: &mut [usize], scratch: &mut [usize], entries: &[NativeDso]) {
+    let len = ids.len();
+    if len <= 1 {
+        return;
     }
+    let mid = len / 2;
+    merge_sort_dsos(&mut ids[..mid], &mut scratch[..mid], entries);
+    merge_sort_dsos(&mut ids[mid..], &mut scratch[mid..], entries);
+    let (mut left, mut right, mut out) = (0, mid, 0);
+    while left < mid && right < len {
+        if entries[ids[right]].compare_dso(&entries[ids[left]]).is_lt() {
+            scratch[out] = ids[right];
+            right += 1;
+        } else {
+            scratch[out] = ids[left];
+            left += 1;
+        }
+        out += 1;
+    }
+    if left < mid {
+        let remaining = mid - left;
+        scratch[out..out + remaining].copy_from_slice(&ids[left..mid]);
+        out += remaining;
+    }
+    if right < len {
+        let remaining = len - right;
+        scratch[out..out + remaining].copy_from_slice(&ids[right..len]);
+    }
+    ids.copy_from_slice(&scratch[..len]);
 }
 
 /// Reports whether the on-disk file at `path` carries the same backing-storage
@@ -2819,6 +2814,49 @@ mod tests {
         let known = registry.intern("/other", None, Some(&[0x11; 20]));
         assert_eq!(known, registry.intern("/other", None, Some(&[0; 20])));
         assert_ne!(known, registry.intern("/other", None, Some(&[0x11; 19])));
+    }
+
+    #[test]
+    fn native_dso_sort_handles_empty_and_non_transitive_wildcard_cycles_without_panicking() {
+        let mut empty = super::NativeDsoRegistry::default();
+        empty.sort();
+        assert!(empty.sorted);
+        assert!(empty.order.is_empty());
+
+        let file = |inode| super::FileIdentity {
+            major: 0,
+            minor: 0,
+            inode,
+            inode_generation: 0,
+        };
+        let mut registry = super::NativeDsoRegistry::default();
+        for round in 0..8 {
+            let entries = [
+                (Some(file(2 + round * 2)), 0x33_u8),
+                (Some(file(1 + round * 2)), 0x11_u8),
+                (None, 0x22_u8),
+            ];
+            for (file_identity, byte) in entries {
+                let id = registry.entries.len();
+                registry.entries.push(super::NativeDso {
+                    id,
+                    path: "/object".into(),
+                    short_name: "object".into(),
+                    build_id: std::cell::OnceCell::from(vec![byte; 20]),
+                    symbol_build_id: std::cell::OnceCell::new(),
+                    file_identity,
+                    is_kernel_core: false,
+                    loaded: false,
+                });
+                registry.order.push(id);
+            }
+        }
+        registry.sorted = false;
+        registry.sort();
+        assert!(registry.sorted);
+        let mut sorted_ids = registry.order.clone();
+        sorted_ids.sort_unstable();
+        assert_eq!(sorted_ids, (0..registry.entries.len()).collect::<Vec<_>>());
     }
 
     #[derive(Clone, Debug, Eq, PartialEq)]
