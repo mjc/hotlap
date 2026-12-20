@@ -6,7 +6,7 @@ fn reconciles_launch_suspension_sleep_wake_exit_interrupted_and_concurrent_waits
     //         true sleep Blocked (1000), wake delay Runnable (50), Running (200),
     //         terminal-adjacent Blocked (40), Terminated (500).
     // TID 12: Unknown pre-spawn (1015), spawn Runnable (25), Running (60),
-    //         concurrent Blocked (700) overlapping TID 11's sleep by 300 ns (1100..1400),
+    //         concurrent Blocked (700) entirely within TID 11's sleep (1100..1800),
     //         no subsequent interval (capture ended / interrupted while blocked).
     // PID 99: unrelated process must be excluded from every counter.
     let xml = r#"<table>
@@ -71,7 +71,8 @@ fn reconciles_launch_suspension_sleep_wake_exit_interrupted_and_concurrent_waits
     assert_eq!(b.wall_blocked_union_ns, 1040);
     assert_eq!(b.blocked_concurrency_overlap_ns, 700);
     assert_eq!(b.trace_window_ns, 2805);
-    assert_eq!(b.active_span_ns, 1905);
+    // The trace continues for 500 ns after the final thread exits.
+    assert_eq!(b.active_span_ns, 1405);
 
     let t11 = states.threads.iter().find(|t| t.tid == 11).unwrap();
     assert_eq!(t11.raw_blocked_ns, 1940);
@@ -97,7 +98,23 @@ fn reconciles_launch_suspension_sleep_wake_exit_interrupted_and_concurrent_waits
     assert!(text.contains("unresumed blocked: 740 ns"));
     assert!(text.contains("runnable: 90 ns"));
     assert!(text.contains("wake delay"));
-    assert!(text.contains("active span: 1905 ns"));
+    assert!(text.contains("active span: 1405 ns"));
+}
+
+#[test]
+fn active_span_includes_running_at_zero_and_ignores_unobserved_edges() {
+    let xml = r#"<table>
+        <row><start-time>0</start-time><thread id="t"><tid>11</tid></thread><thread-state>Running</thread-state><duration>120</duration><process id="p"><pid>42</pid></process></row>
+        <row><start-time>120</start-time><thread ref="t"/><thread-state>Unknown</thread-state><duration>80</duration><process ref="p"/></row>
+    </table>"#;
+    let b = parse_thread_states(xml, 42).unwrap().boundaries;
+    assert_eq!(b.trace_window_ns, 200);
+    assert_eq!(b.active_span_ns, 120);
+    for state in ["Blocked", "Unknown", "Terminated"] {
+        let inactive = xml.replace("Running", state);
+        let b = parse_thread_states(&inactive, 42).unwrap().boundaries;
+        assert_eq!(b.active_span_ns, 0);
+    }
 }
 
 #[test]

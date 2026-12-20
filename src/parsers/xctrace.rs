@@ -354,6 +354,8 @@ pub struct BlockedBoundarySummary {
     pub wall_blocked_union_ns: u64,
     pub blocked_concurrency_overlap_ns: u64,
     pub trace_window_ns: u64,
+    /// Elapsed span of observed thread activity, including waits and startup
+    /// after launch suspension. This can extend beyond time spent in `main()`.
     pub active_span_ns: u64,
 }
 
@@ -459,7 +461,7 @@ impl ThreadStates {
              wall blocked union: {} ns (overlap: {} ns)\n\
              unresumed blocked: {} ns ({} intervals; terminal={} ns / {}, capture-end={} ns / {})\n\
              runnable: {} ns ({} intervals; wake delay after blocked: {} ns / {})\n\
-             trace window: {} ns; active span: {} ns\n",
+             trace window: {} ns; active span: {} ns (first to last observed activity, including waits and startup)\n",
             self.target_pid,
             self.total_blocked_ns,
             b.raw_blocked.ns,
@@ -773,7 +775,8 @@ fn parse_thread_states_inner(
     let mut blocked_spans = Vec::<(u64, u64)>::new();
     let mut min_start = u64::MAX;
     let mut max_end = 0_u64;
-    let mut min_post_origin_start = u64::MAX;
+    let mut first_active = u64::MAX;
+    let mut last_active = 0_u64;
 
     for (tid, mut intervals) in timelines {
         intervals.sort_by_key(|item| (item.start_ns, item.duration_ns, item.seq));
@@ -784,8 +787,16 @@ fn parse_thread_states_inner(
         for (index, item) in intervals.iter().enumerate() {
             min_start = min_start.min(item.start_ns);
             max_end = max_end.max(item.end_ns);
-            if item.start_ns > 0 {
-                min_post_origin_start = min_post_origin_start.min(item.start_ns);
+            // Trace padding before a thread starts or after it exits is not
+            // part of the observed target lifetime.
+            let active = match item.state {
+                ThreadIntervalState::Unknown | ThreadIntervalState::Terminated => false,
+                ThreadIntervalState::Blocked => item.start_ns != 0,
+                _ => true,
+            };
+            if active {
+                first_active = first_active.min(item.start_ns);
+                last_active = last_active.max(item.end_ns);
             }
             if item.state == ThreadIntervalState::Blocked {
                 record_blocked_interval(
@@ -809,11 +820,7 @@ fn parse_thread_states_inner(
         .summed_thread_blocked_ns
         .saturating_sub(boundaries.wall_blocked_union_ns);
     boundaries.trace_window_ns = max_end.saturating_sub(min_start);
-    boundaries.active_span_ns = if min_post_origin_start == u64::MAX {
-        0
-    } else {
-        max_end.saturating_sub(min_post_origin_start)
-    };
+    boundaries.active_span_ns = last_active.saturating_sub(first_active);
 
     Ok((
         ThreadStates {
