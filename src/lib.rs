@@ -560,28 +560,37 @@ fn dispatch_async_profile(
                     );
                 }
             }
-            match backends::async_runtime::probe_tokio_console(request) {
-                backends::async_runtime::AsyncProbeResult::Available { .. }
-                    if cfg!(feature = "tokio-console") =>
-                {
-                    if offcpu_choice.is_some() {
-                        return Err(
-                            "--offcpu-method cannot be combined with Tokio console profiling"
-                                .into(),
-                        );
+            if offcpu_choice.is_some() && request.tokio_console_addr.is_none() {
+                fallback_reason = Some(
+                    "explicit --offcpu-method requested; using OS worker-thread profiling"
+                        .to_owned(),
+                );
+                run_async_os_threads(request, offcpu_choice, runner, platform)?
+            } else {
+                match backends::async_runtime::probe_tokio_console(request) {
+                    backends::async_runtime::AsyncProbeResult::Available { .. }
+                        if cfg!(feature = "tokio-console") =>
+                    {
+                        if offcpu_choice.is_some() {
+                            return Err(
+                                "--offcpu-method cannot be combined with Tokio console profiling"
+                                    .into(),
+                            );
+                        }
+                        run_tokio_console(request)?
                     }
-                    run_tokio_console(request)?
-                }
-                backends::async_runtime::AsyncProbeResult::Available { .. } => {
-                    fallback_reason = Some(
-                        "hotlap built without `tokio-console` feature; using OS worker-thread profiling"
-                            .to_owned(),
-                    );
-                    run_async_os_threads(request, offcpu_choice, runner, platform)?
-                }
-                backends::async_runtime::AsyncProbeResult::Unavailable { reason, .. } => {
-                    fallback_reason = Some(format!("{reason}; using OS worker-thread profiling"));
-                    run_async_os_threads(request, offcpu_choice, runner, platform)?
+                    backends::async_runtime::AsyncProbeResult::Available { .. } => {
+                        fallback_reason = Some(
+                            "hotlap built without `tokio-console` feature; using OS worker-thread profiling"
+                                .to_owned(),
+                        );
+                        run_async_os_threads(request, offcpu_choice, runner, platform)?
+                    }
+                    backends::async_runtime::AsyncProbeResult::Unavailable { reason, .. } => {
+                        fallback_reason =
+                            Some(format!("{reason}; using OS worker-thread profiling"));
+                        run_async_os_threads(request, offcpu_choice, runner, platform)?
+                    }
                 }
             }
         }

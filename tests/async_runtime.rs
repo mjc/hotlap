@@ -217,6 +217,34 @@ fn cargo_config_rustflags_ignores_comments_and_other_targets_and_walks_ancestors
             Some("aarch64-apple-darwin"),
         )
     );
+    // Parent and child rustflags arrays merge across the Cargo config hierarchy.
+    std::fs::write(
+        root.path().join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"--cfg\", \"tokio_unstable\"]\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(member.join(".cargo")).unwrap();
+    std::fs::write(
+        member.join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"-C\", \"opt-level=2\"]\n",
+    )
+    .unwrap();
+    assert!(
+        hotlap::backends::async_runtime::config_enables_tokio_unstable_for_target(&member, None)
+    );
+    // target.'cfg(...)' entries match against rustc --print cfg --target <triple>.
+    std::fs::remove_file(member.join(".cargo/config.toml")).unwrap();
+    std::fs::write(
+        root.path().join(".cargo/config.toml"),
+        "[target.'cfg(unix)']\nrustflags = [\"--cfg\", \"tokio_unstable\"]\n",
+    )
+    .unwrap();
+    assert!(
+        hotlap::backends::async_runtime::config_enables_tokio_unstable_for_target(
+            &member,
+            Some("x86_64-unknown-linux-gnu"),
+        )
+    );
 }
 
 #[test]
@@ -718,4 +746,24 @@ fn resource_json_omits_unmeasured_busy_ns() {
     let value: serde_json::Value = serde_json::to_value(res).unwrap();
     assert!(value.get("busy_ns").is_none());
     assert_eq!(value["total_ops"], 5);
+}
+
+#[test]
+fn cargo_async_with_target_and_tokio_console_addr_does_not_skip_build() {
+    let cargo_cli = <hotlap::cargo_cli::CargoCli as clap::Parser>::try_parse_from([
+        "cargo",
+        "hotlap",
+        "async",
+        "--target",
+        "aarch64-apple-darwin",
+        "--tokio-console-addr",
+        "http://127.0.0.1:6669",
+    ])
+    .expect("parse cargo hotlap async with target");
+    let cmd = cargo_cli.command.hotlap_command();
+    let runner = RecordingAsyncRunner::default();
+    let err = cmd
+        .into_profile_invocation(&runner)
+        .expect_err("explicit --target must not silently attach without building");
+    assert!(!err.to_string().is_empty());
 }

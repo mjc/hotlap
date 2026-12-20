@@ -91,6 +91,7 @@ impl CargoHotlapCommand {
             && args.tokio_console_addr.is_some()
             && args.package.is_none()
             && args.manifest_path.is_none()
+            && args.target.is_none()
             && args.bin.is_none()
             && args.example.is_none()
             && args.test.is_none()
