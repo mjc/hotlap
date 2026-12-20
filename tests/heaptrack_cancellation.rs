@@ -427,6 +427,7 @@ fn assert_no_finalized_summary(root: &Path) {
 }
 
 #[test]
+#[allow(clippy::exit)]
 fn heaptrack_actor() {
     let Ok(mode) = std::env::var(ACTOR_MODE) else {
         return;
