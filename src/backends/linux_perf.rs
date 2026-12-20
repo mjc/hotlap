@@ -719,7 +719,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().expect("fixture file");
         let fixture = tiny_timed_perfdata();
         std::fs::write(file.path(), &fixture).expect("write fixture");
-        if let Some(path) = std::env::var_os("PYROC31_RED_FIXTURE") {
+        if let Some(path) = std::env::var_os("HOTLAP_RED_FIXTURE") {
             std::fs::write(path, &fixture).expect("save RED fixture");
         }
 
@@ -803,7 +803,7 @@ mod tests {
         let bytes = mixed_sample_perfdata();
         let file = tempfile::NamedTempFile::new().expect("fixture file");
         std::fs::write(file.path(), &bytes).expect("write fixture");
-        if let Some(path) = std::env::var_os("PYROC31_PARSER_RED_FIXTURE") {
+        if let Some(path) = std::env::var_os("HOTLAP_PARSER_RED_FIXTURE") {
             std::fs::write(path, &bytes).expect("save parser RED fixture");
         }
 

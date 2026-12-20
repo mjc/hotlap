@@ -239,7 +239,7 @@ fn frame_names(loader: &retained_loader::Loader, probe: u64) -> Vec<String> {
 }
 
 #[test]
-fn pyroc48_loader_retains_main_arc_and_supplementary_names() {
+fn loader_retains_main_arc_and_supplementary_names() {
     let parts = dwarf_parts("unused", BASE, None, true);
     let main = dwarf_elf(&parts, false);
     let sup = elf(&[(".debug_str", b"supplementary_name\0")]);
@@ -275,7 +275,7 @@ fn pyroc48_loader_retains_main_arc_and_supplementary_names() {
 }
 
 #[test]
-fn pyroc48_loader_retains_opener_for_lazy_dwo_and_checks_id() {
+fn loader_retains_opener_for_lazy_dwo_and_checks_id() {
     for (id, expected) in [
         (DWO_ID, vec!["dwo_name".to_owned()]),
         (DWO_ID + 1, Vec::new()),
@@ -306,7 +306,7 @@ fn pyroc48_loader_retains_opener_for_lazy_dwo_and_checks_id() {
 }
 
 #[test]
-fn pyroc48_loader_dwp_precedes_valid_dwo() {
+fn loader_dwp_precedes_valid_dwo() {
     let main_path = Path::new("snapshot-main.so");
     let dwp_path = Path::new("snapshot-main.so.dwp");
     let dwo_path = Path::new("snapshot-dir/unit.dwo");
@@ -336,7 +336,7 @@ fn pyroc48_loader_dwp_precedes_valid_dwo() {
 }
 
 #[test]
-fn pyroc48_loader_required_callback_errors_propagate() {
+fn loader_required_callback_errors_propagate() {
     let error = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "opener rejected");
     assert!(
         retained_loader::Loader::new_with_opener("main", move |_| Err(error().into())).is_err()
@@ -471,7 +471,7 @@ fn macho(uuid: [u8; 16], sections: &[(&str, &[u8])], symbols: &[(&str, u8, u64)]
 }
 
 #[test]
-fn pyroc48_loader_dsym_callback_requires_matching_uuid() {
+fn loader_dsym_callback_requires_matching_uuid() {
     let dir = tempfile::tempdir().unwrap();
     let main_path = dir.path().join("main.macho");
     let dwarf_dir = dir.path().join("main.dSYM/Contents/Resources/DWARF");
@@ -617,7 +617,7 @@ fn archive(members: &[(&str, Arc<Vec<u8>>)]) -> Arc<Vec<u8>> {
 }
 
 #[test]
-fn pyroc48_loader_lazy_macho_object_and_archive_member_relocations() {
+fn loader_lazy_macho_object_and_archive_member_relocations() {
     for archived in [false, true] {
         let main_path = Path::new("snapshot-main.macho");
         let object_path = Path::new(if archived {
@@ -673,7 +673,7 @@ fn pyroc48_loader_lazy_macho_object_and_archive_member_relocations() {
 }
 
 #[test]
-fn pyroc48_loader_default_constructor_still_loads_regular_dwarf() {
+fn loader_default_constructor_still_loads_regular_dwarf() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("main.so");
     std::fs::write(

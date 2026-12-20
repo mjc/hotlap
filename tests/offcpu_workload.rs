@@ -289,7 +289,7 @@ impl CommandRunner for MissingCompletionRecorder {
             b"@offcpu[\n    1 real_wait+0 ([kernel.kallsyms])\n]: 200\n",
         )?;
         // Native bpftrace can return recorder success after killing its -c
-        // child before the supervisor can publish completion (PYROC-37).
+        // child before the supervisor can publish completion.
         Ok(CommandOutput {
             status_code: Some(0),
             stdout: b"workload log\n".to_vec(),

@@ -7693,7 +7693,7 @@ mod tests {
             start: 0x5555_5578_0000,
             len: 0x10_0000,
             pgoff: 0,
-            path: "/home/mjc/projects/hotlap/target/profiling/hotlap".to_string(),
+            path: "/home/dev/projects/hotlap/target/profiling/hotlap".to_string(),
         });
         let resolver = StaticFrameResolver {
             frames: vec!["wrong_dwarf_leaf".to_string()],
@@ -7719,7 +7719,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(written).expect("utf-8"),
-            "    55555578b9b9 [unknown] (/home/mjc/projects/hotlap/target/profiling/hotlap)"
+            "    55555578b9b9 [unknown] (/home/dev/projects/hotlap/target/profiling/hotlap)"
         );
     }
 
@@ -11807,7 +11807,7 @@ mod tests {
             11,
             0x5555_5555_4000,
             0x0040_0000,
-            "/home/mjc/projects/hotlap/target/profiling/hotlap",
+            "/home/dev/projects/hotlap/target/profiling/hotlap",
         );
 
         let frames = super::truncate_syscall_return_unwind_after_first_executable_frame(
@@ -11859,7 +11859,7 @@ mod tests {
             11,
             0x5555_5555_4000,
             0x0040_0000,
-            "/home/mjc/projects/hotlap/target/profiling/hotlap",
+            "/home/dev/projects/hotlap/target/profiling/hotlap",
         );
         let frames = vec![0x7fff_f7e1_c03e, 0x5555_557d_c17e, 0x5555_557f_587a];
 

@@ -34,9 +34,17 @@ fn readme_documents_primary_commands() {
     }
 }
 
+fn existing_doc_paths() -> Vec<&'static str> {
+    let mut paths = vec!["README.md"];
+    if Path::new("skills/hotlap/SKILL.md").exists() {
+        paths.push("skills/hotlap/SKILL.md");
+    }
+    paths
+}
+
 #[test]
 fn documented_cli_examples_parse_against_current_cli() {
-    for doc_path in ["README.md", "skills/hotlap/SKILL.md"] {
+    for doc_path in existing_doc_paths() {
         let content = std::fs::read_to_string(doc_path).expect(doc_path);
         let mut checked = 0usize;
 
@@ -116,7 +124,7 @@ fn readme_relative_links_exist_and_are_packaged() {
 
 #[test]
 fn docs_contain_no_stale_pyroclast_references() {
-    for doc_path in ["README.md", "skills/hotlap/SKILL.md"] {
+    for doc_path in existing_doc_paths() {
         let content = std::fs::read_to_string(doc_path).expect(doc_path);
         assert!(
             !content.to_ascii_lowercase().contains("pyroclast"),

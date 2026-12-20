@@ -177,7 +177,7 @@ fn resolves_perf_split_executable_mapping_over_initial_read_mapping_like_perf_ma
         inode_generation: 20_005_098,
         prot: 1,
         flags: 2,
-        path: "/home/mjc/projects/hotlap/target/profiling/hotlap".to_string(),
+        path: "/home/dev/projects/hotlap/target/profiling/hotlap".to_string(),
     });
     table.insert_mmap2(Mmap2Record {
         pid: 2_764_143,
@@ -191,13 +191,13 @@ fn resolves_perf_split_executable_mapping_over_initial_read_mapping_like_perf_ma
         inode_generation: 20_005_098,
         prot: 5,
         flags: 2,
-        path: "/home/mjc/projects/hotlap/target/profiling/hotlap".to_string(),
+        path: "/home/dev/projects/hotlap/target/profiling/hotlap".to_string(),
     });
 
     assert_eq!(
         table.resolve(2_764_143, 0x5555_5567_66de),
         Some(ResolvedMapping {
-            path: "/home/mjc/projects/hotlap/target/profiling/hotlap".to_string(),
+            path: "/home/dev/projects/hotlap/target/profiling/hotlap".to_string(),
             relative_address: 0x0012_16de,
             start: 0x5555_555d_6000,
             end: 0x5555_5580_1000,

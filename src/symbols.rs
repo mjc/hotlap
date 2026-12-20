@@ -9905,7 +9905,7 @@ mod tests {
     }
 
     #[test]
-    fn pyroc48_object_reader_stops_at_snapshot_size_and_rejects_truncation() {
+    fn snapshot_object_reader_stops_at_snapshot_size_and_rejects_truncation() {
         let bytes = regression_elf_with_build_id();
         let mut grown = bytes.clone();
         grown.extend_from_slice(b"unrecorded growth must not be consumed");
@@ -10067,7 +10067,7 @@ mod tests {
     }
 
     #[test]
-    fn pyroc48_auxiliary_snapshot_is_finite_and_accepts_archives() {
+    fn snapshot_auxiliary_is_finite_and_accepts_archives() {
         let bytes = b"!<arch>\n";
         object::read::archive::ArchiveFile::parse(bytes.as_slice()).unwrap();
         assert!(object::File::parse(bytes.as_slice()).is_err());
@@ -10088,7 +10088,7 @@ mod tests {
     }
 
     #[test]
-    fn pyroc48_resolve_batch_uses_cached_main_after_replacement_and_unlink() {
+    fn snapshot_resolve_batch_uses_cached_main_after_replacement_and_unlink() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("library.so");
         std::fs::write(&path, regression_elf_with_build_id()).unwrap();
@@ -10126,7 +10126,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn pyroc48_recording_selected_fifo_is_rejected_before_object_read() {
+    fn snapshot_recording_selected_fifo_is_rejected_before_object_read() {
         use std::io::Write;
         use std::os::fd::AsRawFd;
         use std::os::unix::ffi::OsStrExt;
@@ -10623,7 +10623,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn pyroc48_loader_child(root: std::path::PathBuf) {
+    fn snapshot_loader_child(root: std::path::PathBuf) {
         let path = super::perf_build_id_elf_path(&root, "aabbccdd");
         let bytes = std::fs::read(&path).expect("regular main ELF fixture");
         let object = object::File::parse(bytes.as_slice()).unwrap();
@@ -10653,14 +10653,14 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn pyroc48_loader_snapshot_subprocess(test: &str, fifo: bool) {
+    fn snapshot_loader_subprocess(test: &str, fifo: bool) {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::OpenOptionsExt;
 
         const WORKER: &str = "HOTLAP_PYROC48_LOADER_WORKER";
         const ROOT: &str = "HOTLAP_PYROC48_LOADER_ROOT";
         if std::env::var(WORKER).as_deref() == Ok(test) {
-            pyroc48_loader_child(std::path::PathBuf::from(std::env::var_os(ROOT).unwrap()));
+            snapshot_loader_child(std::path::PathBuf::from(std::env::var_os(ROOT).unwrap()));
             return;
         }
 
@@ -10737,14 +10737,14 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn pyroc48_loader_derived_dwp_fifo_is_not_opened() {
-        pyroc48_loader_snapshot_subprocess("pyroc48_loader_derived_dwp_fifo_is_not_opened", true);
+    fn snapshot_loader_derived_dwp_fifo_is_not_opened() {
+        snapshot_loader_subprocess("snapshot_loader_derived_dwp_fifo_is_not_opened", true);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn pyroc48_loader_regular_object_control() {
-        pyroc48_loader_snapshot_subprocess("pyroc48_loader_regular_object_control", false);
+    fn snapshot_loader_regular_object_control() {
+        snapshot_loader_subprocess("snapshot_loader_regular_object_control", false);
     }
 
     #[test]

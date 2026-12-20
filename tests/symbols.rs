@@ -2701,8 +2701,8 @@ fn perf_symbol_resolver_loads_kernel_metadata_only_with_delivered_kernel_maps() 
 #[test]
 fn perf_debug_dir_uses_home_debug_cache() {
     assert_eq!(
-        perf_debug_dir(&PathBuf::from("/home/mjc")),
-        PathBuf::from("/home/mjc/.debug")
+        perf_debug_dir(&PathBuf::from("/home/dev")),
+        PathBuf::from("/home/dev/.debug")
     );
 }
 
@@ -2710,10 +2710,10 @@ fn perf_debug_dir_uses_home_debug_cache() {
 fn perf_build_id_elf_path_uses_standard_cache_link_layout() {
     assert_eq!(
         hotlap::symbols::perf_build_id_elf_path(
-            &PathBuf::from("/home/mjc/.debug"),
+            &PathBuf::from("/home/dev/.debug"),
             "16ed3d5317ad219c89d0e3c5ea0ea2caa3cd4949",
         ),
-        PathBuf::from("/home/mjc/.debug/.build-id/16/ed3d5317ad219c89d0e3c5ea0ea2caa3cd4949/elf")
+        PathBuf::from("/home/dev/.debug/.build-id/16/ed3d5317ad219c89d0e3c5ea0ea2caa3cd4949/elf")
     );
 }
 
@@ -2721,11 +2721,11 @@ fn perf_build_id_elf_path_uses_standard_cache_link_layout() {
 fn perf_build_id_elf_path_uses_vdso_cache_layout_like_perf_script() {
     assert_eq!(
         perf_build_id_elf_path_for_dso(
-            &PathBuf::from("/home/mjc/.debug"),
+            &PathBuf::from("/home/dev/.debug"),
             Path::new("[vdso]"),
             "b622c2813bd4cfe887f1c9e8e63d60ed782841d4",
         ),
-        PathBuf::from("/home/mjc/.debug/[vdso]/b622c2813bd4cfe887f1c9e8e63d60ed782841d4/vdso")
+        PathBuf::from("/home/dev/.debug/[vdso]/b622c2813bd4cfe887f1c9e8e63d60ed782841d4/vdso")
     );
 }
 
