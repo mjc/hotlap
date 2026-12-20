@@ -74,12 +74,24 @@ fn detailed_heap_summary_reports_native_runtime_leaks_and_temporary_allocations(
 
 #[test]
 fn syscall_summary_ranks_total_latency_and_reports_average_time() {
-    let summary = summarize_syscalls(
-        "11 read(0) = 0 <0.001>\n11 read(0) = 0 <0.003>\n11 write(0) = 0 <0.006>\n",
-        10,
-    );
+    let input = "11 read(0) = 0 <0.001>\n11 read(0) = 0 <0.003>\n11 write(0) = 0 <0.006>\n";
+    let summary = summarize_syscalls(input, 10);
     assert_eq!(summary.total_calls, 3);
     assert_eq!(summary.syscalls[0].name, "write");
     assert!((summary.syscalls[0].percent_of_syscall_time - 60.0).abs() < 1e-10);
     assert!((summary.syscalls[1].mean_seconds - 0.002).abs() < 1e-10);
+
+    let parsed = hotlap::parsers::strace::parse_strace_summary(input);
+    let text = hotlap::parsers::strace::render_strace_summary_text(&parsed);
+    let text_order = text
+        .lines()
+        .skip(2)
+        .map(|line| line.split_once(':').expect("syscall line").0)
+        .collect::<Vec<_>>();
+    let json_order = summary
+        .syscalls
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(text_order, json_order);
 }

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use hotlap::parsers::strace::parse_strace_summary;
+use hotlap::parsers::strace::{parse_strace_summary, render_strace_summary_text};
 use proptest::prelude::*;
 use proptest::string::string_regex;
 
@@ -50,6 +50,30 @@ fn attributes_interleaved_resumed_calls_to_their_syscall_names() {
 fn ignores_signal_noise_and_nonfinite_or_negative_durations() {
     let input = "11 --- SIGCHLD {si_code=CLD_EXITED} --- <0.2>\n11 read(0) = 0 <NaN>\n11 write(0) = 0 <-1>\n11 close(0) = 0 <inf>\n";
     assert_eq!(parse_strace_summary(input).total_calls, 0);
+}
+
+#[test]
+fn renders_human_syscall_summary_ranked_by_total_seconds_descending() {
+    let input = "\
+11 12:00:00.000000 alpha(0) = 0 <0.001000>
+11 12:00:00.001000 gamma(0) = 0 <0.002000>
+11 12:00:00.003000 zeta(0) = 0 <0.005000>
+11 12:00:00.008000 beta(0) = 0 <0.002000>
+";
+    let summary = parse_strace_summary(input);
+    let rendered = render_strace_summary_text(&summary);
+
+    assert_eq!(
+        rendered,
+        "\
+syscall calls: 4
+syscall seconds: 0.010000
+zeta: calls=1 seconds=0.005000
+beta: calls=1 seconds=0.002000
+gamma: calls=1 seconds=0.002000
+alpha: calls=1 seconds=0.001000
+"
+    );
 }
 
 proptest! {

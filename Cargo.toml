@@ -18,7 +18,19 @@ exclude = [
     "devenv.*",
     "flake.*",
     "nix/**",
+    "scripts/check-*",
+    "scripts/generate-perf-parity",
+    "scripts/hotlap-bench",
+    "scripts/install-hooks",
+    "scripts/oracle/**",
+    "scripts/oracle-compare",
+    "scripts/perf-oracle",
+    "scripts/tests/**",
+    "scripts/verify-release-package",
     "skills/**",
+    "tests/dev_tooling.rs",
+    "tests/heaptrack_oracle.rs",
+    "tests/oracle_tooling.rs",
 ]
 
 [[bin]]

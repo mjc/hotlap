@@ -33,6 +33,21 @@ impl StraceSummary {
             stats.total_seconds += seconds;
         }
     }
+
+    pub(crate) fn ranked_syscalls(&self) -> Vec<(&str, SyscallStats)> {
+        let mut ranked = self
+            .by_syscall
+            .iter()
+            .map(|(name, stats)| (name.as_str(), *stats))
+            .collect::<Vec<_>>();
+        ranked.sort_by(|(left_name, left_stats), (right_name, right_stats)| {
+            right_stats
+                .total_seconds
+                .total_cmp(&left_stats.total_seconds)
+                .then_with(|| left_name.cmp(right_name))
+        });
+        ranked
+    }
 }
 
 #[must_use]
@@ -60,7 +75,7 @@ pub fn render_strace_summary_text(summary: &StraceSummary) -> String {
         "syscall calls: {}\nsyscall seconds: {:.6}\n",
         summary.total_calls, summary.total_seconds
     );
-    for (syscall, stats) in &summary.by_syscall {
+    for (syscall, stats) in summary.ranked_syscalls() {
         let _ = writeln!(
             text,
             "{syscall}: calls={} seconds={:.6}",

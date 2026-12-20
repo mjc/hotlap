@@ -27,11 +27,12 @@ pub(crate) fn rank_syscalls(
     parsed: &crate::parsers::strace::StraceSummary,
     limit: usize,
 ) -> SyscallLatencySummary {
-    let mut syscalls = parsed
-        .by_syscall
-        .iter()
+    let syscalls = parsed
+        .ranked_syscalls()
+        .into_iter()
+        .take(limit)
         .map(|(name, stats)| SyscallLatency {
-            name: name.clone(),
+            name: name.to_owned(),
             calls: stats.calls,
             total_seconds: stats.total_seconds,
             mean_seconds: stats.total_seconds / stats.calls as f64,
@@ -42,13 +43,6 @@ pub(crate) fn rank_syscalls(
             },
         })
         .collect::<Vec<_>>();
-    syscalls.sort_by(|left, right| {
-        right
-            .total_seconds
-            .total_cmp(&left.total_seconds)
-            .then_with(|| left.name.cmp(&right.name))
-    });
-    syscalls.truncate(limit);
     SyscallLatencySummary {
         total_calls: parsed.total_calls,
         total_seconds: parsed.total_seconds,
