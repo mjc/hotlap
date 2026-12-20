@@ -415,3 +415,55 @@ fn cli_owned_writer_restores_shared_descriptor_flags_after_broken_pipe() {
         flags
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn run_with_stop_hook_observes_sigstop_resumes_and_preserves_exit_status() {
+    let mut stopped_pids = Vec::new();
+    let output = RealCommandRunner::default()
+        .run_with_stop_hook(
+            &CommandSpec::new("sh")
+                .recording()
+                .args(["-c", "printf before; kill -STOP $$; printf after; exit 7"])
+                .interactive()
+                .capture_output(),
+            &mut |pid| {
+                stopped_pids.push(pid);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(stopped_pids.len(), 1);
+    assert!(stopped_pids[0] > 0);
+    assert_eq!(output.status_code, Some(7));
+    assert_eq!(output.stdout, b"beforeafter");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_with_stop_hook_kills_and_reaps_child_when_hook_fails() {
+    let mut stopped_pid = None;
+    let error = RealCommandRunner::default()
+        .run_with_stop_hook(
+            &CommandSpec::new("sh")
+                .recording()
+                .args(["-c", "kill -STOP $$; exit 0"])
+                .interactive()
+                .capture_output(),
+            &mut |pid| {
+                stopped_pid = Some(pid);
+                Err(std::io::Error::other("synthetic capture failure"))
+            },
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("synthetic capture failure"));
+    let pid = i32::try_from(stopped_pid.expect("stop hook called")).unwrap();
+    assert_eq!(
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+        -1
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ECHILD)
+    );
+}

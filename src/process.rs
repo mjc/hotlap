@@ -259,6 +259,25 @@ pub trait CommandRunner {
     /// Returns an I/O error when the command cannot be spawned or waited on.
     fn run(&self, command: &CommandSpec) -> std::io::Result<CommandOutput>;
 
+    /// Runs a command and invokes `on_stop` whenever the child stops on
+    /// `SIGSTOP`, resuming it with `SIGCONT` afterwards so it exits with its
+    /// own status.
+    ///
+    /// Default implementations run the command without stop notifications.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error when the command cannot be spawned, waited on, or
+    /// when `on_stop` fails.
+    fn run_with_stop_hook(
+        &self,
+        command: &CommandSpec,
+        on_stop: &mut dyn FnMut(u32) -> std::io::Result<()>,
+    ) -> std::io::Result<CommandOutput> {
+        let _ = on_stop;
+        self.run(command)
+    }
+
     /// Starts an owned request/response child when supported by the runner.
     /// The command must not supply initial stdin or interactive terminal I/O.
     /// Custom runners can return `None` to retain whole-command execution.
@@ -333,6 +352,26 @@ impl CommandRunner for RealCommandRunner {
             (command.purpose == CommandPurpose::Finalization).then(FinalizationScope::enter);
         check_cancellation(command)?;
         run_process(&self.resolved_command(command)?)
+    }
+
+    fn run_with_stop_hook(
+        &self,
+        command: &CommandSpec,
+        on_stop: &mut dyn FnMut(u32) -> std::io::Result<()>,
+    ) -> std::io::Result<CommandOutput> {
+        #[cfg(unix)]
+        {
+            let _scope = CancellationScope::enter()?;
+            let _finalization =
+                (command.purpose == CommandPurpose::Finalization).then(FinalizationScope::enter);
+            check_cancellation(command)?;
+            run_process_with_stop(command, Some(on_stop))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = on_stop;
+            self.run(command)
+        }
     }
 
     #[cfg(unix)]
@@ -429,49 +468,55 @@ fn spawn_process(command: &CommandSpec) -> std::io::Result<std::process::Child> 
 
 fn run_process(command: &CommandSpec) -> std::io::Result<CommandOutput> {
     #[cfg(unix)]
+    return run_process_with_stop(command, None);
+    #[cfg(not(unix))]
+    {
+        let mut child = spawn_process(command)?;
+        let output = if let Some(bytes) = &command.stdin {
+            use std::io::Write;
+
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| std::io::Error::other("failed to open child stdin"))?;
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(move || match stdin.write_all(bytes) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                    Err(error) => Err(error),
+                });
+                let output = child.wait_with_output();
+                writer
+                    .join()
+                    .map_err(|_| std::io::Error::other("child stdin writer panicked"))??;
+                output
+            })?
+        } else if command.interactive && !command.capture_output {
+            let status = child.wait()?;
+            std::process::Output {
+                status,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }
+        } else {
+            child.wait_with_output()?
+        };
+        Ok(CommandOutput {
+            status_code: status_code(output.status),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        })
+    }
+}
+
+#[cfg(unix)]
+fn run_process_with_stop(
+    command: &CommandSpec,
+    on_stop: Option<&mut dyn FnMut(u32) -> std::io::Result<()>>,
+) -> std::io::Result<CommandOutput> {
     let scope = CancellationScope::enter()?;
     let child = spawn_process(command)?;
-    #[cfg(unix)]
-    return run_owned_process(child, command, &scope);
-    #[cfg(not(unix))]
-    let mut child = child;
-    #[cfg(not(unix))]
-    let output = if let Some(bytes) = &command.stdin {
-        use std::io::Write;
-
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| std::io::Error::other("failed to open child stdin"))?;
-        std::thread::scope(|scope| {
-            let writer = scope.spawn(move || match stdin.write_all(bytes) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-                Err(error) => Err(error),
-            });
-            let output = child.wait_with_output();
-            writer
-                .join()
-                .map_err(|_| std::io::Error::other("child stdin writer panicked"))??;
-            output
-        })?
-    } else if command.interactive && !command.capture_output {
-        let status = child.wait();
-        let status = status?;
-        std::process::Output {
-            status,
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-        }
-    } else {
-        child.wait_with_output()?
-    };
-    #[cfg(not(unix))]
-    Ok(CommandOutput {
-        status_code: status_code(output.status),
-        stdout: output.stdout,
-        stderr: output.stderr,
-    })
+    run_owned_process(child, command, &scope, on_stop)
 }
 
 #[cfg(unix)]
@@ -521,6 +566,14 @@ struct OwnedProcess {
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChildState {
+    Running,
+    Stopped(i32),
+    Exited,
+}
+
+#[cfg(unix)]
 impl OwnedProcess {
     fn signal(&self, signal: i32) {
         self.signal_with(signal, |target, signal| {
@@ -543,27 +596,65 @@ impl OwnedProcess {
         }
     }
 
-    fn completed(&self) -> std::io::Result<bool> {
+    fn poll_state(&self, watch_stops: bool) -> std::io::Result<ChildState> {
         let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        // SAFETY: info is writable and this runner owns the unreaped child.
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                self.child.id(),
-                info.as_mut_ptr(),
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
+        let options = if watch_stops {
+            libc::WEXITED | libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT
+        } else {
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT
         };
+        // SAFETY: info is writable and this runner owns the unreaped child.
+        let result =
+            unsafe { libc::waitid(libc::P_PID, self.child.id(), info.as_mut_ptr(), options) };
         if result < 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::Interrupted {
-                return Ok(false);
+                return Ok(ChildState::Running);
             }
             return Err(error);
         }
         // SAFETY: Successful waitid initialized info; si_pid is zero when
-        // WNOHANG found no completed child. WNOWAIT preserves leader identity.
-        Ok(unsafe { info.assume_init().si_pid() } != 0)
+        // WNOHANG found no state change. WNOWAIT preserves leader identity.
+        let info = unsafe { info.assume_init() };
+        if unsafe { info.si_pid() } == 0 {
+            return Ok(ChildState::Running);
+        }
+        if watch_stops && info.si_code == libc::CLD_STOPPED {
+            // Consume only the stop notification so the same stop is not
+            // delivered twice while leaving any subsequent exit unreaped.
+            let mut stop_info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            let consumed = loop {
+                // SAFETY: stop_info is writable and WSTOPPED cannot reap exits.
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        self.child.id(),
+                        stop_info.as_mut_ptr(),
+                        libc::WSTOPPED | libc::WNOHANG,
+                    )
+                };
+                if rc < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                // SAFETY: Successful waitid initialized stop_info.
+                break unsafe { stop_info.assume_init() };
+            };
+            if unsafe { consumed.si_pid() } == 0 {
+                return Ok(ChildState::Running);
+            }
+            // SAFETY: si_pid != 0 means waitid populated si_status.
+            return Ok(ChildState::Stopped(unsafe { consumed.si_status() }));
+        }
+        Ok(ChildState::Exited)
+    }
+
+    fn resume_leader(&self) {
+        // SAFETY: The unreaped child pins its PID.
+        unsafe { libc::kill(self.group, libc::SIGCONT) };
     }
 }
 
@@ -612,12 +703,100 @@ fn drain_pipe<P: std::io::Read>(pipe: &mut Option<P>, bytes: &mut Vec<u8>) -> st
 }
 
 #[cfg(unix)]
+struct ChildIo {
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+    stdin: Option<std::process::ChildStdin>,
+    output: CommandOutput,
+}
+
+#[cfg(unix)]
+impl ChildIo {
+    fn from_child(child: &mut std::process::Child) -> std::io::Result<Self> {
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let stdin = child.stdin.take();
+        if let Some(pipe) = &stdout {
+            nonblocking(pipe)?;
+        }
+        if let Some(pipe) = &stderr {
+            nonblocking(pipe)?;
+        }
+        if let Some(pipe) = &stdin {
+            nonblocking(pipe)?;
+        }
+        Ok(Self {
+            stdout,
+            stderr,
+            stdin,
+            output: CommandOutput {
+                status_code: None,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            },
+        })
+    }
+
+    fn drain_outputs(&mut self) -> std::io::Result<()> {
+        drain_pipe(&mut self.stdout, &mut self.output.stdout)?;
+        drain_pipe(&mut self.stderr, &mut self.output.stderr)?;
+        Ok(())
+    }
+
+    fn outputs_closed(&self) -> bool {
+        self.stdout.is_none() && self.stderr.is_none()
+    }
+
+    fn poll(&self) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        poll_child_pipes([
+            self.stdout.as_ref().map(AsRawFd::as_raw_fd),
+            self.stderr.as_ref().map(AsRawFd::as_raw_fd),
+            self.stdin.as_ref().map(AsRawFd::as_raw_fd),
+        ])
+    }
+
+    fn close_all(&mut self) {
+        self.stdout = None;
+        self.stderr = None;
+        self.stdin = None;
+    }
+}
+
+#[cfg(unix)]
+fn handle_child_state(
+    owned: &OwnedProcess,
+    io: &mut ChildIo,
+    on_stop: &mut Option<&mut dyn FnMut(u32) -> std::io::Result<()>>,
+    allow_hook: bool,
+    has_terminal: bool,
+) -> std::io::Result<bool> {
+    match owned.poll_state(on_stop.is_some())? {
+        ChildState::Running => Ok(false),
+        ChildState::Exited => Ok(true),
+        ChildState::Stopped(signal) => {
+            io.drain_outputs()?;
+            if signal == libc::SIGSTOP
+                && allow_hook
+                && let Some(hook) = on_stop.as_deref_mut()
+            {
+                hook(owned.child.id())?;
+                owned.resume_leader();
+            } else if matches!(signal, libc::SIGTTIN | libc::SIGTTOU) && has_terminal {
+                owned.resume_leader();
+            }
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(unix)]
 fn run_owned_process(
     child: std::process::Child,
     command: &CommandSpec,
     scope: &CancellationScope,
+    mut on_stop: Option<&mut dyn FnMut(u32) -> std::io::Result<()>>,
 ) -> std::io::Result<CommandOutput> {
-    use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
 
     let group = i32::try_from(child.id()).map_err(std::io::Error::other)?;
@@ -635,31 +814,16 @@ fn run_owned_process(
         // A child that read stdin before handoff may have received SIGTTIN.
         owned.signal(libc::SIGCONT);
     }
-    let mut stdout = owned.child.stdout.take();
-    let mut stderr = owned.child.stderr.take();
-    let mut stdin = owned.child.stdin.take();
-    if let Some(pipe) = &stdout {
-        nonblocking(pipe)?;
-    }
-    if let Some(pipe) = &stderr {
-        nonblocking(pipe)?;
-    }
-    if let Some(pipe) = &stdin {
-        nonblocking(pipe)?;
-    }
+    let mut io = ChildIo::from_child(&mut owned.child)?;
     let input = command.stdin.as_deref().unwrap_or_default();
     let mut written = 0;
-    let mut output = CommandOutput {
-        status_code: None,
-        stdout: Vec::new(),
-        stderr: Vec::new(),
-    };
     let mut stopping = None;
     let mut terminated = false;
     let mut killed = None;
     let mut forwarded = false;
     let finalizing_after_cancellation = command.permits_finalization() && scope.signal().is_some();
     let mut leader_completed = false;
+    let has_terminal = terminal.is_some();
     loop {
         let now = Instant::now();
         if let Some(signal) = scope.signal()
@@ -674,14 +838,20 @@ fn run_owned_process(
             if command.purpose != CommandPurpose::Recording {
                 stopping = Some(now + Duration::from_millis(350));
             }
-            stdin = None;
+            io.stdin = None;
         }
         if !leader_completed {
-            leader_completed = owned.completed()?;
+            leader_completed = handle_child_state(
+                &owned,
+                &mut io,
+                &mut on_stop,
+                killed.is_none() && !scope.repeated(),
+                has_terminal,
+            )?;
         }
         if stopping.is_none() && leader_completed {
             stopping = Some(now + Duration::from_millis(50));
-            stdin = None;
+            io.stdin = None;
         }
         if killed.is_none() && scope.repeated() {
             owned.signal(libc::SIGKILL);
@@ -696,34 +866,26 @@ fn run_owned_process(
                 stopping = Some(now + Duration::from_millis(if forwarded { 350 } else { 50 }));
             }
         }
-        drain_pipe(&mut stdout, &mut output.stdout)?;
-        drain_pipe(&mut stderr, &mut output.stderr)?;
-        write_child_stdin(&mut stdin, input, &mut written)?;
-        if (leader_completed && stdout.is_none() && stderr.is_none())
-            || killed.is_some_and(|at| {
-                (stdout.is_none() && stderr.is_none()) || at.elapsed() >= Duration::from_millis(100)
-            })
+        io.drain_outputs()?;
+        write_child_stdin(&mut io.stdin, input, &mut written)?;
+        if (leader_completed && io.outputs_closed())
+            || killed
+                .is_some_and(|at| io.outputs_closed() || at.elapsed() >= Duration::from_millis(100))
         {
             // Close even pipes held by descendants that escaped the group.
             // No blocking reader/writer threads survive this boundary.
-            drop(stdout);
-            drop(stderr);
-            drop(stdin);
+            io.close_all();
             // Even the EOF fast path cleans the group before releasing its
             // leader identity. Do not wait for zombie-only groups to vanish.
             owned.signal(libc::SIGKILL);
             if let Some(terminal) = &mut terminal {
                 terminal.restore()?;
             }
-            output.status_code = status_code(owned.child.wait()?);
+            io.output.status_code = status_code(owned.child.wait()?);
             owned.reaped = true;
-            return Ok(output);
+            return Ok(io.output);
         }
-        poll_child_pipes([
-            stdout.as_ref().map(AsRawFd::as_raw_fd),
-            stderr.as_ref().map(AsRawFd::as_raw_fd),
-            stdin.as_ref().map(AsRawFd::as_raw_fd),
-        ])?;
+        io.poll()?;
     }
 }
 

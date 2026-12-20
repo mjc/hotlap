@@ -1,14 +1,18 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::artifacts::ArtifactLayout;
 use crate::backends::{
     BackendResult, ProfileCompletion, ProfileRequest, ProfileResult, ProfilerBackend,
+    WorkloadOutcome,
 };
 use crate::manifest::{BackendName, RunManifest};
-use crate::process::{CommandRunner, CommandSpec};
+use crate::process::{CommandOutput, CommandRunner, CommandSpec};
 use crate::summary::heap::HeapProfileSummary;
 use crate::tools::{LEAKS, MALLOC_HISTORY, resolve_required_tools};
+
+const LIB_LEAKS_AT_EXIT: &str = "/usr/lib/libLeaksAtExit.dylib";
 
 pub(crate) struct MacosHeapBackend<'a, R>(pub &'a R);
 
@@ -26,38 +30,22 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
         let tool_versions = resolve_required_tools(self.0, &[LEAKS, MALLOC_HISTORY])?;
         let graph = layout.raw_profile("memgraph");
         let events = layout.raw_profile("malloc_history");
-        let record = CommandSpec::new("leaks")
-            .recording()
-            .env("MallocStackLoggingNoCompact", "1")
-            .args(["--noContent", "--fullStackHistory"])
-            .arg(format!("--outputGraph={}", graph.display()))
-            .args(["--atExit", "--"])
-            .args(request.command.clone())
-            .interactive()
-            .capture_output();
-        let output = self.0.run(&record)?;
-        std::fs::write(
-            layout.command_txt(),
-            format!("{}\n", request.command.join(" ")),
+        let recorded = record_and_capture(self.0, request, &layout, &graph)?;
+        summarize_graph(
+            self.0,
+            &layout,
+            &graph,
+            &events,
+            &recorded.capture_output.stderr,
         )?;
-        std::fs::write(layout.stdout_log(), &output.stdout)?;
-        std::fs::write(layout.stderr_log(), &output.stderr)?;
-        if output.status_code != Some(0) || !graph.is_file() {
-            let error = format!(
-                "leaks --atExit failed to capture full allocation history (status {:?}). Check that the target permits stack logging and exits normally. {}",
-                output.status_code,
-                String::from_utf8_lossy(&output.stderr)
-            );
-            std::fs::write(layout.tool_errors_log(), &error)?;
-            return Err(error.into());
-        }
-        if let Err(error) = ensure_uncompacted_stderr(&String::from_utf8_lossy(&output.stderr)) {
-            std::fs::write(layout.tool_errors_log(), error.to_string())?;
-            return Err(error);
-        }
-        summarize_graph(self.0, &layout, &graph, &events)?;
+        let final_cancellation = self
+            .0
+            .cancellation_signal()
+            .or(recorded.cancellation_signal);
         let mut artifacts = layout.standard_manifest_artifacts();
         artifacts.extend([graph, events, layout.raw_profile("leaks")]);
+        let diagnostics =
+            completion_diagnostics(recorded.workload_output.status_code, final_cancellation);
         let manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
@@ -69,27 +57,207 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
             platform: "macos".into(),
             started_at_unix_ms,
             ended_at_unix_ms: Some(now_ms()),
-            exit_status: output.status_code,
+            exit_status: recorded.workload_output.status_code,
             requested_controls: request.requested_controls(),
             measurement: None,
             record_target: "command".into(),
             duration_secs: None,
             tool_versions,
             artifacts,
-            diagnostics: vec![
-                "Uncompacted malloc history. Peak live allocation bytes exclude VM regions.".into(),
-                "Temporary allocations count process-wide immediately adjacent ALLOC/FREE pairs (matching heaptrack), including runtime and library activity alongside the workload.".into(),
-            ],
+            diagnostics,
         };
         std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+        let workload_outcome = match recorded.workload_output.status_code {
+            Some(status) => WorkloadOutcome::Completed(status),
+            None if final_cancellation.is_some() => WorkloadOutcome::Interrupted,
+            None => WorkloadOutcome::Incomplete,
+        };
         Ok(ProfileResult {
             layout,
             manifest,
-            completion: ProfileCompletion::from_recorder(
-                output.status_code,
-                self.0.cancellation_signal(),
-            ),
+            completion: ProfileCompletion {
+                recorder_status: recorded.capture_output.status_code,
+                workload: workload_outcome,
+                cancellation_signal: final_cancellation,
+            },
         })
+    }
+}
+
+struct RecordedHeapRun {
+    workload_output: CommandOutput,
+    capture_output: CommandOutput,
+    cancellation_signal: Option<i32>,
+    _stack_log_dir: tempfile::TempDir,
+}
+
+fn record_and_capture(
+    runner: &impl CommandRunner,
+    request: &ProfileRequest,
+    layout: &ArtifactLayout,
+    graph: &std::path::Path,
+) -> BackendResult<RecordedHeapRun> {
+    let stack_log_dir = tempfile::Builder::new().prefix("hotlap-msl-").tempdir()?;
+    let (program, args) = request
+        .command
+        .split_first()
+        .ok_or("macos_malloc_history requires a workload command")?;
+    let dyld_insert = dyld_insert_libraries(std::env::var_os("DYLD_INSERT_LIBRARIES").as_deref())?;
+    let workload = CommandSpec::new(program)
+        .recording()
+        .args(args.iter().cloned())
+        .env("MallocStackLoggingNoCompact", "1")
+        .env("MallocStackLoggingDontDeleteStackLogFile", "1")
+        .env(
+            "MallocStackLoggingDirectory",
+            stack_log_dir.path().display().to_string(),
+        )
+        .env("DYLD_INSERT_LIBRARIES", dyld_insert)
+        .interactive();
+    let workload = if request.json {
+        workload.capture_output()
+    } else {
+        workload
+    };
+    let mut capture_result: Option<std::io::Result<CommandOutput>> = None;
+    let mut on_stop = |pid: u32| {
+        let capture = CommandSpec::new("leaks")
+            .finalization()
+            .args(["--noContent", "--fullStackHistory"])
+            .arg(format!("--outputGraph={}", graph.display()))
+            .arg(pid.to_string());
+        capture_result = Some(runner.run(&capture));
+        Ok(())
+    };
+    let workload_output = runner.run_with_stop_hook(&workload, &mut on_stop)?;
+    let cancellation_signal = runner.cancellation_signal();
+    std::fs::write(
+        layout.command_txt(),
+        format!("{}\n", request.command.join(" ")),
+    )?;
+    std::fs::write(layout.stdout_log(), &workload_output.stdout)?;
+    std::fs::write(layout.stderr_log(), &workload_output.stderr)?;
+
+    let capture_output = match capture_result {
+        Some(Ok(capture)) => capture,
+        Some(Err(error)) => {
+            let detail = if let Some(signal) = runner.cancellation_signal().or(cancellation_signal)
+            {
+                format!(
+                    "macos heap capture cancelled (signal {signal}) during memgraph capture (workload status {:?}): {error}",
+                    workload_output.status_code,
+                )
+            } else {
+                format!(
+                    "leaks failed to capture allocation history (workload status {:?}): {error}",
+                    workload_output.status_code,
+                )
+            };
+            std::fs::write(layout.tool_errors_log(), format!("{detail}\n"))?;
+            return Err(detail.into());
+        }
+        None => {
+            let detail = missing_capture_error(
+                workload_output.status_code,
+                cancellation_signal,
+                &workload_output.stderr,
+            );
+            std::fs::write(layout.tool_errors_log(), format!("{detail}\n"))?;
+            return Err(detail.into());
+        }
+    };
+    if capture_output.status_code != Some(0) || !graph.is_file() {
+        let detail = format!(
+            "leaks failed to capture full allocation history (recorder status {:?}, workload status {:?}). Check that the target permits stack logging. {}",
+            capture_output.status_code,
+            workload_output.status_code,
+            String::from_utf8_lossy(&capture_output.stderr).trim()
+        );
+        std::fs::write(layout.tool_errors_log(), format!("{detail}\n"))?;
+        return Err(detail.into());
+    }
+    if let Err(error) = ensure_uncompacted_stderr(&String::from_utf8_lossy(&workload_output.stderr))
+        .and_then(|()| ensure_uncompacted_stderr(&String::from_utf8_lossy(&capture_output.stderr)))
+    {
+        std::fs::write(layout.tool_errors_log(), error.to_string())?;
+        return Err(error);
+    }
+    Ok(RecordedHeapRun {
+        workload_output,
+        capture_output,
+        cancellation_signal,
+        _stack_log_dir: stack_log_dir,
+    })
+}
+
+fn completion_diagnostics(
+    workload_status: Option<i32>,
+    cancellation_signal: Option<i32>,
+) -> Vec<String> {
+    let mut diagnostics = vec![
+        "Uncompacted malloc history. Peak live allocation bytes exclude VM regions.".into(),
+        "Temporary allocations count process-wide immediately adjacent ALLOC/FREE pairs (matching heaptrack), including runtime and library activity alongside the workload.".into(),
+    ];
+    if let Some(signal) = cancellation_signal {
+        diagnostics.push(format!(
+            "Capture finalized after parent cancellation signal {signal} (workload status {workload_status:?})."
+        ));
+    } else if workload_status != Some(0) {
+        diagnostics.push(format!(
+            "Workload terminated with status {workload_status:?}; memgraph and allocation history were preserved."
+        ));
+    }
+    diagnostics
+}
+
+fn dyld_insert_libraries(existing: Option<&OsStr>) -> BackendResult<String> {
+    let Some(raw) = existing else {
+        return Ok(LIB_LEAKS_AT_EXIT.to_string());
+    };
+    let text = raw
+        .to_str()
+        .ok_or("DYLD_INSERT_LIBRARIES contains non-UTF-8 bytes")?;
+    if text.is_empty() {
+        return Ok(LIB_LEAKS_AT_EXIT.to_string());
+    }
+    if text.split(':').any(|entry| {
+        entry == LIB_LEAKS_AT_EXIT
+            || entry == "libLeaksAtExit.dylib"
+            || entry.ends_with("/libLeaksAtExit.dylib")
+    }) {
+        return Ok(text.to_string());
+    }
+    Ok(format!("{text}:{LIB_LEAKS_AT_EXIT}"))
+}
+
+fn missing_capture_error(
+    workload_status: Option<i32>,
+    cancellation_signal: Option<i32>,
+    workload_stderr: &[u8],
+) -> String {
+    if let Some(signal) = cancellation_signal {
+        return format!(
+            "macos heap capture cancelled (signal {signal}) before producing a memgraph (workload status {workload_status:?})"
+        );
+    }
+    if let Some(status) = workload_status
+        && status < 0
+    {
+        return format!(
+            "workload terminated by signal {} before reaching at-exit memgraph capture (no memgraph produced)",
+            -status
+        );
+    }
+    let stderr = String::from_utf8_lossy(workload_stderr);
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        format!(
+            "leaks did not capture a memgraph before workload exit (workload status {workload_status:?}). Check that the target permits DYLD_INSERT_LIBRARIES and MallocStackLogging (not SIP-protected or hardened without com.apple.security.get-task-allow)."
+        )
+    } else {
+        format!(
+            "leaks did not capture a memgraph before workload exit (workload status {workload_status:?}). Check that the target permits DYLD_INSERT_LIBRARIES and MallocStackLogging (not SIP-protected or hardened without com.apple.security.get-task-allow). {stderr}"
+        )
     }
 }
 
@@ -98,6 +266,7 @@ fn summarize_graph(
     layout: &ArtifactLayout,
     graph: &std::path::Path,
     events: &std::path::Path,
+    capture_stderr: &[u8],
 ) -> BackendResult<()> {
     let history = runner.run(
         &CommandSpec::new("malloc_history")
@@ -107,9 +276,12 @@ fn summarize_graph(
     )?;
     std::fs::write(events, &history.stdout)?;
     if history.status_code != Some(0) {
-        std::fs::write(layout.tool_errors_log(), &history.stderr)?;
+        let mut diagnostics = capture_stderr.to_vec();
+        diagnostics.extend_from_slice(&history.stderr);
+        std::fs::write(layout.tool_errors_log(), diagnostics)?;
         return Err(format!(
-            "malloc_history failed: {}",
+            "malloc_history failed (status {:?}): {}",
+            history.status_code,
             String::from_utf8_lossy(&history.stderr)
         )
         .into());
@@ -122,7 +294,8 @@ fn summarize_graph(
             .arg(graph.display().to_string()),
     )?;
     std::fs::write(layout.raw_profile("leaks"), &report.stdout)?;
-    let mut diagnostics = history.stderr;
+    let mut diagnostics = capture_stderr.to_vec();
+    diagnostics.extend_from_slice(&history.stderr);
     diagnostics.extend_from_slice(&report.stderr);
     std::fs::write(layout.tool_errors_log(), diagnostics)?;
     // leaks returns 1 for a successful scan with leaks, 0 for a clean scan.
@@ -314,6 +487,30 @@ fn parse_history(text: &str) -> BackendResult<HeapProfileSummary> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn appends_lib_leaks_at_exit_without_duplicating_existing_entries() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            super::dyld_insert_libraries(None).unwrap(),
+            "/usr/lib/libLeaksAtExit.dylib"
+        );
+        assert_eq!(
+            super::dyld_insert_libraries(Some(OsStr::new(""))).unwrap(),
+            "/usr/lib/libLeaksAtExit.dylib"
+        );
+        assert_eq!(
+            super::dyld_insert_libraries(Some(OsStr::new("/tmp/custom.dylib"))).unwrap(),
+            "/tmp/custom.dylib:/usr/lib/libLeaksAtExit.dylib"
+        );
+        assert_eq!(
+            super::dyld_insert_libraries(Some(OsStr::new(
+                "/tmp/custom.dylib:/usr/lib/libLeaksAtExit.dylib"
+            )))
+            .unwrap(),
+            "/tmp/custom.dylib:/usr/lib/libLeaksAtExit.dylib"
+        );
+    }
+
     #[test]
     fn requires_a_native_summary_consistent_with_the_scan_status() {
         let clean = "Process 23: 0 leaks for 0 total leaked bytes.";
