@@ -6,6 +6,7 @@ pub(crate) mod macos_heap;
 pub mod macos_xctrace;
 pub mod offcpu;
 pub mod strace;
+pub mod task_stitch;
 #[cfg(feature = "tokio-console")]
 pub mod tokio_console;
 

@@ -247,6 +247,15 @@ To capture OS worker threads and Tokio tasks simultaneously into one multi-lane
 hotlap async --async-backend tokio-console --with-os-threads --out hotlap-runs/dual -- ./my-app
 ```
 
+To stitch Tokio task names directly inside OS worker-thread stacks on macOS
+(`xctrace`), add the opt-in `hotlap-tokio` helper crate (`crates/hotlap-tokio`),
+call `hotlap_tokio::TaskStitchRecorder::from_env()?.map(|r| r.install(&mut builder))`
+when building your Tokio runtime under `RUSTFLAGS="--cfg tokio_unstable"`, and run
+with `--with-os-threads`. Hot Lap sets `HOTLAP_STITCH_LOG`, demangles `xctrace`
+frames in-process, writes `stacks.stitched.folded` plus
+`profile.raw.task-stitch.jsonl`, and prepends the `stitched_os_threads` lane to
+`flamegraph.svg`.
+
 Attaching reports lifetime cumulative counters for
 retained tasks. Because Tokio drives `block_on` with a `ParkThread` waker that
 emits no `tokio::task::waker` events, `console-subscriber` folds inter-poll

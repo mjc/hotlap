@@ -894,13 +894,21 @@ fn optional_cell<'a, 'input>(
     Ok(Some(resolved))
 }
 
+/// Demangles Rust (alternate `{:#}`, stripping hash suffixes) and C++ symbols
+/// in-process using the workspace `addr2line` demangler.
+#[must_use]
+pub fn demangle_symbol(name: &str) -> std::borrow::Cow<'_, str> {
+    addr2line::demangle_auto(std::borrow::Cow::Borrowed(name), None)
+}
+
 fn format_folded_stack(frames: &[&str]) -> String {
     let mut key = String::new();
     for frame in frames.iter().rev() {
         if !key.is_empty() {
             key.push(';');
         }
-        crate::folded::append_escaped_spans(&mut key, frame, ":");
+        let demangled = demangle_symbol(frame);
+        crate::folded::append_escaped_spans(&mut key, &demangled, ":");
     }
     key
 }

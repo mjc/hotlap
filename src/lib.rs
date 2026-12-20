@@ -679,13 +679,22 @@ fn run_dual_async_profile(
         resolve_dual_tcp_endpoint(request.tokio_console_addr.as_deref())?;
 
     let os_out = request.out_dir.join("os_threads");
+    let os_stitch_log = os_out.join(backends::task_stitch::STITCH_LOG_FILE);
     let mut os_request = request.clone();
     os_request.out_dir.clone_from(&os_out);
     if platform == "macos" {
         // xctrace rejects non-default --duration-secs for command launches; the template controls duration.
         os_request.duration_secs = cli::DEFAULT_PROFILE_DURATION_SECS;
     }
-    let mut wrapped_command = vec!["env".to_owned(), format!("TOKIO_CONSOLE_BIND={bind_value}")];
+    let mut wrapped_command = vec![
+        "env".to_owned(),
+        format!("TOKIO_CONSOLE_BIND={bind_value}"),
+        format!(
+            "{}={}",
+            backends::task_stitch::STITCH_LOG_ENV,
+            os_stitch_log.display()
+        ),
+    ];
     wrapped_command.extend(request.command.iter().cloned());
     os_request.command = wrapped_command;
 
@@ -708,7 +717,14 @@ fn run_dual_async_profile(
 
     let os_result = os_res?;
     let mut task_result = task_res?;
-    merge_dual_async_artifacts(request, &os_result, &mut task_result)?;
+    merge_dual_async_artifacts(
+        request,
+        &os_result,
+        &mut task_result,
+        &os_stitch_log,
+        runner,
+        platform,
+    )?;
     Ok(task_result)
 }
 
@@ -758,13 +774,137 @@ fn detect_os_threads_lane_unit(os_dir: &std::path::Path) -> (String, String) {
     ("samples".to_owned(), "samples".to_owned())
 }
 
+fn try_stitch_macos_xctrace(
+    os_layout: &artifacts::ArtifactLayout,
+    layout: &artifacts::ArtifactLayout,
+    stitch_log_path: &std::path::Path,
+    runner: &impl CommandRunner,
+) -> Result<(String, backends::task_stitch::StitchStats), String> {
+    let index = backends::task_stitch::TaskStitchIndex::from_path(stitch_log_path)
+        .map_err(|err| format!("failed to read task stitch log: {err}"))?;
+    if index.is_empty() {
+        return Err("task stitch log contains no poll intervals".to_owned());
+    }
+    let trace_path = os_layout.raw_profile("xctrace.trace");
+    let toc_out = runner
+        .run(
+            &process::CommandSpec::new("xctrace")
+                .finalization()
+                .args(["export", "--input"])
+                .arg(trace_path.display().to_string())
+                .arg("--toc"),
+        )
+        .map_err(|err| format!("failed to run xctrace export --toc: {err}"))?;
+    if toc_out.status_code != Some(0) {
+        return Err(format!(
+            "xctrace export --toc exited with {:?}: {}",
+            toc_out.status_code,
+            String::from_utf8_lossy(&toc_out.stderr)
+        ));
+    }
+    let toc_xml = std::str::from_utf8(&toc_out.stdout)
+        .map_err(|err| format!("xctrace --toc output is not valid UTF-8: {err}"))?;
+    let start_ns = backends::task_stitch::parse_xctrace_toc_start_ns(toc_xml)
+        .ok_or_else(|| "missing <start-date> in xctrace --toc output".to_owned())?;
+    let thread_state_xml = std::fs::read_to_string(os_layout.raw_profile("xctrace.xml"))
+        .map_err(|err| format!("failed to read thread-state XML: {err}"))?;
+    let switch_sample_xml =
+        std::fs::read_to_string(os_layout.raw_profile("xctrace-context-switch-sample.xml"))
+            .map_err(|err| format!("failed to read context-switch-sample XML: {err}"))?;
+    let target_pid = std::fs::read_to_string(os_layout.root().join("xctrace-target.pid"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let (folded, stats) = backends::task_stitch::stitch_xctrace_trace(
+        start_ns,
+        &thread_state_xml,
+        &switch_sample_xml,
+        &index,
+        target_pid,
+    )?;
+    if !folded.trim().is_empty() {
+        std::fs::write(layout.stacks_stitched_folded(), &folded)
+            .map_err(|err| format!("failed to write stitched folded stacks: {err}"))?;
+    }
+    Ok((folded, stats))
+}
+
+fn collect_stitched_lane(
+    os_layout: &artifacts::ArtifactLayout,
+    task_result: &mut backends::ProfileResult,
+    os_stitch_log: &std::path::Path,
+    runner: &impl CommandRunner,
+    platform: &str,
+) -> backends::BackendResult<Option<crate::flamegraph::render::FlamegraphLane>> {
+    if !os_stitch_log.is_file()
+        || !std::fs::metadata(os_stitch_log).is_ok_and(|meta| meta.len() > 0)
+    {
+        return Ok(None);
+    }
+    let layout = &task_result.layout;
+    let dst = layout.raw_profile("task-stitch.jsonl");
+    if std::fs::rename(os_stitch_log, &dst).is_err() {
+        std::fs::copy(os_stitch_log, &dst)?;
+    }
+    if !task_result.manifest.artifacts.contains(&dst) {
+        task_result.manifest.artifacts.push(dst.clone());
+    }
+    if platform != "macos" {
+        return Ok(None);
+    }
+    match try_stitch_macos_xctrace(os_layout, layout, &dst, runner) {
+        Ok((stitched_folded, stats)) => {
+            task_result.manifest.diagnostics.push(format!(
+                "task stitch: intervals={} matched_samples={} stitched_ns={} total_blocked_ns={}",
+                stats.intervals_loaded,
+                stats.matched_samples,
+                stats.stitched_ns,
+                stats.total_blocked_ns
+            ));
+            if stitched_folded.trim().is_empty() {
+                return Ok(None);
+            }
+            let stitched_path = layout.stacks_stitched_folded();
+            if !task_result.manifest.artifacts.contains(&stitched_path) {
+                task_result.manifest.artifacts.push(stitched_path);
+            }
+            Ok(Some(crate::flamegraph::render::FlamegraphLane {
+                id: "stitched_os_threads".to_owned(),
+                title: "OS Worker Threads (Tokio Tasks Stitched)".to_owned(),
+                scope: "stitched_os_threads".to_owned(),
+                unit: "nanoseconds".to_owned(),
+                count_name: "ns".to_owned(),
+                folded_stacks: stitched_folded,
+            }))
+        }
+        Err(err) => {
+            task_result
+                .manifest
+                .diagnostics
+                .push(format!("task stitch skipped: {err}"));
+            Ok(None)
+        }
+    }
+}
+
 fn merge_dual_async_artifacts(
     request: &ProfileRequest,
     os_result: &backends::ProfileResult,
     task_result: &mut backends::ProfileResult,
+    os_stitch_log: &std::path::Path,
+    runner: &impl CommandRunner,
+    platform: &str,
 ) -> backends::BackendResult<()> {
-    let layout = &task_result.layout;
     let mut lanes = Vec::new();
+    if let Some(stitched_lane) = collect_stitched_lane(
+        &os_result.layout,
+        task_result,
+        os_stitch_log,
+        runner,
+        platform,
+    )? {
+        lanes.push(stitched_lane);
+    }
+    let layout = &task_result.layout;
     let os_stacks_src = os_result.layout.stacks_folded();
     if let Ok(os_folded) = std::fs::read_to_string(&os_stacks_src)
         && !os_folded.trim().is_empty()

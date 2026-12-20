@@ -485,7 +485,8 @@ pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
             if !key.is_empty() {
                 key.push(';');
             }
-            crate::folded::append_escaped_spans(&mut key, frame, ":");
+            let demangled = crate::parsers::xctrace::demangle_symbol(frame);
+            crate::folded::append_escaped_spans(&mut key, &demangled, ":");
         }
         let (weight, samples) = stacks.entry(key).or_default();
         *samples += 1;
