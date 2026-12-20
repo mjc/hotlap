@@ -60,6 +60,15 @@ pyroclast plumbing parse flamegraph syscalls <flamegraph.svg>
 pyroclast plumbing parse flamegraph diff <before.svg> <after.svg>
 ```
 
+To replay saved xctrace CPU XML on any host, pass the original process ID.
+Launched profiles save it in `xctrace-target.pid`. For an attachment, use the
+PID from `command.txt`. Replay reads the XML directly without Xcode.
+
+```sh
+pyroclast plumbing fold --xctrace-pid 1234 profile.raw.xctrace.xml
+pyroclast plumbing flamegraph --xctrace-pid 1234 profile.raw.xctrace.xml -o cpu.svg
+```
+
 Perf summaries report `PERF_RECORD_LOST` payloads, non-BPF
 `PERF_RECORD_LOST_SAMPLES` payloads, and BPF dropped-sample payloads as three
 separate counters. These channels can overlap; do not add or deduplicate them
@@ -135,7 +144,9 @@ and charges them when the thread resumes.
 
 macOS heap profiling records allocation and free stacks with
 `MallocStackLoggingNoCompact`, saves a memory graph at normal exit and computes
-the peak live heap from `malloc_history`. It excludes VM regions. Leave
+the peak live heap from `malloc_history`. It excludes VM regions. A separate
+`leaks` scan of the graph reports leaked bytes using Apple's block sizes, which
+can exceed the requested allocation sizes. Leave
 `MallocStackLogging` unset so adjacent allocations and frees are retained.
 Full histories can take substantial disk space and memory. The graph omits
 allocation contents, but the artifacts can still contain symbols and paths.

@@ -325,6 +325,10 @@ impl InlineFrameArgs {
 
 #[derive(Debug, Args)]
 pub struct FoldArgs {
+    /// Read an exported xctrace CPU XML file and include only this process.
+    #[arg(long, conflicts_with_all = ["symbols", "symbolizer", "inline", "no_inline"])]
+    pub xctrace_pid: Option<u32>,
+
     #[arg(long, default_value_t = true)]
     pub count_periods: bool,
 
@@ -439,6 +443,10 @@ fn parse_coverage_percent(value: &str) -> Result<f64, String> {
 
 #[derive(Debug, Args)]
 pub struct FlamegraphArgs {
+    /// Read an exported xctrace CPU XML file and include only this process.
+    #[arg(long, conflicts_with_all = ["symbols", "symbolizer", "inline", "no_inline"])]
+    pub xctrace_pid: Option<u32>,
+
     pub input: PathBuf,
 
     #[arg(short = 'o', long)]

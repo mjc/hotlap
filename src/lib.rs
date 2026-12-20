@@ -20,7 +20,7 @@ pub mod tools;
 use artifacts::ArtifactLayout;
 use backends::heaptrack::HeaptrackBackend;
 use backends::linux_perf::LinuxPerfBackend;
-use backends::macos_xctrace::MacosXctraceBackend;
+use backends::macos_xctrace::{MacosXctraceBackend, fold_cpu};
 use backends::offcpu::{OffcpuBackend, OffcpuMethod};
 use backends::strace::StraceBackend;
 use backends::{ProfileRequest, ProfilerBackend};
@@ -126,7 +126,7 @@ where
     let result = match cli.command {
         CliCommand::Plumbing {
             command: PlumbingCommand::Fold(command),
-        } => write_perfdata_for_cli(
+        } if command.xctrace_pid.is_none() => write_perfdata_for_cli(
             &command.input,
             FoldOptions {
                 count_periods: command.count_periods,
@@ -628,6 +628,13 @@ where
 {
     match command {
         PlumbingCommand::Fold(command) => {
+            if let Some(pid) = command.xctrace_pid {
+                let cpu = fold_cpu(&std::fs::read_to_string(command.input)?, pid)?;
+                return Ok(CliOutput {
+                    stdout: cpu.folded,
+                    ..CliOutput::default()
+                });
+            }
             let options = FoldOptions {
                 count_periods: command.count_periods,
                 inline: command.inline_frames.enabled(),
@@ -664,6 +671,11 @@ where
             let output = command
                 .output
                 .unwrap_or_else(|| std::path::PathBuf::from("flamegraph.svg"));
+            if let Some(pid) = command.xctrace_pid {
+                let cpu = fold_cpu(&std::fs::read_to_string(command.input)?, pid)?;
+                cpu.render(&output, &command.title)?;
+                return Ok(CliOutput::default());
+            }
             let folded_stacks = fold_perfdata_for_cli(
                 &command.input,
                 FoldOptions {

@@ -268,7 +268,13 @@ fn summarize(
     use crate::parsers::xctrace::{XctraceWeightUnit, parse_syscalls, parse_thread_states};
     match kind {
         ProfileKind::Cpu => {
-            let profile = render_cpu(xml, pid, layout)?;
+            let cpu = fold_cpu(xml, pid)?;
+            std::fs::write(layout.stacks_folded(), &cpu.folded)?;
+            cpu.render(
+                &layout.flamegraph_svg(),
+                crate::flamegraph::INFERNO_DEFAULT_TITLE,
+            )?;
+            let profile = cpu.profile;
             std::fs::write(
                 layout.summary_txt(),
                 render_cpu_profile_summary_text(&profile),
@@ -296,7 +302,25 @@ fn summarize(
     }
 }
 
-fn render_cpu(xml: &str, pid: u32, layout: &ArtifactLayout) -> BackendResult<XctraceCpuProfile> {
+pub(crate) struct FoldedCpu {
+    profile: XctraceCpuProfile,
+    pub(crate) folded: String,
+    count_name: &'static str,
+}
+
+impl FoldedCpu {
+    pub(crate) fn render(&self, output: &Path, title: &str) -> BackendResult<()> {
+        let mut options = inferno::flamegraph::Options::default();
+        self.count_name.clone_into(&mut options.count_name);
+        title.clone_into(&mut options.title);
+        let mut svg = Vec::new();
+        inferno::flamegraph::from_reader(&mut options, self.folded.as_bytes(), &mut svg)?;
+        std::fs::write(output, svg)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
     let mut stacks = BTreeMap::<String, (u64, u64)>::new();
     let mut total = 0_u64;
     let mut fractional = false;
@@ -330,18 +354,16 @@ fn render_cpu(xml: &str, pid: u32, layout: &ArtifactLayout) -> BackendResult<Xct
     if folded.is_empty() {
         return Err("xctrace CPU samples have zero total weight".into());
     }
-    std::fs::write(layout.stacks_folded(), &folded)?;
-    let mut options = inferno::flamegraph::Options::default();
-    options.count_name = if fractional {
+    let count_name = if fractional {
         "samples"
     } else {
         profile.weight_unit.as_str()
-    }
-    .into();
-    let mut svg = Vec::new();
-    inferno::flamegraph::from_reader(&mut options, folded.as_bytes(), &mut svg)?;
-    std::fs::write(layout.flamegraph_svg(), svg)?;
-    Ok(profile)
+    };
+    Ok(FoldedCpu {
+        profile,
+        folded,
+        count_name,
+    })
 }
 
 fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {

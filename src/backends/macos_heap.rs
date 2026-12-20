@@ -57,7 +57,7 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
         }
         summarize_graph(self.0, &layout, &graph, &events)?;
         let mut artifacts = layout.standard_manifest_artifacts();
-        artifacts.extend([graph, events]);
+        artifacts.extend([graph, events, layout.raw_profile("leaks")]);
         let manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
@@ -105,29 +105,63 @@ fn summarize_graph(
             .args(["-allEvents", "-noContent"]),
     )?;
     std::fs::write(events, &history.stdout)?;
-    std::fs::write(layout.tool_errors_log(), &history.stderr)?;
     if history.status_code != Some(0) {
+        std::fs::write(layout.tool_errors_log(), &history.stderr)?;
         return Err(format!(
             "malloc_history failed: {}",
             String::from_utf8_lossy(&history.stderr)
         )
         .into());
     }
-    let summary = parse_history(&String::from_utf8_lossy(&history.stdout))?;
+    let mut summary = parse_history(&String::from_utf8_lossy(&history.stdout))?;
+    let report = runner.run(
+        &CommandSpec::new("leaks")
+            .finalization()
+            .args(["--noContent", "-q"])
+            .arg(graph.display().to_string()),
+    )?;
+    std::fs::write(layout.raw_profile("leaks"), &report.stdout)?;
+    let mut diagnostics = history.stderr;
+    diagnostics.extend_from_slice(&report.stderr);
+    std::fs::write(layout.tool_errors_log(), diagnostics)?;
+    // leaks returns 1 for a successful scan with leaks, 0 for a clean scan.
+    let leaked = leaked_bytes(&String::from_utf8_lossy(&report.stdout), report.status_code)?;
+    summary.leaked_bytes = Some(leaked);
     std::fs::write(
         layout.summary_json(),
         serde_json::to_string_pretty(&summary)?,
     )?;
+    let totals = crate::parsers::heaptrack::render_heaptrack_summary_text(
+        &crate::parsers::heaptrack::HeaptrackSummary {
+            total_allocations: summary.total_allocations,
+            peak_heap_bytes: summary.peak_heap_bytes,
+        },
+    );
     std::fs::write(
         layout.summary_txt(),
-        crate::parsers::heaptrack::render_heaptrack_summary_text(
-            &crate::parsers::heaptrack::HeaptrackSummary {
-                total_allocations: summary.total_allocations,
-                peak_heap_bytes: summary.peak_heap_bytes,
-            },
-        ),
+        format!("{totals}leaks reported: {leaked} bytes\n"),
     )?;
     Ok(())
+}
+
+fn leaked_bytes(report: &str, status: Option<i32>) -> BackendResult<u64> {
+    for line in report.lines().filter(|line| line.starts_with("Process ")) {
+        let Some(details) = line.strip_suffix(" total leaked bytes.") else {
+            continue;
+        };
+        let (_, details) = details
+            .split_once(": ")
+            .ok_or("invalid leaks report header")?;
+        let (count, bytes) = details
+            .split_once(" leaks for ")
+            .or_else(|| details.split_once(" leak for "))
+            .ok_or("invalid leaks totals")?;
+        let count = count.parse::<u64>()?;
+        if status == Some(i32::from(count != 0)) {
+            return Ok(bytes.parse()?);
+        }
+    }
+    Err(format!("leaks graph analysis did not produce valid totals (status {status:?})").into())
 }
 
 fn now_ms() -> u128 {
@@ -191,4 +225,19 @@ fn parse_history(text: &str) -> BackendResult<HeapProfileSummary> {
         peak_rss_bytes: None,
         runtime_seconds: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn requires_a_native_summary_consistent_with_the_scan_status() {
+        let clean = "Process 23: 0 leaks for 0 total leaked bytes.";
+        assert_eq!(super::leaked_bytes(clean, Some(0)).unwrap(), 0);
+        assert!(super::leaked_bytes(clean, Some(1)).is_err());
+        assert!(super::leaked_bytes("failed", Some(1)).is_err());
+        assert_eq!(
+            super::leaked_bytes("Process 8: 2 leaks for 64 total leaked bytes.", Some(1)).unwrap(),
+            64
+        );
+    }
 }
