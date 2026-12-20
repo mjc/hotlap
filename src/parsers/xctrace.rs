@@ -564,10 +564,10 @@ struct ThreadInterval {
     state: ThreadIntervalState,
 }
 
-struct ChargedBlockedInterval {
-    tid: u64,
-    start_ns: u64,
-    duration_ns: u64,
+pub(crate) struct ChargedBlockedInterval {
+    pub(crate) tid: u64,
+    pub(crate) start_ns: u64,
+    pub(crate) duration_ns: u64,
 }
 
 fn add_ns(target: &mut u64, delta: u64, context: &str) -> Result<(), String> {
@@ -577,7 +577,10 @@ fn add_ns(target: &mut u64, delta: u64, context: &str) -> Result<(), String> {
     Ok(())
 }
 
+type ThreadNames = std::collections::BTreeMap<u64, String>;
+
 fn collect_thread_timelines(
+    names: &mut ThreadNames,
     xml: &str,
     pid: u32,
 ) -> Result<std::collections::BTreeMap<u64, Vec<ThreadInterval>>, String> {
@@ -606,6 +609,14 @@ fn collect_thread_timelines(
             ));
         }
         let tid = number(thread_node, ids, "tid")?;
+        names.entry(tid).or_insert_with(|| {
+            thread_node
+                .attribute("fmt")
+                .and_then(|fmt| fmt.split(" (").next())
+                .filter(|name| !name.is_empty())
+                .unwrap_or("thread")
+                .to_owned()
+        });
         let start_ns = number(row, ids, "start-time")?;
         let end_ns = start_ns
             .checked_add(duration_ns)
@@ -770,10 +781,11 @@ fn record_other_state(
 }
 
 fn parse_thread_states_inner(
+    names: &mut ThreadNames,
     xml: &str,
     pid: u32,
 ) -> Result<(ThreadStates, Vec<ChargedBlockedInterval>), String> {
-    let timelines = collect_thread_timelines(xml, pid)?;
+    let timelines = collect_thread_timelines(names, xml, pid)?;
     let mut threads = Vec::with_capacity(timelines.len());
     let mut boundaries = BlockedBoundarySummary::default();
     let mut charged_intervals = Vec::new();
@@ -870,7 +882,7 @@ fn merged_span_ns(spans: &mut [(u64, u64)]) -> Result<u64, String> {
 /// Returns an error for invalid XML, broken references, mismatched process/thread
 /// PIDs, unsupported thread states, arithmetic overflow, or no target rows.
 pub fn parse_thread_states(xml: &str, pid: u32) -> Result<ThreadStates, String> {
-    let (states, _) = parse_thread_states_inner(xml, pid)?;
+    let (states, _) = parse_thread_states_inner(&mut ThreadNames::new(), xml, pid)?;
     Ok(states)
 }
 
@@ -978,10 +990,64 @@ pub fn parse_thread_states_with_stacks(
     context_switch_sample_xml: &str,
     pid: u32,
 ) -> Result<ThreadStates, String> {
-    let (mut states, charged_intervals) = parse_thread_states_inner(thread_state_xml, pid)?;
+    let mut folded_entries = std::collections::BTreeMap::<String, (u64, usize)>::new();
+    let (mut states, mut report) = visit_blocked_stacks(
+        thread_state_xml,
+        context_switch_sample_xml,
+        pid,
+        |interval, _, outcome| {
+            let entry = folded_entries
+                .entry(outcome.unwrap_or_else(|label| label).to_owned())
+                .or_default();
+            entry.0 = entry
+                .0
+                .checked_add(interval.duration_ns)
+                .ok_or("xctrace stack weight overflow")?;
+            entry.1 += 1;
+            Ok(())
+        },
+    )?;
+
+    let mut folded = String::new();
+    let mut stacks = Vec::with_capacity(folded_entries.len());
+    let mut folded_total_ns = 0_u64;
+    for (stack, (weight_ns, intervals)) in folded_entries {
+        if weight_ns > 0 {
+            let _ = writeln!(folded, "{stack} {weight_ns}");
+        }
+        folded_total_ns = folded_total_ns
+            .checked_add(weight_ns)
+            .ok_or("xctrace folded total overflow")?;
+        stacks.push(BlockedStackEntry {
+            stack,
+            weight_ns,
+            intervals,
+        });
+    }
+    stacks.sort_by_key(|entry| (std::cmp::Reverse(entry.weight_ns), entry.stack.clone()));
+    report.folded_total_ns = folded_total_ns;
+    report.stacks = stacks;
+    report.folded = folded;
+    states.blocked_stacks = Some(report);
+    Ok(states)
+}
+
+/// Visit exactly the intervals charged to the OS graph. Errors in the stack
+/// join are folded as diagnostic buckets and must never acquire task frames.
+pub(crate) fn visit_blocked_stacks(
+    thread_state_xml: &str,
+    context_switch_sample_xml: &str,
+    pid: u32,
+    mut visit: impl FnMut(
+        &ChargedBlockedInterval,
+        &str,
+        Result<&str, &'static str>,
+    ) -> Result<(), String>,
+) -> Result<(ThreadStates, BlockedStackReport), String> {
+    let mut names = ThreadNames::new();
+    let (states, charged_intervals) = parse_thread_states_inner(&mut names, thread_state_xml, pid)?;
     let samples = parse_switch_out_samples(context_switch_sample_xml, pid)?;
     let mut report = BlockedStackReport::default();
-    let mut folded_entries = std::collections::BTreeMap::<String, (u64, usize)>::new();
 
     for interval in charged_intervals {
         let outcome = match samples.get(&(interval.tid, interval.start_ns)) {
@@ -1023,19 +1089,14 @@ pub fn parse_thread_states_with_stacks(
             }
         };
 
-        match outcome {
+        let resolved = match outcome {
             Ok(stack) => {
                 report.attributed_ns = report
                     .attributed_ns
                     .checked_add(interval.duration_ns)
                     .ok_or("xctrace attributed blocked time overflow")?;
                 report.attributed_intervals += 1;
-                let entry = folded_entries.entry(stack.to_string()).or_default();
-                entry.0 = entry
-                    .0
-                    .checked_add(interval.duration_ns)
-                    .ok_or("xctrace stack weight overflow")?;
-                entry.1 += 1;
+                Ok(stack)
             }
             Err((label, bucket)) => {
                 bucket.add(
@@ -1047,38 +1108,12 @@ pub fn parse_thread_states_with_stacks(
                     .checked_add(interval.duration_ns)
                     .ok_or("xctrace unattributed blocked time overflow")?;
                 report.unattributed_intervals += 1;
-                let entry = folded_entries.entry(label.to_string()).or_default();
-                entry.0 = entry
-                    .0
-                    .checked_add(interval.duration_ns)
-                    .ok_or("xctrace stack weight overflow")?;
-                entry.1 += 1;
+                Err(label)
             }
-        }
+        };
+        visit(&interval, &names[&interval.tid], resolved)?;
     }
-
-    let mut folded = String::new();
-    let mut stacks = Vec::with_capacity(folded_entries.len());
-    let mut folded_total_ns = 0_u64;
-    for (stack, (weight_ns, intervals)) in folded_entries {
-        if weight_ns > 0 {
-            let _ = writeln!(folded, "{stack} {weight_ns}");
-        }
-        folded_total_ns = folded_total_ns
-            .checked_add(weight_ns)
-            .ok_or("xctrace folded total overflow")?;
-        stacks.push(BlockedStackEntry {
-            stack,
-            weight_ns,
-            intervals,
-        });
-    }
-    stacks.sort_by_key(|entry| (std::cmp::Reverse(entry.weight_ns), entry.stack.clone()));
-    report.folded_total_ns = folded_total_ns;
-    report.stacks = stacks;
-    report.folded = folded;
-    states.blocked_stacks = Some(report);
-    Ok(states)
+    Ok((states, report))
 }
 
 #[derive(Default)]

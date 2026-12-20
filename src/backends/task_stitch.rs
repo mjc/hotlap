@@ -94,6 +94,23 @@ impl TaskStitchIndex {
         let candidate = &list[pos - 1];
         (abs_unix_ns <= candidate.end_ns).then_some(candidate)
     }
+
+    fn poll_for_wait(&self, tid: u64, start: u128, duration: u64) -> Option<&TaskPollInterval> {
+        // The trace's wall-clock origin is printed to milliseconds. Allow
+        // that shift at either edge, but require the same poll to cover the
+        // midpoint throughout the uncertainty window and be long enough.
+        const MS: u128 = 1_000_000;
+        let duration = u128::from(duration);
+        let mid = start.checked_add(duration / 2)?;
+        let end = start.checked_add(duration)?;
+        let poll = self.find(tid, mid)?;
+        (poll.end_ns - poll.start_ns >= duration
+            && mid - poll.start_ns >= MS
+            && poll.end_ns - mid >= MS
+            && poll.start_ns.saturating_sub(start) <= MS
+            && end.saturating_sub(poll.end_ns) <= MS)
+            .then_some(poll)
+    }
 }
 
 /// Inserts `[task] <label>` at the innermost runtime poll boundary inside an OS worker-thread stack.
@@ -195,60 +212,12 @@ pub fn parse_xctrace_toc_start_ns(toc_xml: &str) -> Option<u128> {
     parse_iso8601_unix_ns(node.text()?)
 }
 
-type SwitchSamplesByTid = HashMap<u64, Vec<(u64, Vec<String>)>>;
-
-fn collect_switch_samples_by_tid(
-    switch_sample_xml: &str,
-    target_pid: Option<u32>,
-) -> Result<SwitchSamplesByTid, String> {
-    let sw_doc = roxmltree::Document::parse(switch_sample_xml)
-        .map_err(|err| format!("invalid context-switch-sample XML: {err}"))?;
-    let sw_ids = id_map(&sw_doc);
-    let mut samples_by_tid: SwitchSamplesByTid = HashMap::new();
-    for row in sw_doc.descendants().filter(|n| n.has_tag_name("row")) {
-        if let Some(pid) = target_pid
-            && row_pid(row, &sw_ids) != Some(pid)
-        {
-            continue;
-        }
-        let (Some(time_node), Some(thread_node), Some(bt_node)) = (
-            row.children().find(|n| n.has_tag_name("event-time")),
-            row.children().find(|n| n.has_tag_name("thread")),
-            row.children().find(|n| n.has_tag_name("tagged-backtrace")),
-        ) else {
-            continue;
-        };
-        let (Some(tid), Some(t_ns)) = (
-            node_tid(thread_node, &sw_ids),
-            node_text(time_node, &sw_ids).and_then(|s| s.parse::<u64>().ok()),
-        ) else {
-            continue;
-        };
-        let bt_resolved = resolve_node(bt_node, &sw_ids);
-        let mut frames: Vec<String> = bt_resolved
-            .children()
-            .filter(|n| n.has_tag_name("frame"))
-            .filter_map(|f| resolve_node(f, &sw_ids).attribute("name"))
-            .filter(|name| !name.is_empty())
-            .map(|name| crate::parsers::xctrace::demangle_symbol(name).into_owned())
-            .collect();
-        if !frames.is_empty() {
-            frames.reverse();
-            samples_by_tid.entry(tid).or_default().push((t_ns, frames));
-        }
-    }
-    for list in samples_by_tid.values_mut() {
-        list.sort_by_key(|(t, _)| *t);
-    }
-    Ok(samples_by_tid)
-}
-
 /// Stitches `hotlap-tokio` poll intervals into `xctrace` System Trace `Blocked` intervals,
 /// demangling Rust and C++ symbols in-process with `addr2line::demangle_auto`.
 ///
 /// # Errors
 ///
-/// Returns an error if either XML export cannot be parsed.
+/// Returns an error if the target PID is missing or the scheduler exports are invalid.
 pub fn stitch_xctrace_trace(
     trace_start_unix_ns: u128,
     thread_state_xml: &str,
@@ -256,69 +225,40 @@ pub fn stitch_xctrace_trace(
     index: &TaskStitchIndex,
     target_pid: Option<u32>,
 ) -> Result<(String, StitchStats), String> {
-    let samples_by_tid = collect_switch_samples_by_tid(switch_sample_xml, target_pid)?;
-
-    let ts_doc = roxmltree::Document::parse(thread_state_xml)
-        .map_err(|err| format!("invalid thread-state XML: {err}"))?;
-    let ts_ids = id_map(&ts_doc);
-    let mut folded: BTreeMap<String, u64> = BTreeMap::new();
+    let pid = target_pid.ok_or("missing xctrace target PID")?;
+    let mut folded = BTreeMap::<String, u64>::new();
     let mut stats = StitchStats {
         intervals_loaded: index.intervals_loaded(),
         ..StitchStats::default()
     };
-
-    for row in ts_doc.descendants().filter(|n| n.has_tag_name("row")) {
-        if let Some(pid) = target_pid
-            && row_pid(row, &ts_ids) != Some(pid)
-        {
-            continue;
-        }
-        let (Some(time_node), Some(dur_node), Some(thread_node), Some(state_node)) = (
-            row.children().find(|n| n.has_tag_name("start-time")),
-            row.children().find(|n| n.has_tag_name("duration")),
-            row.children().find(|n| n.has_tag_name("thread")),
-            row.children().find(|n| n.has_tag_name("thread-state")),
-        ) else {
-            continue;
-        };
-        if node_text(state_node, &ts_ids) != Some("Blocked") {
-            continue;
-        }
-        let (Some(tid), Some(rel_start), Some(dur)) = (
-            node_tid(thread_node, &ts_ids),
-            node_text(time_node, &ts_ids).and_then(|s| s.parse::<u64>().ok()),
-            node_text(dur_node, &ts_ids).and_then(|s| s.parse::<u64>().ok()),
-        ) else {
-            continue;
-        };
-        if dur == 0 || (rel_start == 0 && dur > 100_000_000) {
-            continue;
-        }
-        let thread_name = node_thread_name(thread_node, &ts_ids);
-        let thread_label = format!("{thread_name} (tid:{tid})");
-        let abs_mid = trace_start_unix_ns
-            .saturating_add(u128::from(rel_start))
-            .saturating_add(u128::from(dur / 2));
-        let base_frames = nearest_frames(&samples_by_tid, tid, rel_start)
-            .cloned()
-            .unwrap_or_else(|| vec!["[no_sample]".to_owned()]);
-        let stack_frames = if let Some(interval) = index.find(tid, abs_mid) {
-            stats.stitched_ns = stats.stitched_ns.saturating_add(dur);
-            stats.matched_samples += 1;
-            inject_task_frame(&base_frames, &interval.label)
-        } else {
-            base_frames
-        };
-        stats.total_blocked_ns = stats.total_blocked_ns.saturating_add(dur);
-
-        let mut escaped = Vec::with_capacity(stack_frames.len() + 1);
-        escaped.push(crate::folded::escape_frame(&thread_label));
-        for frame in &stack_frames {
-            escaped.push(crate::folded::escape_frame(frame));
-        }
-        let key = escaped.join(";");
-        *folded.entry(key).or_default() += dur;
-    }
+    let (scheduler, _) = crate::parsers::xctrace::visit_blocked_stacks(
+        thread_state_xml,
+        switch_sample_xml,
+        pid,
+        |interval, name, outcome| {
+            let tid = interval.tid;
+            let dur = interval.duration_ns;
+            if dur == 0 {
+                return Ok(());
+            }
+            let mut key = format!("{} (tid:{tid});", crate::folded::escape_frame(name));
+            let start = trace_start_unix_ns.saturating_add(u128::from(interval.start_ns));
+            if let Ok(stack) = outcome
+                && let Some(poll) = index.poll_for_wait(tid, start, dur)
+            {
+                let frames = stack.split(';').map(str::to_owned).collect::<Vec<_>>();
+                let label = crate::folded::escape_frame(&poll.label);
+                key.push_str(&inject_task_frame(&frames, &label).join(";"));
+                stats.stitched_ns += dur;
+                stats.matched_samples += 1;
+            } else {
+                key.push_str(outcome.unwrap_or_else(|label| label));
+            }
+            *folded.entry(key).or_default() += dur;
+            Ok(())
+        },
+    )?;
+    stats.total_blocked_ns = scheduler.total_blocked_ns;
 
     let mut out = String::new();
     for (stack, weight) in folded {
@@ -326,88 +266,6 @@ pub fn stitch_xctrace_trace(
         let _ = writeln!(out, "{stack} {weight}");
     }
     Ok((out, stats))
-}
-
-fn id_map<'a, 'input>(
-    doc: &'a roxmltree::Document<'input>,
-) -> BTreeMap<&'a str, roxmltree::Node<'a, 'input>> {
-    doc.descendants()
-        .filter_map(|n| n.attribute("id").map(|id| (id, n)))
-        .collect()
-}
-
-fn resolve_node<'a, 'input>(
-    mut node: roxmltree::Node<'a, 'input>,
-    ids: &BTreeMap<&'a str, roxmltree::Node<'a, 'input>>,
-) -> roxmltree::Node<'a, 'input> {
-    for _ in 0..8 {
-        if let Some(r) = node.attribute("ref")
-            && let Some(target) = ids.get(r)
-        {
-            node = *target;
-            continue;
-        }
-        break;
-    }
-    node
-}
-
-fn node_text<'a, 'input>(
-    node: roxmltree::Node<'a, 'input>,
-    ids: &BTreeMap<&'a str, roxmltree::Node<'a, 'input>>,
-) -> Option<&'a str> {
-    resolve_node(node, ids).text().map(str::trim)
-}
-
-fn node_tid<'a, 'input>(
-    thread_node: roxmltree::Node<'a, 'input>,
-    ids: &BTreeMap<&'a str, roxmltree::Node<'a, 'input>>,
-) -> Option<u64> {
-    let resolved = resolve_node(thread_node, ids);
-    let tid_node = resolved.children().find(|n| n.has_tag_name("tid"))?;
-    node_text(tid_node, ids)?.parse::<u64>().ok()
-}
-
-fn node_thread_name<'a, 'input>(
-    thread_node: roxmltree::Node<'a, 'input>,
-    ids: &BTreeMap<&'a str, roxmltree::Node<'a, 'input>>,
-) -> String {
-    let resolved = resolve_node(thread_node, ids);
-    resolved
-        .attribute("fmt")
-        .and_then(|fmt| fmt.split(" (").next())
-        .filter(|name| !name.is_empty())
-        .unwrap_or("thread")
-        .to_owned()
-}
-
-fn row_pid<'a, 'input>(
-    row: roxmltree::Node<'a, 'input>,
-    ids: &BTreeMap<&'a str, roxmltree::Node<'a, 'input>>,
-) -> Option<u32> {
-    let proc_node = row.children().find(|n| n.has_tag_name("process"))?;
-    let resolved = resolve_node(proc_node, ids);
-    let pid_node = resolved.children().find(|n| n.has_tag_name("pid"))?;
-    node_text(pid_node, ids)?.parse::<u32>().ok()
-}
-
-fn nearest_frames(
-    samples_by_tid: &SwitchSamplesByTid,
-    tid: u64,
-    rel_ns: u64,
-) -> Option<&Vec<String>> {
-    let list = samples_by_tid.get(&tid)?;
-    let pos = list.partition_point(|(t, _)| *t < rel_ns);
-    let mut best: Option<(u64, &Vec<String>)> = None;
-    for idx in [pos.saturating_sub(1), pos] {
-        if let Some((t, frames)) = list.get(idx) {
-            let diff = t.abs_diff(rel_ns);
-            if diff <= 50_000_000 && best.is_none_or(|(d, _)| diff < d) {
-                best = Some((diff, frames));
-            }
-        }
-    }
-    best.map(|(_, frames)| frames)
 }
 
 #[cfg(test)]
@@ -451,6 +309,34 @@ mod tests {
     }
 
     #[test]
+    fn stitch_preserves_exact_os_join_and_unattributed_weights() {
+        let scheduler = r#"<trace>
+<row><start-time>0</start-time><thread id="t" fmt="worker (0x2a)"><tid>42</tid></thread><thread-state id="b">Blocked</thread-state><duration>100</duration><process id="p"><pid>7</pid></process></row>
+<row><start-time>10000000</start-time><thread ref="t"/><thread-state ref="b"/><duration>2000000</duration><process ref="p"/></row>
+<row><start-time>20000000</start-time><thread ref="t"/><thread-state ref="b"/><duration>3000000</duration><process ref="p"/></row>
+<row><start-time>30000000</start-time><thread ref="t"/><thread-state ref="b"/><duration>4000000</duration><process ref="p"/></row>
+</trace>"#;
+        let switches = r#"<trace>
+<row><event-time>9999999</event-time><thread id="t"><tid>42</tid></thread><process id="p"><pid>7</pid></process><thread-state>Blocked</thread-state><tagged-backtrace id="s"><frame name="unrelated"/></tagged-backtrace></row>
+<row><event-time>20000000</event-time><thread ref="t"/><process ref="p"/><thread-state>Runnable</thread-state><tagged-backtrace ref="s"/></row>
+<row><event-time>30000000</event-time><thread ref="t"/><process ref="p"/><thread-state>Blocked</thread-state><sentinel/></row>
+</trace>"#;
+        let polls = TaskStitchIndex::from_jsonl(
+            r#"{"tid":42,"start_ns":0,"end_ns":50000000,"task_id":3,"label":"read"}"#,
+        )
+        .unwrap();
+        let (folded, stats) =
+            stitch_xctrace_trace(0, scheduler, switches, &polls, Some(7)).unwrap();
+        assert_eq!(stats.total_blocked_ns, 9_000_000);
+        assert_eq!(stats.matched_samples, 0);
+        assert_eq!(stats.stitched_ns, 0);
+        assert_eq!(
+            folded,
+            "worker (tid:42);[conflict:state] 3000000\nworker (tid:42);[unmatched:missing_stack] 4000000\nworker (tid:42);[unmatched:no_sample] 2000000\n"
+        );
+    }
+
+    #[test]
     fn stitches_xctrace_blocked_interval_with_demangled_frames() {
         let start_ns = parse_iso8601_unix_ns("2026-12-20T00:00:00.000Z").unwrap();
         let index = TaskStitchIndex::from_jsonl(&format!(
@@ -463,7 +349,7 @@ mod tests {
 <row><start-time id="1">1000000</start-time><thread id="2" fmt="tokio-rt-worker (0x4d) (app, pid: 10)"><tid id="3">77</tid><process id="4"><pid id="5">10</pid></process></thread><thread-state id="6">Blocked</thread-state><duration id="7">250000000</duration><process ref="4"/></row>
 </node></trace-query-result>"#;
         let switch_sample = r#"<trace-query-result><node><schema name="context-switch-sample"/>
-<row><event-time id="1">1000000</event-time><thread id="2"><tid id="3">77</tid><process id="4"><pid id="5">10</pid></process></thread><process ref="4"/><tagged-backtrace id="6"><frame name="__semwait_signal"/><frame name="_RNvNtCsfQfHhyvAE2O_3std2rt19lang_start_internal"/><frame name="tokio::runtime::task::raw::poll"/><frame name="thread_start"/></tagged-backtrace></row>
+<row><event-time id="1">1000000</event-time><thread id="2"><tid id="3">77</tid><process id="4"><pid id="5">10</pid></process></thread><process ref="4"/><thread-state>Blocked</thread-state><tagged-backtrace id="6"><frame name="__semwait_signal"/><frame name="_RNvNtCsfQfHhyvAE2O_3std2rt19lang_start_internal"/><frame name="tokio::runtime::task::raw::poll"/><frame name="thread_start"/></tagged-backtrace></row>
 </node></trace-query-result>"#;
 
         let (folded, stats) =
@@ -476,5 +362,15 @@ mod tests {
             ),
             "unexpected folded output: {folded}"
         );
+
+        // A short poll at the midpoint cannot own the entire 250 ms wait.
+        let brief = TaskStitchIndex::from_jsonl(
+            r#"{"tid":77,"start_ns":125900000,"end_ns":126100000,"task_id":3,"label":"brief"}"#,
+        )
+        .unwrap();
+        let (plain, stats) =
+            stitch_xctrace_trace(0, thread_state, switch_sample, &brief, Some(10)).unwrap();
+        assert_eq!(stats.stitched_ns, 0);
+        assert_eq!(plain, folded.replace(";[task] blocking_poll_task", ""));
     }
 }
