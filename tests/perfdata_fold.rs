@@ -10598,6 +10598,7 @@ fn period_overflow_wraps_file_folding_while_profile_summaries_saturate() {
 }
 
 #[test]
+#[cfg(not(debug_assertions))]
 fn whole_stream_period_overflow_wraps_byte_folding_like_inferno() {
     // A COMM newline requires one continuous Inferno parser; exercise its
     // whole-script occurrence aggregation as well as direct byte folding.
@@ -10615,6 +10616,7 @@ fn whole_stream_period_overflow_wraps_byte_folding_like_inferno() {
 }
 
 #[test]
+#[cfg(not(debug_assertions))]
 fn whole_stream_period_overflow_wraps_file_folding_like_inferno() {
     let file = tempfile::NamedTempFile::new().unwrap();
     let options = FoldOptions {
@@ -10632,6 +10634,20 @@ fn whole_stream_period_overflow_wraps_file_folding_like_inferno() {
             format!("task;[unknown] {total}\n"),
         );
     }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "attempt to add with overflow")]
+fn whole_stream_period_overflow_panics_in_debug_inferno() {
+    let bytes = period_accumulation_fixture([u64::MAX, 1], Some("worker\ntask"));
+    let _ = fold_perfdata_callchains_with_options(
+        &bytes,
+        FoldOptions {
+            count_periods: true,
+            inline: false,
+        },
+    );
 }
 
 #[cfg(target_os = "linux")]

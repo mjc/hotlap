@@ -5781,6 +5781,44 @@ mod tests {
     };
     use crate::symbols::{ResolvedSymbolFrames, SymbolFrameCache, SymbolRequest, SymbolResolver};
 
+    fn fold_inferno_test_script(script: &str) -> Vec<u8> {
+        use inferno::collapse::Collapse as _;
+
+        let mut options = inferno::collapse::perf::Options::default();
+        options.nthreads = 1;
+        let mut folded = Vec::new();
+        inferno::collapse::perf::Folder::from(options)
+            .collapse(std::io::Cursor::new(script), &mut folded)
+            .unwrap();
+        folded
+    }
+
+    #[test]
+    fn inferno_release_profile_keeps_ordinary_weighted_folding() {
+        let folded = fold_inferno_test_script(
+            "worker 7 1.000000: 5 cycles:\n\t1010 leaf (/bin/demo)\n\nworker 7 2.000000: 7 cycles:\n\t1010 leaf (/bin/demo)\n\n",
+        );
+        assert_eq!(std::str::from_utf8(&folded).unwrap(), "worker;leaf 12\n");
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn inferno_release_profile_wraps_overflowing_periods() {
+        let folded = fold_inferno_test_script(
+            "worker 7 1.000000: 18446744073709551615 cycles:\n\t1010 leaf (/bin/demo)\n\nworker 7 2.000000: 1 cycles:\n\t1010 leaf (/bin/demo)\n\n",
+        );
+        assert_eq!(std::str::from_utf8(&folded).unwrap(), "worker;leaf 0\n");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "attempt to add with overflow")]
+    fn inferno_debug_profile_keeps_overflow_checks_enabled() {
+        let _ = fold_inferno_test_script(
+            "worker 7 1.000000: 18446744073709551615 cycles:\n\t1010 leaf (/bin/demo)\n\nworker 7 2.000000: 1 cycles:\n\t1010 leaf (/bin/demo)\n\n",
+        );
+    }
+
     #[test]
     fn raw_callchain_classification_visits_each_needed_frame_once() {
         use super::SampleCallchainState as State;

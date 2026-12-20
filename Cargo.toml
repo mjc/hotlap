@@ -25,7 +25,7 @@ clap = { version = "4", features = ["derive"] }
 framehop = "0.17.3"
 gimli = "0.34.0"
 hashbrown = "0.17.1"
-inferno = { version = "0.12.7", path = "vendor/inferno" }
+inferno = "0.12.8"
 memchr = "2"
 memmap2 = "0.9.12"
 object = "0.41.0"
@@ -52,6 +52,13 @@ strip = true
 lto = "thin"
 codegen-units = 1
 overflow-checks = true
+
+# Inferno's perf collapser accumulates sample periods with `+=`. Preserve
+# Hotlap's wrapping folded-count semantics when the published registry crate is
+# used by `cargo install --locked`; only this dependency opts out of release
+# overflow checks. Debug builds intentionally retain checks.
+[profile.release.package.inferno]
+overflow-checks = false
 
 [profile.profiling]
 inherits = "release"
