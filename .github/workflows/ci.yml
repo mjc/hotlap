@@ -6,54 +6,48 @@ on:
     branches: [main]
 
 jobs:
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15]
-    runs-on: ${{ matrix.os }}
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - name: Run checks, full test suite, and package verification in devenv
+        run: |
+          nix run --accept-flake-config github:cachix/devenv/v2.4.0 -- shell -- sh -c '
+            set -eu
+            cargo fmt --check
+            cargo clippy --all-targets -- -D warnings -W clippy::pedantic \
+              -A clippy::map_unwrap_or -A clippy::manual_bit_width \
+              -A clippy::assert_is_empty
+            cargo nextest run --locked --no-fail-fast
+            cargo package --locked
+            tmp="$(mktemp -d)"
+            tar -xzf target/package/hotlap-0.1.0.crate -C "$tmp"
+            (cd "$tmp/hotlap-0.1.0" && cargo test --locked --test readme)
+            rm -rf "$tmp"
+          '
+
+  macos:
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
-          components: rustfmt, clippy
       - uses: taiki-e/install-action@nextest
-      - name: Install Linux test tools
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends elfutils xsltproc jq python3 shellcheck
       - name: Install macOS test tools
-        if: matrix.os == 'macos-15'
         run: |
-          brew install coreutils jq
+          brew install coreutils jq gnu-time
           echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix gnu-time)/libexec/gnubin" >> "$GITHUB_PATH"
       - name: Install Inferno CLI for benchmark comparison tests
         run: cargo install --locked inferno --version 0.12.8
-      - name: Check formatting
-        if: matrix.os == 'ubuntu-latest'
-        run: cargo fmt --check
-      - name: Run Clippy
-        if: matrix.os == 'ubuntu-latest'
-        run: >-
-          cargo clippy --all-targets -- -D warnings -W clippy::pedantic
-          -A clippy::map_unwrap_or -A clippy::manual_bit_width
-          -A clippy::assert_is_empty
       - name: Run tests
         # gnu_selected_input requires the optional Nix-built hotlap-addr2line
         # helper and PYRO_GNU_ORACLE from devenv.nix.
         run: cargo nextest run --locked --no-fail-fast -E 'not binary(gnu_selected_input)'
       - name: Verify package archive
         run: cargo package --locked
-      - name: Verify packaged readme tests
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          set -eu
-          tmp="$(mktemp -d)"
-          tar -xzf target/package/hotlap-0.1.0.crate -C "$tmp"
-          (cd "$tmp/hotlap-0.1.0" && cargo test --locked --test readme)
-          rm -rf "$tmp"
 
   msrv:
     runs-on: ubuntu-latest
