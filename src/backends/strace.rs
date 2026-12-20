@@ -7,7 +7,7 @@ use crate::manifest::{BackendName, RunManifest};
 use crate::parsers::strace::{parse_strace_summary, render_strace_summary_text};
 use crate::process::CommandRunner;
 use crate::process::CommandSpec;
-use crate::summary::syscalls::{SyscallLatency, summarize_syscalls};
+use crate::summary::syscalls::{SyscallLatency, rank_syscalls};
 use crate::tools::{STRACE, resolve_required_tools};
 
 pub fn build_strace_command(
@@ -32,6 +32,22 @@ struct SyscallProfileSummary<'a> {
     #[serde(flatten)]
     totals: &'a crate::parsers::strace::StraceSummary,
     syscalls: Vec<SyscallLatency>,
+}
+
+pub(super) fn write_syscalls(
+    layout: &ArtifactLayout,
+    totals: &crate::parsers::strace::StraceSummary,
+) -> BackendResult<()> {
+    std::fs::write(layout.summary_txt(), render_strace_summary_text(totals))?;
+    let summary = SyscallProfileSummary {
+        totals,
+        syscalls: rank_syscalls(totals, 20).syscalls,
+    };
+    std::fs::write(
+        layout.summary_json(),
+        format!("{}\n", serde_json::to_string_pretty(&summary)?),
+    )?;
+    Ok(())
 }
 
 impl<'a, R> StraceBackend<'a, R> {
@@ -78,18 +94,7 @@ where
 
         let raw_output = std::fs::read_to_string(&raw_strace)?;
         let summary = parse_strace_summary(&raw_output);
-        let ranked = summarize_syscalls(&raw_output, 20);
-        std::fs::write(layout.summary_txt(), render_strace_summary_text(&summary))?;
-        std::fs::write(
-            layout.summary_json(),
-            format!(
-                "{}\n",
-                serde_json::to_string_pretty(&SyscallProfileSummary {
-                    totals: &summary,
-                    syscalls: ranked.syscalls,
-                })?
-            ),
-        )?;
+        write_syscalls(&layout, &summary)?;
         std::fs::write(layout.tool_errors_log(), "")?;
 
         let manifest = RunManifest {

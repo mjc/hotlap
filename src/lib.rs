@@ -418,24 +418,7 @@ where
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from("pyroclast-runs/latest"));
     ArtifactLayout::new(out_dir.clone()).prepare()?;
-    let attaching = invocation.pid.is_some()
-        || !invocation.tids.is_empty()
-        || invocation.threads_of_pid.is_some();
-    if attaching && !(invocation.kind == cli::ProfileKind::Cpu && platform == "linux") {
-        return Err(format!(
-            "{} profiling does not support attach targets on {platform}",
-            profile_kind_name(invocation.kind)
-        )
-        .into());
-    }
-    if invocation.offcpu_method.is_some()
-        && !matches!(
-            invocation.kind,
-            cli::ProfileKind::Offcpu | cli::ProfileKind::Async
-        )
-    {
-        return Err("--offcpu-method is only available for offcpu and async profiles".into());
-    }
+    validate_profile_target(&invocation, platform)?;
     let offcpu_method = if matches!(
         invocation.kind,
         cli::ProfileKind::Offcpu | cli::ProfileKind::Async
@@ -476,7 +459,12 @@ where
         cli::ProfileKind::Cpu if platform == "linux" => {
             LinuxPerfBackend::with_renderer(runner, flamegraph_renderer).profile(&request)?
         }
-        cli::ProfileKind::Cpu if platform == "macos" => {
+        cli::ProfileKind::Cpu
+        | cli::ProfileKind::Latency
+        | cli::ProfileKind::Offcpu
+        | cli::ProfileKind::Async
+            if platform == "macos" =>
+        {
             MacosXctraceBackend::new(runner).profile(&request)?
         }
         cli::ProfileKind::Latency if platform == "linux" => {
@@ -506,6 +494,36 @@ where
         stderr: String::new(),
         exit_code,
     })
+}
+
+fn validate_profile_target(
+    invocation: &cli::ProfileInvocation,
+    platform: &str,
+) -> backends::BackendResult<()> {
+    let attaching = invocation.pid.is_some()
+        || !invocation.tids.is_empty()
+        || invocation.threads_of_pid.is_some();
+    if attaching
+        && !(invocation.kind == cli::ProfileKind::Cpu && matches!(platform, "linux" | "macos"))
+    {
+        return Err(format!(
+            "{} profiling does not support attach targets on {platform}",
+            profile_kind_name(invocation.kind)
+        )
+        .into());
+    }
+    if invocation.offcpu_method.is_some()
+        && !matches!(
+            invocation.kind,
+            cli::ProfileKind::Offcpu | cli::ProfileKind::Async
+        )
+    {
+        return Err("--offcpu-method is only available for offcpu and async profiles".into());
+    }
+    if platform == "macos" && invocation.offcpu_method.is_some() {
+        return Err("--offcpu-method selects Linux recorders only. macOS uses System Trace".into());
+    }
+    Ok(())
 }
 
 fn probe_perf_sched(runner: &impl CommandRunner) -> Result<(), String> {

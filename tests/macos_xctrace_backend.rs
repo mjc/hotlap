@@ -1,3 +1,4 @@
+use clap::Parser as _;
 use std::sync::Mutex;
 
 use pyroclast::backends::macos_xctrace::{MacosXctraceBackend, build_xctrace_export_cpu_command};
@@ -6,7 +7,6 @@ use pyroclast::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
 use pyroclast::process::{CommandOutput, CommandRunner, CommandSpec};
 
 fn default_request(out_dir: std::path::PathBuf) -> ProfileRequest {
-    use clap::Parser as _;
     let cli = pyroclast::cli::Cli::try_parse_from(["pyroclast", "cpu", "--", "workload"]).unwrap();
     let invocation = cli.command.profile_invocation().unwrap();
     ProfileRequest {
@@ -108,15 +108,8 @@ fn rejects_offcpu_method_before_invocation() {
 }
 
 #[test]
-fn rejects_non_cpu_kind_before_invocation() {
-    for kind in [
-        ProfileKind::Memory,
-        ProfileKind::Offcpu,
-        ProfileKind::Latency,
-        ProfileKind::Async,
-    ] {
-        assert_rejected_before_invocation(|request| request.kind = kind, "CPU");
-    }
+fn rejects_memory_before_invocation() {
+    assert_rejected_before_invocation(|request| request.kind = ProfileKind::Memory, "heap");
 }
 
 #[test]
@@ -253,6 +246,7 @@ fn manifest_reports_xctrace_measurement_instead_of_perf_defaults() {
 struct RecordingXctraceRunner {
     commands: Mutex<Vec<CommandSpec>>,
     native_export: bool,
+    xml: Option<&'static str>,
 }
 
 impl RecordingXctraceRunner {
@@ -285,12 +279,14 @@ impl CommandRunner for RecordingXctraceRunner {
                     .map(|window| window[1].as_str())
                     .expect("trace output");
                 std::fs::create_dir_all(trace_path)?;
-                let pid_path = command
-                    .env
-                    .iter()
-                    .find(|(key, _)| key == "PYROCLAST_XCTRACE_TARGET_PID")
-                    .unwrap();
-                std::fs::write(&pid_path.1, if self.native_export { "7\n" } else { "42\n" })?;
+                if !command.args.contains(&"--attach".to_string()) {
+                    let pid_path = command
+                        .env
+                        .iter()
+                        .find(|(key, _)| key == "PYROCLAST_XCTRACE_TARGET_PID")
+                        .unwrap();
+                    std::fs::write(&pid_path.1, if self.native_export { "7\n" } else { "42\n" })?;
+                }
                 Ok(CommandOutput {
                     status_code: Some(0),
                     stdout: Vec::new(),
@@ -306,7 +302,9 @@ impl CommandRunner for RecordingXctraceRunner {
                     .expect("xml output");
                 std::fs::write(
                     xml_path,
-                    if self.native_export {
+                    if let Some(xml) = self.xml {
+                        xml
+                    } else if self.native_export {
                         include_str!("fixtures/xctrace/cpu-profile-xcode27.xml")
                     } else {
                         r#"<table><row><process pid="42"/><symbol>app::main</symbol><weight>12.5</weight></row><row><process pid="42"/><symbol>tokio::park</symbol><weight>3</weight></row><row><process pid="99"/><symbol>unrelated</symbol><weight>500</weight></row></table>"#
@@ -321,4 +319,161 @@ impl CommandRunner for RecordingXctraceRunner {
             _ => panic!("unexpected command: {command:?}"),
         }
     }
+}
+
+#[test]
+fn attaches_by_pid_and_renders_native_weighted_stacks() {
+    let root = tempfile::tempdir().unwrap();
+    let mut request = default_request(root.path().join("attached"));
+    request.command.clear();
+    request.pid = Some(7);
+    request.duration_secs = 3;
+    let runner = RecordingXctraceRunner {
+        native_export: true,
+        ..Default::default()
+    };
+    let result = MacosXctraceBackend::new(&runner).profile(&request).unwrap();
+    let commands = runner.commands.lock().unwrap();
+    let args = &commands[0].args;
+    assert!(args.windows(2).any(|w| w == ["--attach", "7"]));
+    assert!(args.windows(2).any(|w| w == ["--time-limit", "3s"]));
+    assert!(!args.iter().any(|arg| arg == "--launch"));
+    assert_eq!(result.manifest.record_target, "process");
+    assert_eq!(result.manifest.duration_secs, Some(3));
+    assert_eq!(
+        std::fs::read_to_string(result.layout.command_txt()).unwrap(),
+        "pid:7\n"
+    );
+    assert!(
+        result
+            .manifest
+            .artifacts
+            .contains(&result.layout.stacks_folded())
+    );
+    assert!(
+        result
+            .manifest
+            .artifacts
+            .contains(&result.layout.flamegraph_svg())
+    );
+    let folded = std::fs::read_to_string(result.layout.stacks_folded()).unwrap();
+    assert!(
+        folded
+            .lines()
+            .any(|line| line == "start;main;hot_loop 1519988")
+    );
+    let svg = std::fs::read_to_string(result.layout.flamegraph_svg()).unwrap();
+    assert!(svg.contains("cycles"));
+    let profile = pyroclast::flamegraph::analysis::parse_flamegraph(&svg).unwrap();
+    assert_eq!(profile.total_samples, 2_024_198);
+}
+
+#[test]
+fn rejects_ambiguous_or_invalid_attachment() {
+    assert_rejected_before_invocation(|r| r.pid = Some(7), "attach");
+    assert_rejected_before_invocation(
+        |r| {
+            r.pid = Some(0);
+            r.command.clear();
+        },
+        "PID",
+    );
+    assert_rejected_before_invocation(
+        |r| {
+            r.pid = Some(7);
+            r.command.clear();
+            r.duration_secs = 0;
+        },
+        "duration",
+    );
+    assert_rejected_before_invocation(
+        |r| {
+            r.tids.push(7);
+            r.command.clear();
+        },
+        "thread",
+    );
+}
+
+fn system_trace(kind: &str, schema: &str, xml: &'static str) -> Result<serde_json::Value, String> {
+    let root = tempfile::tempdir().unwrap();
+    let runner = RecordingXctraceRunner {
+        xml: Some(xml),
+        ..Default::default()
+    };
+    let cli = pyroclast::cli::Cli::parse_from([
+        "pyroclast",
+        kind,
+        "--json",
+        "--out",
+        root.path().to_str().unwrap(),
+        "--",
+        "workload",
+    ]);
+    let output = pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos")
+        .map_err(|e| e.to_string())?;
+    let manifest: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(manifest["measurement"]["template"], "System Trace");
+    assert_eq!(manifest["measurement"]["weight_unit"], "nanoseconds");
+    let commands = runner.commands.lock().unwrap();
+    assert_eq!(commands.len(), 2);
+    assert!(
+        commands[0]
+            .args
+            .windows(2)
+            .any(|w| w == ["--template", "System Trace"])
+    );
+    assert_eq!(
+        commands[1].args.last().unwrap(),
+        &format!(r#"//table[@schema="{schema}"]"#)
+    );
+    assert!(!root.path().join("flamegraph.svg").exists());
+    Ok(serde_json::from_slice(&std::fs::read(root.path().join("summary.json")).unwrap()).unwrap())
+}
+
+#[test]
+fn reports_referenced_target_syscalls_in_seconds() {
+    let summary=system_trace("syscalls","syscall",r#"<table>
+    <row><thread><process id="p"><pid>42</pid></process></thread><syscall id="s" fmt="read">BSC_read</syscall><duration id="d">125000000</duration><process ref="p"/></row>
+    <row><syscall ref="s"/><duration ref="d"/><process ref="p"/></row>
+    <row><syscall ref="s"/><duration>500000000</duration><process pid="88"/></row></table>"#).unwrap();
+    assert_eq!(summary["by_syscall"]["read"]["calls"], 2);
+    assert_eq!(summary["total_seconds"], 0.25);
+    assert_eq!(summary["syscalls"][0]["mean_seconds"], 0.125);
+}
+
+#[test]
+fn reports_target_thread_waits_without_launch_suspension_or_preemption() {
+    for kind in ["async", "offcpu"] {
+        let summary=system_trace(kind,"thread-state",r#"<table>
+        <row><start-time>0</start-time><thread id="t"><tid>11</tid><process id="p"><pid>42</pid></process></thread><thread-state id="b">Blocked</thread-state><duration>9000000</duration><process ref="p"/></row>
+        <row><start-time>9000000</start-time><thread ref="t"/><thread-state>Preempted</thread-state><duration>25</duration><process ref="p"/></row>
+        <row><start-time>9000025</start-time><thread ref="t"/><thread-state ref="b"/><duration>100</duration><process ref="p"/><thread><tid>66</tid></thread></row>
+        <row><start-time>100</start-time><thread-state ref="b"/><duration>200</duration><process pid="88"/></row></table>"#).unwrap();
+        assert_eq!(summary["total_blocked_ns"], 100);
+        assert_eq!(summary["threads"][0]["tid"], 11);
+        assert_eq!(summary["threads"][0]["preempted_ns"], 25);
+    }
+}
+
+#[test]
+fn rejects_missing_target_and_invalid_system_trace_intervals() {
+    assert!(
+        system_trace(
+            "latency",
+            "syscall",
+            r#"<table><row><process pid="42"/><duration ref="bad"/></row></table>"#
+        )
+        .unwrap_err()
+        .contains("reference")
+    );
+    assert!(
+        system_trace(
+            "offcpu",
+            "thread-state",
+            r#"<table><row><process pid="88"/></row></table>"#
+        )
+        .unwrap_err()
+        .contains("no xctrace")
+    );
 }

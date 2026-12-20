@@ -17,7 +17,7 @@ pub enum XctraceWeightUnit {
 }
 
 impl XctraceWeightUnit {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Nanoseconds => "nanoseconds",
             Self::Cycles => "cycles",
@@ -50,6 +50,14 @@ pub fn parse_cpu_profile(xml: &str) -> XctraceCpuProfile {
 pub fn parse_cpu_profile_for_pid(
     xml: &str,
     target_pid: Option<u32>,
+) -> Result<XctraceCpuProfile, String> {
+    visit_cpu_profile(xml, target_pid, |_, _| Ok(()))
+}
+
+pub(crate) fn visit_cpu_profile(
+    xml: &str,
+    target_pid: Option<u32>,
+    mut sample: impl FnMut(&[&str], &str) -> Result<(), String>,
 ) -> Result<XctraceCpuProfile, String> {
     let document =
         roxmltree::Document::parse(xml).map_err(|error| format!("invalid xctrace XML: {error}"))?;
@@ -92,29 +100,34 @@ pub fn parse_cpu_profile_for_pid(
             return Err("mixed xctrace weight units (nanoseconds and cycles)".to_string());
         }
         weight_unit = Some(row_unit);
-        let weight = resolve_cell(weight, &ids)?
+        let raw = resolve_cell(weight, &ids)?
             .text()
-            .and_then(|value| value.trim().parse::<f64>().ok());
+            .unwrap_or_default()
+            .trim();
+        let weight = raw.parse::<f64>().ok();
         let Some(weight) = weight.filter(|value| value.is_finite() && *value >= 0.0) else {
             continue;
         };
-        let symbol = if let Some(symbol) = row.children().find(|node| node.has_tag_name("symbol")) {
-            resolve_cell(symbol, &ids)?
-                .text()
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(str::to_owned)
-        } else {
-            let stack = row.children().find(|node| {
-                node.has_tag_name("backtrace") || node.has_tag_name("tagged-backtrace")
+        let mut frames = Vec::new();
+        if let Some(symbol) = row.children().find(|node| node.has_tag_name("symbol")) {
+            frames.extend(
+                resolve_cell(symbol, &ids)?
+                    .text()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty()),
+            );
+        } else if let Some(stack) = row
+            .children()
+            .find(|node| node.has_tag_name("backtrace") || node.has_tag_name("tagged-backtrace"))
+        {
+            collect_frames(stack, &ids, 0, &mut frames)?;
+        }
+        if let Some(&symbol) = frames.first() {
+            sample(&frames, raw)?;
+            rows.push(XctraceCpuRow {
+                symbol: symbol.to_owned(),
+                weight,
             });
-            match stack {
-                Some(stack) => first_frame(stack, &ids, 0)?,
-                None => None,
-            }
-        };
-        if let Some(symbol) = symbol {
-            rows.push(XctraceCpuRow { symbol, weight });
         }
     }
     if rows.is_empty() {
@@ -175,11 +188,12 @@ fn node_pid<'a, 'input>(
     Ok(None)
 }
 
-fn first_frame<'a, 'input>(
+fn collect_frames<'a, 'input>(
     stack: roxmltree::Node<'a, 'input>,
     ids: &CellIds<'a, 'input>,
     depth: usize,
-) -> Result<Option<String>, String> {
+    frames: &mut Vec<&'a str>,
+) -> Result<(), String> {
     if depth >= 32 {
         return Err("cyclic or deeply nested xctrace backtrace".to_string());
     }
@@ -187,18 +201,19 @@ fn first_frame<'a, 'input>(
     for child in stack.children().filter(roxmltree::Node::is_element) {
         let child = resolve_cell(child, ids)?;
         if child.has_tag_name("frame") {
-            return Ok(child
-                .attribute("name")
-                .or_else(|| child.text())
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(str::to_owned));
-        }
-        if child.has_tag_name("backtrace") {
-            return first_frame(child, ids, depth + 1);
+            frames.extend(
+                child
+                    .attribute("name")
+                    .or_else(|| child.text())
+                    .or_else(|| child.attribute("addr"))
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty()),
+            );
+        } else if child.has_tag_name("backtrace") {
+            collect_frames(child, ids, depth + 1, frames)?;
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 #[must_use]
@@ -213,4 +228,147 @@ pub fn render_cpu_profile_summary_text(profile: &XctraceCpuProfile) -> String {
         let _ = writeln!(summary, "{}: {:.6}", row.symbol, row.weight);
     }
     summary
+}
+
+fn cell<'a, 'input>(
+    row: roxmltree::Node<'a, 'input>,
+    ids: &CellIds<'a, 'input>,
+    name: &str,
+) -> Result<roxmltree::Node<'a, 'input>, String> {
+    let node = row
+        .children()
+        .find(|n| n.has_tag_name(name))
+        .ok_or_else(|| format!("missing xctrace {name}"))?;
+    resolve_cell(node, ids)
+}
+
+fn number(row: roxmltree::Node<'_, '_>, ids: &CellIds<'_, '_>, name: &str) -> Result<u64, String> {
+    cell(row, ids, name)?
+        .text()
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or_else(|| format!("invalid xctrace {name}"))
+}
+
+fn visit_intervals(
+    xml: &str,
+    pid: u32,
+    mut visit: impl FnMut(roxmltree::Node<'_, '_>, &CellIds<'_, '_>, u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let doc =
+        roxmltree::Document::parse(xml).map_err(|err| format!("invalid xctrace XML: {err}"))?;
+    let ids = doc
+        .descendants()
+        .filter_map(|n| n.attribute("id").map(|id| (id, n)))
+        .collect();
+    for row in doc.descendants().filter(|n| n.has_tag_name("row")) {
+        let process = cell(row, &ids, "process")?;
+        if node_pid(process, &ids, 0)? == Some(pid) {
+            visit(row, &ids, number(row, &ids, "duration")?)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_syscalls(xml: &str, pid: u32) -> Result<super::strace::StraceSummary, String> {
+    let mut result = super::strace::StraceSummary {
+        total_calls: 0,
+        total_seconds: 0.0,
+        by_syscall: std::collections::BTreeMap::new(),
+    };
+    visit_intervals(xml, pid, |row, ids, ns| {
+        let call = cell(row, ids, "syscall")?;
+        let name = call
+            .attribute("fmt")
+            .or_else(|| call.text())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("missing xctrace syscall name")?;
+        result.add_call(
+            Some(name),
+            std::time::Duration::from_nanos(ns).as_secs_f64(),
+        );
+        Ok(())
+    })?;
+    if result.total_calls == 0 {
+        return Err("no xctrace syscall intervals for target PID".into());
+    }
+    Ok(result)
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct ThreadTimes {
+    tid: u64,
+    blocked_ns: u64,
+    runnable_ns: u64,
+    preempted_ns: u64,
+    running_ns: u64,
+    interrupted_ns: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct ThreadStates {
+    target_pid: u32,
+    total_blocked_ns: u64,
+    threads: Vec<ThreadTimes>,
+}
+
+impl ThreadStates {
+    pub(crate) fn text(&self) -> String {
+        let mut text = format!(
+            "pid {} blocked: {} ns\n",
+            self.target_pid, self.total_blocked_ns
+        );
+        for t in &self.threads {
+            let _ = writeln!(
+                text,
+                "tid {} blocked={} runnable={} preempted={} running={} interrupted={} ns",
+                t.tid, t.blocked_ns, t.runnable_ns, t.preempted_ns, t.running_ns, t.interrupted_ns
+            );
+        }
+        text
+    }
+}
+
+pub(crate) fn parse_thread_states(xml: &str, pid: u32) -> Result<ThreadStates, String> {
+    let mut threads = std::collections::BTreeMap::new();
+    let mut total = 0_u64;
+    visit_intervals(xml, pid, |row, ids, ns| {
+        let state = cell(row, ids, "thread-state")?
+            .text()
+            .ok_or("missing thread state")?;
+        // A zero-origin Blocked interval includes the launch suspension before the
+        // process has run. It has no observed switch-out to charge to the target.
+        if matches!(state, "Unknown" | "Terminated")
+            || (state == "Blocked" && number(row, ids, "start-time")? == 0)
+        {
+            return Ok(());
+        }
+        let tid = number(cell(row, ids, "thread")?, ids, "tid")?;
+        let thread = threads.entry(tid).or_insert_with(|| ThreadTimes {
+            tid,
+            ..Default::default()
+        });
+        let time = match state {
+            "Blocked" => {
+                total = total
+                    .checked_add(ns)
+                    .ok_or("xctrace blocked time overflow")?;
+                &mut thread.blocked_ns
+            }
+            "Runnable" => &mut thread.runnable_ns,
+            "Preempted" => &mut thread.preempted_ns,
+            "Running" => &mut thread.running_ns,
+            "Interrupted" => &mut thread.interrupted_ns,
+            _ => return Err(format!("unsupported xctrace thread state {state}")),
+        };
+        *time = time.checked_add(ns).ok_or("xctrace thread time overflow")?;
+        Ok(())
+    })?;
+    if threads.is_empty() {
+        return Err("no xctrace thread states for target PID".into());
+    }
+    Ok(ThreadStates {
+        target_pid: pid,
+        total_blocked_ns: total,
+        threads: threads.into_values().collect(),
+    })
 }

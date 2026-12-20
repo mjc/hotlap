@@ -17,7 +17,7 @@ pub struct StraceSummary {
 }
 
 impl StraceSummary {
-    fn add_call(&mut self, syscall: Option<&str>, seconds: f64) {
+    pub(crate) fn add_call(&mut self, syscall: Option<&str>, seconds: f64) {
         self.total_calls += 1;
         self.total_seconds += seconds;
 

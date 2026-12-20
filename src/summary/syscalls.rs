@@ -18,14 +18,20 @@ pub struct SyscallLatency {
 }
 
 #[must_use]
-#[allow(clippy::cast_precision_loss)] // Displayed averages and percentages are approximate.
 pub fn summarize_syscalls(input: &str, limit: usize) -> SyscallLatencySummary {
-    let parsed = parse_strace_summary(input);
+    rank_syscalls(&parse_strace_summary(input), limit)
+}
+
+#[allow(clippy::cast_precision_loss)] // Displayed averages and percentages are approximate.
+pub(crate) fn rank_syscalls(
+    parsed: &crate::parsers::strace::StraceSummary,
+    limit: usize,
+) -> SyscallLatencySummary {
     let mut syscalls = parsed
         .by_syscall
-        .into_iter()
+        .iter()
         .map(|(name, stats)| SyscallLatency {
-            name,
+            name: name.clone(),
             calls: stats.calls,
             total_seconds: stats.total_seconds,
             mean_seconds: stats.total_seconds / stats.calls as f64,
