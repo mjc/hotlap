@@ -86,3 +86,20 @@ overflow-checks = true
 inherits = "release"
 debug = 2
 strip = false
+
+[lints.rust]
+trivial_numeric_casts = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+map_unwrap_or = "allow"
+manual_bit_width = "allow"
+assert_is_empty = "allow"
+todo = "warn"
+dbg_macro = "warn"
+mem_forget = "warn"
+exit = "warn"
+large_stack_arrays = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+lossy_float_literal = "warn"
