@@ -4,8 +4,8 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-const WORKER: &str = "PYROCLAST_KCORE_INPUT_WORKER";
-const ROOT: &str = "PYROCLAST_KCORE_INPUT_ROOT";
+const WORKER: &str = "HOTLAP_KCORE_INPUT_WORKER";
+const ROOT: &str = "HOTLAP_KCORE_INPUT_ROOT";
 
 struct KcoreWorker(Option<std::process::Child>);
 
@@ -23,7 +23,7 @@ fn check_kcore_fifo(name: &str, file_route: bool) {
         let root = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
         let input = root.join("perf.data");
         let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
-            pyroclast::symbols::RustAddr2lineResolver::new(),
+            hotlap::symbols::RustAddr2lineResolver::new(),
             &input,
             &root,
             [],
@@ -34,7 +34,7 @@ fn check_kcore_fifo(name: &str, file_route: bool) {
             count_periods: true,
         };
         let actual = if file_route {
-            pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(&input, options, &resolver)
+            hotlap::perfdata::fold::fold_perfdata_file_with_symbols(&input, options, &resolver)
         } else {
             fold_perfdata_callchains_with_symbols(
                 &std::fs::read(&input).unwrap(),
@@ -142,7 +142,7 @@ mod module_inputs {
     }
 
     struct ReplacingModuleResolver {
-        inner: pyroclast::symbols::RustAddr2lineResolver,
+        inner: hotlap::symbols::RustAddr2lineResolver,
         replacement: RefCell<Option<std::path::PathBuf>>,
         before_loading: bool,
     }
@@ -165,7 +165,7 @@ mod module_inputs {
             &self,
             path: &Path,
             module: &SymbolRequest,
-        ) -> Option<std::sync::Arc<pyroclast::symbols::KernelModuleObjectMetadata>> {
+        ) -> Option<std::sync::Arc<hotlap::symbols::KernelModuleObjectMetadata>> {
             if self.before_loading {
                 self.replace_selected_module_path(path);
             }
@@ -200,7 +200,7 @@ mod module_inputs {
             let input = root.join("perf.data");
             let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
                 ReplacingModuleResolver {
-                    inner: pyroclast::symbols::RustAddr2lineResolver::new(),
+                    inner: hotlap::symbols::RustAddr2lineResolver::new(),
                     replacement: RefCell::new(Some(root.join("replacement"))),
                     before_loading: matches!(
                         replacement,
@@ -217,7 +217,7 @@ mod module_inputs {
                 count_periods: true,
             };
             let actual = match route {
-                Route::File => pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+                Route::File => hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                     &input, options, &resolver,
                 ),
                 Route::Bytes => fold_perfdata_callchains_with_symbols(
@@ -273,8 +273,7 @@ mod module_inputs {
                         write!(hex, "{byte:02x}").unwrap();
                         hex
                     });
-            let cache =
-                pyroclast::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &id);
+            let cache = hotlap::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &id);
             compile_module_replacement(root.path(), &destination, &id, shared);
             let backup = root.path().join("classified-original");
             std::fs::rename(&cache, &backup).unwrap();
@@ -328,7 +327,7 @@ mod module_inputs {
     }
 
     fn check_scalar_module(
-        resolver: &pyroclast::symbols::PerfSymbolResolver<ReplacingModuleResolver>,
+        resolver: &hotlap::symbols::PerfSymbolResolver<ReplacingModuleResolver>,
         input: &Path,
         shared: bool,
     ) {
@@ -353,7 +352,7 @@ mod module_inputs {
             addr2line_address: None,
             kernel_module_address: None,
             path: mapping.path.into(),
-            symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+            symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
             relative_address: mapping.relative_address,
             kernel_mapping_range: Some((mapping.start, mapping.end)),
             build_id: Some(build_id),

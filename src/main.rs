@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use pyroclast::process::{CancellationScope, CliWriter};
+use hotlap::process::{CancellationScope, CliWriter};
 
 fn main() {
     let cancellation = match CancellationScope::enter() {
@@ -22,8 +22,8 @@ fn main() {
     std::process::exit(i32::from(cancellation.exit_code().unwrap_or(exit_code)));
 }
 
-fn run() -> pyroclast::backends::BackendResult<u8> {
-    pyroclast::run_cli_to_writers(
+fn run() -> hotlap::backends::BackendResult<u8> {
+    hotlap::run_cli_to_writers(
         std::env::args_os(),
         std::io::BufWriter::new(CliWriter::stdout()?),
         CliWriter::stderr()?,

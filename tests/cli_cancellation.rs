@@ -152,31 +152,31 @@ finish() {
     exit 0
 }
 flush() {
-    printf started > "$PYROCLAST_TEST_FLUSH_STARTED"
-    printf '%s' "$data" > "$PYROCLAST_TEST_FLUSH_DATA_PATH"
-    if [ "$PYROCLAST_TEST_FLUSH_SIGNAL" = TERM ]; then trap '' INT TERM; fi
-    if [ "$PYROCLAST_TEST_CLOSE_PIPES" = yes ]; then
+    printf started > "$HOTLAP_TEST_FLUSH_STARTED"
+    printf '%s' "$data" > "$HOTLAP_TEST_FLUSH_DATA_PATH"
+    if [ "$HOTLAP_TEST_FLUSH_SIGNAL" = TERM ]; then trap '' INT TERM; fi
+    if [ "$HOTLAP_TEST_CLOSE_PIPES" = yes ]; then
         exec >/dev/null 2>&1
-        printf closed > "$PYROCLAST_TEST_PIPES_CLOSED"
+        printf closed > "$HOTLAP_TEST_PIPES_CLOSED"
     fi
-    while [ ! -e "$PYROCLAST_TEST_FLUSH_RELEASE" ]; do sleep 0.01; done
+    while [ ! -e "$HOTLAP_TEST_FLUSH_RELEASE" ]; do sleep 0.01; done
     printf '@offcpu[\n    1 wait+0 ([kernel.kallsyms])\n]: 200\n' > "$data"
-    printf complete > "$PYROCLAST_TEST_FLUSH_COMPLETE"
+    printf complete > "$HOTLAP_TEST_FLUSH_COMPLETE"
     exit 0
 }
-if [ "$PYROCLAST_TEST_STUBBORN" = yes ]; then
-    trap 'printf received > "$PYROCLAST_TEST_FIRST_SIGNAL"; trap "" INT TERM' INT TERM
-elif [ -n "$PYROCLAST_TEST_FLUSH_SIGNAL" ]; then
-    trap flush "$PYROCLAST_TEST_FLUSH_SIGNAL"
+if [ "$HOTLAP_TEST_STUBBORN" = yes ]; then
+    trap 'printf received > "$HOTLAP_TEST_FIRST_SIGNAL"; trap "" INT TERM' INT TERM
+elif [ -n "$HOTLAP_TEST_FLUSH_SIGNAL" ]; then
+    trap flush "$HOTLAP_TEST_FLUSH_SIGNAL"
 else
     trap finish INT TERM
 fi
 /bin/sh -c "$workload" &
 supervisor=$!
-printf '%s\n' "$$" > "$PYROCLAST_TEST_RECORDER_PID"
-printf '%s\n' "$supervisor" > "$PYROCLAST_TEST_SUPERVISOR_PID"
+printf '%s\n' "$$" > "$HOTLAP_TEST_RECORDER_PID"
+printf '%s\n' "$supervisor" > "$HOTLAP_TEST_SUPERVISOR_PID"
 wait "$supervisor"
-if [ "$PYROCLAST_TEST_STUBBORN" = yes ]; then
+if [ "$HOTLAP_TEST_STUBBORN" = yes ]; then
     while :; do sleep 30; done
 fi
 finish
@@ -187,40 +187,34 @@ fn launch_with_flush(root: &Path, stubborn: bool, flush_signal: Option<&str>) ->
     std::fs::create_dir(&tools).unwrap();
     executable(&tools.join("bpftrace"), CANCELLATION_RECORDER_SCRIPT);
     let out = root.join("run");
-    let child = Command::new(env!("CARGO_BIN_EXE_pyroclast"))
+    let child = Command::new(env!("CARGO_BIN_EXE_hotlap"))
         .args(["offcpu", "--offcpu-method", "bpftrace", "--json", "--out"])
         .arg(&out)
         .args(["--", "/bin/sh", "-c"])
-        .arg("printf '%s\n' \"$$\" > \"$PYROCLAST_TEST_WORKLOAD_PID\"; exec sleep 30")
+        .arg("printf '%s\n' \"$$\" > \"$HOTLAP_TEST_WORKLOAD_PID\"; exec sleep 30")
         .env(
             "PATH",
             format!("{}:{}", tools.display(), std::env::var("PATH").unwrap()),
         )
-        .env("PYROCLAST_TEST_RECORDER_PID", root.join("recorder.pid"))
-        .env("PYROCLAST_TEST_SUPERVISOR_PID", root.join("supervisor.pid"))
-        .env("PYROCLAST_TEST_WORKLOAD_PID", root.join("workload.pid"))
+        .env("HOTLAP_TEST_RECORDER_PID", root.join("recorder.pid"))
+        .env("HOTLAP_TEST_SUPERVISOR_PID", root.join("supervisor.pid"))
+        .env("HOTLAP_TEST_WORKLOAD_PID", root.join("workload.pid"))
+        .env("HOTLAP_TEST_STUBBORN", if stubborn { "yes" } else { "no" })
+        .env("HOTLAP_TEST_FLUSH_SIGNAL", flush_signal.unwrap_or(""))
+        .env("HOTLAP_TEST_FLUSH_STARTED", root.join("flush-started"))
+        .env("HOTLAP_TEST_FLUSH_COMPLETE", root.join("flush-complete"))
+        .env("HOTLAP_TEST_FLUSH_RELEASE", root.join("flush-release"))
+        .env("HOTLAP_TEST_FLUSH_DATA_PATH", root.join("flush-data-path"))
         .env(
-            "PYROCLAST_TEST_STUBBORN",
-            if stubborn { "yes" } else { "no" },
-        )
-        .env("PYROCLAST_TEST_FLUSH_SIGNAL", flush_signal.unwrap_or(""))
-        .env("PYROCLAST_TEST_FLUSH_STARTED", root.join("flush-started"))
-        .env("PYROCLAST_TEST_FLUSH_COMPLETE", root.join("flush-complete"))
-        .env("PYROCLAST_TEST_FLUSH_RELEASE", root.join("flush-release"))
-        .env(
-            "PYROCLAST_TEST_FLUSH_DATA_PATH",
-            root.join("flush-data-path"),
-        )
-        .env(
-            "PYROCLAST_TEST_CLOSE_PIPES",
+            "HOTLAP_TEST_CLOSE_PIPES",
             if flush_signal == Some("TERM") {
                 "yes"
             } else {
                 "no"
             },
         )
-        .env("PYROCLAST_TEST_PIPES_CLOSED", root.join("pipes-closed"))
-        .env("PYROCLAST_TEST_FIRST_SIGNAL", root.join("first-signal"))
+        .env("HOTLAP_TEST_PIPES_CLOSED", root.join("pipes-closed"))
+        .env("HOTLAP_TEST_FIRST_SIGNAL", root.join("first-signal"))
         .stdout(Stdio::from(
             std::fs::File::create(root.join("stdout")).unwrap(),
         ))
@@ -298,8 +292,7 @@ fn check_recording_flush_cancellation(signal: i32, flush_signal: &str) {
     assert!(wait_until(|| probe.exited(), Duration::from_secs(3)));
     // The backend retires its private recorder file before CLI exit; the
     // published raw artifact must remain available after that boundary.
-    let raw_profile =
-        pyroclast::artifacts::ArtifactLayout::new(out.clone()).raw_profile("bpftrace");
+    let raw_profile = hotlap::artifacts::ArtifactLayout::new(out.clone()).raw_profile("bpftrace");
     assert_eq!(
         std::fs::read(&raw_profile).unwrap(),
         b"@offcpu[\n    1 wait+0 ([kernel.kallsyms])\n]: 200\n"
@@ -424,21 +417,21 @@ fn launch_fixture(root: &Path, script: &str) -> Probe {
     let tools = root.join("bin");
     std::fs::create_dir(&tools).unwrap();
     executable(&tools.join("bpftrace"), script);
-    let child = Command::new(env!("CARGO_BIN_EXE_pyroclast"))
+    let child = Command::new(env!("CARGO_BIN_EXE_hotlap"))
         .args(["offcpu", "--offcpu-method", "bpftrace", "--json", "--out"])
         .arg(root.join("run"))
         .args([
             "--",
             "sh",
             "-c",
-            "printf launched > \"$PYROCLAST_TEST_LAUNCHED\"",
+            "printf launched > \"$HOTLAP_TEST_LAUNCHED\"",
         ])
         .env(
             "PATH",
             format!("{}:{}", tools.display(), std::env::var("PATH").unwrap()),
         )
-        .env("PYROCLAST_TEST_READY", root.join("ready.pid"))
-        .env("PYROCLAST_TEST_LAUNCHED", root.join("launched"))
+        .env("HOTLAP_TEST_READY", root.join("ready.pid"))
+        .env("HOTLAP_TEST_LAUNCHED", root.join("launched"))
         .stdout(Stdio::from(
             std::fs::File::create(root.join("stdout")).unwrap(),
         ))
@@ -473,10 +466,10 @@ fn cancellation_during_tool_preflight_stops_probe_without_launching_workload() {
         root.path(),
         r#"#!/bin/sh
 if [ "$1" = --version ]; then
-    printf '%s\n' "$$" > "$PYROCLAST_TEST_READY"
+    printf '%s\n' "$$" > "$HOTLAP_TEST_READY"
     exec sleep 30
 fi
-printf launched > "$PYROCLAST_TEST_LAUNCHED"
+printf launched > "$HOTLAP_TEST_LAUNCHED"
 exit 0
 "#,
     );
@@ -506,7 +499,7 @@ while [ $# -gt 0 ]; do
 done
 /bin/sh -c "$workload"
 (trap '' INT TERM; exec sleep 30) &
-printf '%s\n' "$!" > "$PYROCLAST_TEST_READY"
+printf '%s\n' "$!" > "$HOTLAP_TEST_READY"
 printf '@offcpu[\n    1 wait+0 ([kernel.kallsyms])\n]: 200\n' > "$data"
 exit 0
 "#,
@@ -542,7 +535,7 @@ fn cancellation_unblocks_final_cli_stdout_write() {
 
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("summary.txt"), vec![b'x'; 4 * 1024 * 1024]).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_pyroclast"))
+    let child = Command::new(env!("CARGO_BIN_EXE_hotlap"))
         .args(["plumbing", "summarize"])
         .arg(root.path())
         .stdout(Stdio::piped())
@@ -639,16 +632,16 @@ finish() {
     exit 0
 }
 trap finish INT TERM
-printf '%s\n' "$$" > "$PYROCLAST_TEST_READY"
+printf '%s\n' "$$" > "$HOTLAP_TEST_READY"
 read -r line
-printf '%s\n' "$line" > "$PYROCLAST_TEST_INPUT"
+printf '%s\n' "$line" > "$HOTLAP_TEST_INPUT"
 /bin/sh -c "$workload" &
 supervisor=$!
 wait "$supervisor"
 finish
 "#,
     );
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pyroclast"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hotlap"));
     command
         .args(["offcpu", "--offcpu-method", "bpftrace", "--json", "--out"])
         .arg(root.join("run"))
@@ -656,15 +649,15 @@ finish
             "--",
             "sh",
             "-c",
-            "printf '%s\\n' \"$$\" > \"$PYROCLAST_TEST_WORKLOAD\"; exec sleep 30",
+            "printf '%s\\n' \"$$\" > \"$HOTLAP_TEST_WORKLOAD\"; exec sleep 30",
         ])
         .env(
             "PATH",
             format!("{}:{}", tools.display(), std::env::var("PATH").unwrap()),
         )
-        .env("PYROCLAST_TEST_READY", root.join("ready.pid"))
-        .env("PYROCLAST_TEST_INPUT", root.join("input"))
-        .env("PYROCLAST_TEST_WORKLOAD", root.join("workload.pid"))
+        .env("HOTLAP_TEST_READY", root.join("ready.pid"))
+        .env("HOTLAP_TEST_INPUT", root.join("input"))
+        .env("HOTLAP_TEST_WORKLOAD", root.join("workload.pid"))
         .stdout(Stdio::from(
             std::fs::File::create(root.join("stdout")).unwrap(),
         ))
@@ -765,8 +758,8 @@ fn launch_runner_probe(root: &Path, mode: &str, terminal: bool) -> (Probe, Optio
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", "cancellation_runner_probe", "--nocapture"])
-        .env("PYROCLAST_TEST_RUNNER_MODE", mode)
-        .env("PYROCLAST_TEST_RUNNER_ROOT", root)
+        .env("HOTLAP_TEST_RUNNER_MODE", mode)
+        .env("HOTLAP_TEST_RUNNER_ROOT", root)
         .stdout(Stdio::from(
             std::fs::File::create(root.join("stdout")).unwrap(),
         ))
@@ -830,10 +823,10 @@ fn terminal_modes() -> libc::termios {
 fn run_terminal_probe(
     mode: &str,
     root: &Path,
-    runner: &pyroclast::process::RealCommandRunner,
-    scope: &pyroclast::process::CancellationScope,
+    runner: &hotlap::process::RealCommandRunner,
+    scope: &hotlap::process::CancellationScope,
 ) {
-    use pyroclast::process::{CommandRunner, CommandSpec};
+    use hotlap::process::{CommandRunner, CommandSpec};
 
     // SAFETY: Queries only; this helper owns the controlling PTY.
     let original_group = unsafe { libc::getpgrp() };
@@ -855,16 +848,16 @@ fn run_terminal_probe(
         peer
     });
     let script = if peer.is_some() {
-        "printf '%s\\n' \"$$\" > \"$PYROCLAST_TEST_READY\"; exec sleep 30"
+        "printf '%s\\n' \"$$\" > \"$HOTLAP_TEST_READY\"; exec sleep 30"
     } else {
-        "stty -echo -icanon; printf '%s\\n' \"$$\" > \"$PYROCLAST_TEST_READY\"; exec sleep 30"
+        "stty -echo -icanon; printf '%s\\n' \"$$\" > \"$HOTLAP_TEST_READY\"; exec sleep 30"
     };
     let output = runner
         .run(
             &CommandSpec::new("sh")
                 .args(["-c", script])
                 .env(
-                    "PYROCLAST_TEST_READY",
+                    "HOTLAP_TEST_READY",
                     root.join("ready.pid").to_str().unwrap(),
                 )
                 .interactive()
@@ -897,14 +890,14 @@ fn run_terminal_probe(
 // process, not in the integration-test harness shared with unrelated tests.
 #[test]
 fn cancellation_runner_probe() {
-    use pyroclast::process::{
+    use hotlap::process::{
         CancellationScope, CommandRunner, CommandSpec, FinalizationScope, RealCommandRunner,
     };
 
-    let Ok(mode) = std::env::var("PYROCLAST_TEST_RUNNER_MODE") else {
+    let Ok(mode) = std::env::var("HOTLAP_TEST_RUNNER_MODE") else {
         return;
     };
-    let root = PathBuf::from(std::env::var_os("PYROCLAST_TEST_RUNNER_ROOT").unwrap());
+    let root = PathBuf::from(std::env::var_os("HOTLAP_TEST_RUNNER_ROOT").unwrap());
     let scope = CancellationScope::enter().unwrap();
     let runner = RealCommandRunner::default();
     match mode.as_str() {
@@ -917,8 +910,8 @@ fn cancellation_runner_probe() {
                 .run(
                     &CommandSpec::new(std::env::current_exe().unwrap().to_str().unwrap())
                         .args(["--exact", "moved_process_actor", "--nocapture"])
-                        .env("PYROCLAST_TEST_MOVE_GROUP", group)
-                        .env("PYROCLAST_TEST_RUNNER_ROOT", root.to_str().unwrap())
+                        .env("HOTLAP_TEST_MOVE_GROUP", group)
+                        .env("HOTLAP_TEST_RUNNER_ROOT", root.to_str().unwrap())
                         .recording(),
                 )
                 .unwrap();
@@ -930,15 +923,15 @@ fn cancellation_runner_probe() {
                 .run(&CommandSpec::new("sh")
                     .args(["-c", r#"
 exec 3<&0
-setsid sh -c 'trap "" INT TERM; printf "%s\n" "$$" > "$PYROCLAST_TEST_HOLDER"; exec sleep 30' <&3 3<&- >/dev/null &
+setsid sh -c 'trap "" INT TERM; printf "%s\n" "$$" > "$HOTLAP_TEST_HOLDER"; exec sleep 30' <&3 3<&- >/dev/null &
 exec 3<&-
-printf '%s\n' "$$" > "$PYROCLAST_TEST_READY"
-while [ ! -e "$PYROCLAST_TEST_RELEASE" ]; do sleep 0.01; done
+printf '%s\n' "$$" > "$HOTLAP_TEST_READY"
+while [ ! -e "$HOTLAP_TEST_RELEASE" ]; do sleep 0.01; done
 exit 7
 "#])
-                    .env("PYROCLAST_TEST_READY", root.join("ready.pid").to_str().unwrap())
-                    .env("PYROCLAST_TEST_HOLDER", root.join("holder.pid").to_str().unwrap())
-                    .env("PYROCLAST_TEST_RELEASE", root.join("release").to_str().unwrap())
+                    .env("HOTLAP_TEST_READY", root.join("ready.pid").to_str().unwrap())
+                    .env("HOTLAP_TEST_HOLDER", root.join("holder.pid").to_str().unwrap())
+                    .env("HOTLAP_TEST_RELEASE", root.join("release").to_str().unwrap())
                     .stdin(vec![b'x'; 4 * 1024 * 1024]))
                 .unwrap();
             if mode == "held_pipes" {
@@ -1128,12 +1121,12 @@ fn stdout_writer_waiting(pid: i32) -> bool {
 fn check_blocked_help(cargo: bool) {
     let root = tempfile::tempdir().unwrap();
     let mut command = Command::new(if cargo {
-        env!("CARGO_BIN_EXE_cargo-pyroclast")
+        env!("CARGO_BIN_EXE_cargo-hotlap")
     } else {
-        env!("CARGO_BIN_EXE_pyroclast")
+        env!("CARGO_BIN_EXE_hotlap")
     });
     if cargo {
-        command.arg("pyroclast");
+        command.arg("hotlap");
     }
     command
         .arg("--help")
@@ -1176,7 +1169,7 @@ fn cancellation_unblocks_cargo_cli_final_stdout_write() {
     std::fs::create_dir(&tools).unwrap();
     executable(
         &tools.join("cargo"),
-        "#!/bin/sh\ncat \"$PYROCLAST_TEST_CARGO_ARTIFACT\"\n",
+        "#!/bin/sh\ncat \"$HOTLAP_TEST_CARGO_ARTIFACT\"\n",
     );
     executable(
         &tools.join("bpftrace"),
@@ -1212,10 +1205,10 @@ exit 0
     )
     .unwrap();
     let out = root.path().join("run");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-pyroclast"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-hotlap"));
     command
         .args([
-            "pyroclast",
+            "hotlap",
             "offcpu",
             "--bin",
             "fixture",
@@ -1230,7 +1223,7 @@ exit 0
             "PATH",
             format!("{}:{}", tools.display(), std::env::var("PATH").unwrap()),
         )
-        .env("PYROCLAST_TEST_CARGO_ARTIFACT", artifact)
+        .env("HOTLAP_TEST_CARGO_ARTIFACT", artifact)
         .stderr(Stdio::from(
             std::fs::File::create(root.path().join("stderr")).unwrap(),
         ))
@@ -1263,10 +1256,10 @@ exit 0
 
 #[test]
 fn moved_process_actor() {
-    let Ok(group) = std::env::var("PYROCLAST_TEST_MOVE_GROUP") else {
+    let Ok(group) = std::env::var("HOTLAP_TEST_MOVE_GROUP") else {
         return;
     };
-    let root = PathBuf::from(std::env::var_os("PYROCLAST_TEST_RUNNER_ROOT").unwrap());
+    let root = PathBuf::from(std::env::var_os("HOTLAP_TEST_RUNNER_ROOT").unwrap());
     let group: i32 = group.parse().unwrap();
     // SAFETY: This isolated helper joins the test-owned peer's existing group
     // in the same session. It installs no cancellation handlers of its own.
@@ -1365,8 +1358,8 @@ while [ $# -gt 0 ]; do
     shift
 done
 printf '@offcpu[\n    1 wait+0 ([kernel.kallsyms])\n]: 200\n' > "$data"
-printf '%s\n' "$$" > "$PYROCLAST_TEST_READY"
-while [ ! -e "$PYROCLAST_TEST_READY.release" ]; do sleep 0.01; done
+printf '%s\n' "$$" > "$HOTLAP_TEST_READY"
+while [ ! -e "$HOTLAP_TEST_READY.release" ]; do sleep 0.01; done
 kill -TERM "$$"
 "#,
     );

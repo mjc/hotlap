@@ -1,11 +1,11 @@
-use object::{Object, ObjectSegment, ObjectSymbol};
-use pyroclast::perfdata::records::{
+use hotlap::perfdata::records::{
     PERF_RECORD_FORK, PERF_RECORD_LOST, PERF_RECORD_LOST_SAMPLES, PERF_RECORD_MISC_LOST_SAMPLES_BPF,
 };
-use pyroclast::perfdata::samples::{
+use hotlap::perfdata::samples::{
     PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_CPU, PERF_SAMPLE_IDENTIFIER, PERF_SAMPLE_IP,
     PERF_SAMPLE_PERIOD, PERF_SAMPLE_TID, PERF_SAMPLE_TIME,
 };
+use object::{Object, ObjectSegment, ObjectSymbol};
 use std::sync::Mutex;
 
 #[test]
@@ -13,8 +13,8 @@ fn top_level_memory_command_uses_injected_heaptrack_runner() {
     let root = tempfile::tempdir().expect("tempdir");
     let out = root.path().join("memory-run");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "memory",
         "--out",
         out.to_str().expect("utf8 path"),
@@ -23,7 +23,7 @@ fn top_level_memory_command_uses_injected_heaptrack_runner() {
         "check",
     ]);
 
-    pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").expect("run cli");
+    hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").expect("run cli");
 
     assert!(out.join("run.json").is_file());
     assert!(out.join("command.txt").is_file());
@@ -67,8 +67,8 @@ fn fold_command_reads_perfdata_directly() {
     )
     .expect("write perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "fold",
         "--no-symbols",
@@ -84,8 +84,8 @@ fn profiling_json_returns_named_run_and_artifact_paths() {
     let root = tempfile::tempdir().unwrap();
     let out = root.path().join("named");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "latency",
         "--json",
         "--name",
@@ -96,7 +96,7 @@ fn profiling_json_returns_named_run_and_artifact_paths() {
         "service",
         "--foreground",
     ]);
-    let output = pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").unwrap();
+    let output = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").unwrap();
     let result: serde_json::Value = serde_json::from_str(&output.stdout).expect("JSON result");
     assert_eq!(result["name"], "native-service");
     assert_eq!(result["actual_backend"], "strace");
@@ -126,8 +126,8 @@ fn unsupported_attach_is_rejected_before_launching_a_command() {
     ] {
         let root = tempfile::tempdir().unwrap();
         let runner = RecordingRunner::default();
-        let cli = pyroclast::cli::Cli::parse_from([
-            "pyroclast",
+        let cli = hotlap::cli::Cli::parse_from([
+            "hotlap",
             kind,
             "--pid",
             "4294967295",
@@ -136,7 +136,7 @@ fn unsupported_attach_is_rejected_before_launching_a_command() {
             "--",
             "must-not-run",
         ]);
-        let error = pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, platform)
+        let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, platform)
             .expect_err("unsupported target");
         assert!(error.to_string().contains("attach"), "{error}");
         assert!(runner.programs().is_empty());
@@ -148,17 +148,17 @@ struct WithoutPerf(RecordingRunner);
 #[test]
 fn failed_automatic_selection_invalidates_previous_success() {
     struct MissingRecorders;
-    impl pyroclast::process::CommandRunner for MissingRecorders {
+    impl hotlap::process::CommandRunner for MissingRecorders {
         fn run(
             &self,
-            _: &pyroclast::process::CommandSpec,
-        ) -> std::io::Result<pyroclast::process::CommandOutput> {
+            _: &hotlap::process::CommandSpec,
+        ) -> std::io::Result<hotlap::process::CommandOutput> {
             panic!("missing recorders must not launch a workload")
         }
         fn resolve_tool(
             &self,
-            _: &pyroclast::tools::ToolSpec,
-        ) -> std::io::Result<pyroclast::tools::ResolvedTool> {
+            _: &hotlap::tools::ToolSpec,
+        ) -> std::io::Result<hotlap::tools::ResolvedTool> {
             Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "missing recorder",
@@ -168,15 +168,15 @@ fn failed_automatic_selection_invalidates_previous_success() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("run.json"), "old success").unwrap();
     std::fs::write(root.path().join("summary.json"), "old summary").unwrap();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "offcpu",
         "--out",
         root.path().to_str().unwrap(),
         "--",
         "must-not-run",
     ]);
-    let error = pyroclast::run_parsed_cli_with_runner_on_platform(cli, &MissingRecorders, "linux")
+    let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &MissingRecorders, "linux")
         .unwrap_err();
     assert!(error.to_string().contains("missing recorder"));
     assert!(!root.path().join("run.json").exists());
@@ -185,7 +185,7 @@ fn failed_automatic_selection_invalidates_previous_success() {
 
 #[test]
 fn failed_json_profile_returns_machine_readable_error_and_nonzero_status() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pyroclast"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"))
         .args([
             "cpu",
             "--json",
@@ -208,8 +208,8 @@ fn cargo_json_build_failure_returns_machine_readable_error() {
     let out = root.path().join("run");
     std::fs::create_dir(&out).unwrap();
     std::fs::write(out.join("run.json"), "old success").unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-pyroclast"))
-        .args(["pyroclast", "cpu", "--json", "--manifest-path"])
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-hotlap"))
+        .args(["hotlap", "cpu", "--json", "--manifest-path"])
         .arg(root.path().join("missing.toml"))
         .arg("--out")
         .arg(&out)
@@ -222,25 +222,25 @@ fn cargo_json_build_failure_returns_machine_readable_error() {
     assert!(!out.join("run.json").exists());
 }
 
-impl pyroclast::process::CommandRunner for WithoutPerf {
+impl hotlap::process::CommandRunner for WithoutPerf {
     fn run(
         &self,
-        command: &pyroclast::process::CommandSpec,
-    ) -> std::io::Result<pyroclast::process::CommandOutput> {
-        pyroclast::process::CommandRunner::run(&self.0, command)
+        command: &hotlap::process::CommandSpec,
+    ) -> std::io::Result<hotlap::process::CommandOutput> {
+        hotlap::process::CommandRunner::run(&self.0, command)
     }
 
     fn resolve_tool(
         &self,
-        tool: &pyroclast::tools::ToolSpec,
-    ) -> std::io::Result<pyroclast::tools::ResolvedTool> {
+        tool: &hotlap::tools::ToolSpec,
+    ) -> std::io::Result<hotlap::tools::ResolvedTool> {
         if tool.name == "perf" {
             Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "perf unavailable",
             ))
         } else {
-            Ok(pyroclast::tools::ResolvedTool::bare(tool))
+            Ok(hotlap::tools::ResolvedTool::bare(tool))
         }
     }
 }
@@ -251,18 +251,12 @@ fn blocked_and_async_profiles_choose_available_native_tracing_automatically() {
         let root = tempfile::tempdir().unwrap();
         let runner = WithoutPerf(RecordingRunner::default());
         let workload = blocked_time_fixture_workload(root.path());
-        let cli = pyroclast::cli::Cli::parse_from(
-            [
-                "pyroclast",
-                kind,
-                "--out",
-                root.path().to_str().unwrap(),
-                "--",
-            ]
-            .into_iter()
-            .chain(workload.iter().map(String::as_str)),
+        let cli = hotlap::cli::Cli::parse_from(
+            ["hotlap", kind, "--out", root.path().to_str().unwrap(), "--"]
+                .into_iter()
+                .chain(workload.iter().map(String::as_str)),
         );
-        pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").unwrap();
+        hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").unwrap();
         assert_eq!(runner.0.programs(), vec!["bpftrace", "bpftrace"]);
         let commands = runner.0.commands();
         assert!(!commands[0].interactive);
@@ -289,18 +283,18 @@ struct DeniedPerf {
     bpftrace_permitted: bool,
 }
 
-impl pyroclast::process::CommandRunner for DeniedPerf {
+impl hotlap::process::CommandRunner for DeniedPerf {
     fn run(
         &self,
-        command: &pyroclast::process::CommandSpec,
-    ) -> std::io::Result<pyroclast::process::CommandOutput> {
+        command: &hotlap::process::CommandSpec,
+    ) -> std::io::Result<hotlap::process::CommandOutput> {
         if command.program == "perf" {
             self.recording
                 .commands
                 .lock()
                 .unwrap()
                 .push(command.clone());
-            return Ok(pyroclast::process::CommandOutput {
+            return Ok(hotlap::process::CommandOutput {
                 status_code: Some(255),
                 stdout: Vec::new(),
                 stderr: b"sched tracepoints are not permitted".to_vec(),
@@ -312,26 +306,26 @@ impl pyroclast::process::CommandRunner for DeniedPerf {
                 .lock()
                 .unwrap()
                 .push(command.clone());
-            return Ok(pyroclast::process::CommandOutput {
+            return Ok(hotlap::process::CommandOutput {
                 status_code: Some(1),
                 stdout: Vec::new(),
                 stderr: b"kernel stack helper is not permitted".to_vec(),
             });
         }
-        pyroclast::process::CommandRunner::run(&self.recording, command)
+        hotlap::process::CommandRunner::run(&self.recording, command)
     }
 
     fn resolve_tool(
         &self,
-        tool: &pyroclast::tools::ToolSpec,
-    ) -> std::io::Result<pyroclast::tools::ResolvedTool> {
+        tool: &hotlap::tools::ToolSpec,
+    ) -> std::io::Result<hotlap::tools::ResolvedTool> {
         if tool.name == "bpftrace" && !self.bpftrace_available {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "bpftrace unavailable",
             ));
         }
-        Ok(pyroclast::tools::ResolvedTool::bare(tool))
+        Ok(hotlap::tools::ResolvedTool::bare(tool))
     }
 }
 
@@ -344,9 +338,9 @@ fn automatic_blocked_time_selection_checks_permissions_before_launching_workload
         bpftrace_permitted: true,
     };
     let workload = blocked_time_fixture_workload(root.path());
-    let cli = pyroclast::cli::Cli::parse_from(
+    let cli = hotlap::cli::Cli::parse_from(
         [
-            "pyroclast",
+            "hotlap",
             "offcpu",
             "--json",
             "--out",
@@ -356,7 +350,7 @@ fn automatic_blocked_time_selection_checks_permissions_before_launching_workload
         .into_iter()
         .chain(workload.iter().map(String::as_str)),
     );
-    let output = pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux")
+    let output = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux")
         .expect("use bpftrace when installed perf lacks scheduler permissions");
     let commands = runner.recording.commands();
     assert_eq!(commands[0].program, "perf");
@@ -436,16 +430,15 @@ fn unusable_blocked_time_recorders_report_both_causes_without_launching_workload
         bpftrace_available: false,
         bpftrace_permitted: false,
     };
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "offcpu",
         "--out",
         root.path().to_str().unwrap(),
         "--",
         "must-not-run",
     ]);
-    let error =
-        pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").unwrap_err();
+    let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").unwrap_err();
     assert!(
         error
             .to_string()
@@ -468,16 +461,15 @@ fn failed_blocked_time_capability_probes_do_not_launch_requested_workload() {
         bpftrace_available: true,
         bpftrace_permitted: false,
     };
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "offcpu",
         "--out",
         root.path().to_str().unwrap(),
         "--",
         "must-not-run",
     ]);
-    let error =
-        pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").unwrap_err();
+    let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").unwrap_err();
     assert!(
         error
             .to_string()
@@ -505,8 +497,8 @@ fn failed_blocked_time_capability_probes_do_not_launch_requested_workload() {
 fn explicit_blocked_time_recorder_skips_automatic_capability_probe() {
     let root = tempfile::tempdir().unwrap();
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "offcpu",
         "--offcpu-method",
         "perf-sched",
@@ -515,13 +507,13 @@ fn explicit_blocked_time_recorder_skips_automatic_capability_probe() {
         "--",
         "native-service",
     ]);
-    pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").unwrap();
+    hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").unwrap();
     assert_eq!(runner.programs(), vec!["perf", "perf"]);
     assert!(
         runner.commands()[0]
             .env
             .iter()
-            .any(|(name, _)| name == "PYROCLAST_OFFCPU_TARGET_PID")
+            .any(|(name, _)| name == "HOTLAP_OFFCPU_TARGET_PID")
     );
 }
 
@@ -531,16 +523,16 @@ fn streaming_perf_commands_match_explicit_owned_output_adapters() {
     std::fs::write(file.path(), tiny_perfdata()).unwrap();
     for command in ["fold", "perf-script"] {
         let args = [
-            "pyroclast",
+            "hotlap",
             "plumbing",
             command,
             "--no-symbols",
             file.path().to_str().unwrap(),
         ];
-        let expected = pyroclast::run_cli(args).unwrap();
+        let expected = hotlap::run_cli(args).unwrap();
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        pyroclast::run_cli_to_writers(args, &mut stdout, &mut stderr).unwrap();
+        hotlap::run_cli_to_writers(args, &mut stdout, &mut stderr).unwrap();
         assert_eq!(stdout, expected.stdout.as_bytes());
         assert_eq!(stderr, expected.stderr.as_bytes());
     }
@@ -562,14 +554,14 @@ fn streaming_perf_text_accepts_broken_pipe_but_reports_other_write_errors() {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), tiny_perfdata()).unwrap();
     let args = [
-        "pyroclast",
+        "hotlap",
         "plumbing",
         "perf-script",
         "--no-symbols",
         file.path().to_str().unwrap(),
     ];
     assert!(
-        pyroclast::run_cli_to_writers(
+        hotlap::run_cli_to_writers(
             args,
             FailingStream(std::io::ErrorKind::BrokenPipe),
             Vec::new()
@@ -577,7 +569,7 @@ fn streaming_perf_text_accepts_broken_pipe_but_reports_other_write_errors() {
         .is_ok()
     );
     assert!(
-        pyroclast::run_cli_to_writers(
+        hotlap::run_cli_to_writers(
             args,
             FailingStream(std::io::ErrorKind::PermissionDenied),
             Vec::new()
@@ -599,7 +591,7 @@ fn perf_script_binary_streams_delivered_samples_before_a_later_parse_error() {
     put_u64(&mut bytes, 48, data_size);
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), bytes).unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pyroclast"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"))
         .args(["plumbing", "perf-script", "--no-symbols"])
         .arg(file.path())
         .output()
@@ -649,8 +641,8 @@ fn perf_script_command_exports_inferno_compatible_perf_script() {
     )
     .expect("write perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "perf-script",
         "--no-symbols",
@@ -690,8 +682,8 @@ fn perf_script_command_returns_empty_failure_for_zero_data_size_like_perf_script
         );
     }
 
-    let error = pyroclast::run_cli([
-        "pyroclast",
+    let error = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "perf-script",
         "--no-symbols",
@@ -711,8 +703,8 @@ fn fold_command_processes_zero_data_size_like_perf_script_and_inferno() {
     put_u64(&mut bytes, 48, 0);
     std::fs::write(&perfdata, bytes).expect("write perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "fold",
         "--no-symbols",
@@ -752,8 +744,8 @@ fn perf_script_command_keeps_unreadable_objects_unknown_and_zero_default_period_
     )
     .expect("write perfdata");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "plumbing",
         "perf-script",
         "--symbolizer",
@@ -761,7 +753,7 @@ fn perf_script_command_keeps_unreadable_objects_unknown_and_zero_default_period_
         perfdata.to_str().unwrap(),
     ]);
 
-    let output = pyroclast::run_parsed_cli_with_runner(cli, &runner).expect("perf script command");
+    let output = hotlap::run_parsed_cli_with_runner(cli, &runner).expect("perf script command");
 
     assert_eq!(
         output.stdout,
@@ -776,15 +768,11 @@ fn perf_script_command_keeps_unreadable_objects_unknown_and_zero_default_period_
 
 #[test]
 fn perf_script_command_inline_option_defaults_on_like_perf_script() {
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
-        "plumbing",
-        "perf-script",
-        "profile.perf.data",
-    ]);
+    let cli =
+        hotlap::cli::Cli::parse_from(["hotlap", "plumbing", "perf-script", "profile.perf.data"]);
 
-    let pyroclast::cli::CliCommand::Plumbing {
-        command: pyroclast::cli::PlumbingCommand::PerfScript(args),
+    let hotlap::cli::CliCommand::Plumbing {
+        command: hotlap::cli::PlumbingCommand::PerfScript(args),
     } = cli.command
     else {
         panic!("expected plumbing perf-script command");
@@ -793,30 +781,30 @@ fn perf_script_command_inline_option_defaults_on_like_perf_script() {
     assert!(args.symbols);
     assert!(args.inline_frames.enabled());
 
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "plumbing",
         "perf-script",
         "--inline",
         "profile.perf.data",
     ]);
-    let pyroclast::cli::CliCommand::Plumbing {
-        command: pyroclast::cli::PlumbingCommand::PerfScript(args),
+    let hotlap::cli::CliCommand::Plumbing {
+        command: hotlap::cli::PlumbingCommand::PerfScript(args),
     } = cli.command
     else {
         panic!("expected plumbing perf-script command");
     };
     assert!(args.inline_frames.enabled());
 
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "plumbing",
         "perf-script",
         "--no-inline",
         "profile.perf.data",
     ]);
-    let pyroclast::cli::CliCommand::Plumbing {
-        command: pyroclast::cli::PlumbingCommand::PerfScript(args),
+    let hotlap::cli::CliCommand::Plumbing {
+        command: hotlap::cli::PlumbingCommand::PerfScript(args),
     } = cli.command
     else {
         panic!("expected plumbing perf-script command");
@@ -860,8 +848,8 @@ fn perf_script_command_uses_perf_default_thread_comm_when_comm_is_missing() {
     )
     .expect("write perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "perf-script",
         "--no-symbols",
@@ -908,8 +896,8 @@ fn perf_script_command_preserves_sample_event_records_like_perf_script() {
     )
     .expect("write perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "perf-script",
         "--no-symbols",
@@ -951,8 +939,8 @@ fn perf_script_command_writes_sample_ip_on_event_line_when_callchain_is_absent_l
     )
     .expect("write perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "perf-script",
         "--no-symbols",
@@ -992,8 +980,8 @@ fn perf_script_command_uses_perf_event_name_from_software_attr_like_perf_script(
     )
     .expect("write perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "perf-script",
         "--no-symbols",
@@ -1059,8 +1047,8 @@ fn perf_script_command_pads_event_names_to_evlist_max_width_like_perf_script() {
     )
     .expect("write perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "perf-script",
         "--no-symbols",
@@ -1099,8 +1087,8 @@ fn perf_script_command_omits_tid_column_when_sample_type_lacks_tid_like_perf_scr
     )
     .expect("write perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "perf-script",
         "--no-symbols",
@@ -1144,8 +1132,8 @@ fn perf_script_command_inherits_parent_comm_on_fork_like_perf_script() {
     )
     .expect("write perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "perf-script",
         "--no-symbols",
@@ -1196,8 +1184,8 @@ fn perf_script_command_keeps_perf_stack_order_and_skips_context_markers() {
     )
     .expect("write perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "perf-script",
         "--no-symbols",
@@ -1242,8 +1230,8 @@ fn fold_command_uses_module_fallback_without_a_perf_base_symbol() {
     )
     .expect("write perfdata");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "plumbing",
         "fold",
         "--symbolizer",
@@ -1251,7 +1239,7 @@ fn fold_command_uses_module_fallback_without_a_perf_base_symbol() {
         perfdata.to_str().unwrap(),
     ]);
 
-    let output = pyroclast::run_parsed_cli_with_runner(cli, &runner).expect("fold command");
+    let output = hotlap::run_parsed_cli_with_runner(cli, &runner).expect("fold command");
 
     assert_eq!(output.stdout, "app;[app] 1\n");
     assert!(runner.programs().is_empty());
@@ -1294,7 +1282,7 @@ fn fold_command_can_use_rust_symbolizer_without_addr2line() {
                 0,
             )],
             [
-                record_bytes(3, &comm_payload(1, 2, "pyroclast-test")),
+                record_bytes(3, &comm_payload(1, 2, "hotlap-test")),
                 record_bytes(
                     1,
                     &mmap_payload(
@@ -1315,8 +1303,8 @@ fn fold_command_can_use_rust_symbolizer_without_addr2line() {
     )
     .expect("write perfdata");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "plumbing",
         "fold",
         "--symbolizer",
@@ -1324,10 +1312,10 @@ fn fold_command_can_use_rust_symbolizer_without_addr2line() {
         perfdata.to_str().unwrap(),
     ]);
 
-    let output = pyroclast::run_parsed_cli_with_runner(cli, &runner).expect("fold command");
+    let output = hotlap::run_parsed_cli_with_runner(cli, &runner).expect("fold command");
 
     assert!(
-        output.stdout.starts_with("pyroclast-test;") && !output.stdout.contains("[unknown]"),
+        output.stdout.starts_with("hotlap-test;") && !output.stdout.contains("[unknown]"),
         "{}",
         output.stdout
     );
@@ -1341,8 +1329,8 @@ fn flamegraph_command_folds_perfdata_without_perf_script() {
     let output_svg = root.path().join("flamegraph.svg");
     std::fs::write(&perfdata, tiny_perfdata()).expect("write perfdata");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "plumbing",
         "flamegraph",
         "--no-symbols",
@@ -1353,12 +1341,12 @@ fn flamegraph_command_folds_perfdata_without_perf_script() {
         "sftp-s3 CPU",
     ]);
 
-    pyroclast::run_parsed_cli_with_runner(cli, &runner).expect("flamegraph command");
+    hotlap::run_parsed_cli_with_runner(cli, &runner).expect("flamegraph command");
 
     assert!(runner.programs().is_empty());
     let svg = std::fs::read_to_string(output_svg).expect("svg");
     assert!(svg.contains("sftp-s3 CPU"));
-    let entries = pyroclast::flamegraph::analysis::parse_flamegraph(&svg)
+    let entries = hotlap::flamegraph::analysis::parse_flamegraph(&svg)
         .expect("profile")
         .inclusive;
     assert!(
@@ -1375,8 +1363,8 @@ fn flamegraph_command_uses_infernos_unit_weight_for_untimed_period_samples() {
     let output_svg = root.path().join("flamegraph.svg");
     std::fs::write(&perfdata, tiny_period_perfdata()).expect("write perfdata");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "plumbing",
         "flamegraph",
         "--no-symbols",
@@ -1385,10 +1373,10 @@ fn flamegraph_command_uses_infernos_unit_weight_for_untimed_period_samples() {
         output_svg.to_str().expect("svg path"),
     ]);
 
-    pyroclast::run_parsed_cli_with_runner(cli, &runner).expect("flamegraph command");
+    hotlap::run_parsed_cli_with_runner(cli, &runner).expect("flamegraph command");
 
     assert!(runner.programs().is_empty());
-    let entries = pyroclast::flamegraph::analysis::parse_flamegraph(
+    let entries = hotlap::flamegraph::analysis::parse_flamegraph(
         &std::fs::read_to_string(output_svg).unwrap(),
     )
     .expect("profile")
@@ -1408,8 +1396,8 @@ fn flamegraph_command_accepts_injected_renderer() {
     std::fs::write(&perfdata, tiny_perfdata()).expect("write perfdata");
     let runner = RecordingRunner::default();
     let renderer = RecordingRenderer::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "plumbing",
         "flamegraph",
         "--no-symbols",
@@ -1418,7 +1406,7 @@ fn flamegraph_command_accepts_injected_renderer() {
         output_svg.to_str().expect("svg path"),
     ]);
 
-    pyroclast::run_parsed_cli_with_runner_and_renderer(cli, &runner, &renderer)
+    hotlap::run_parsed_cli_with_runner_and_renderer(cli, &runner, &renderer)
         .expect("flamegraph command");
 
     assert_eq!(runner.programs(), Vec::<String>::new());
@@ -1457,8 +1445,8 @@ fn flamegraph_command_keeps_module_fallback_without_a_perf_base_symbol() {
     )
     .expect("write perfdata");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "plumbing",
         "flamegraph",
         "--symbolizer",
@@ -1468,10 +1456,10 @@ fn flamegraph_command_keeps_module_fallback_without_a_perf_base_symbol() {
         output_svg.to_str().expect("svg path"),
     ]);
 
-    pyroclast::run_parsed_cli_with_runner(cli, &runner).expect("flamegraph command");
+    hotlap::run_parsed_cli_with_runner(cli, &runner).expect("flamegraph command");
 
     assert!(runner.programs().is_empty());
-    let entries = pyroclast::flamegraph::analysis::parse_flamegraph(
+    let entries = hotlap::flamegraph::analysis::parse_flamegraph(
         &std::fs::read_to_string(output_svg).unwrap(),
     )
     .expect("profile")
@@ -1499,8 +1487,8 @@ fn analyze_flamegraph_command_emits_json_summary() {
     )
     .expect("svg");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "parse",
         "flamegraph",
@@ -1537,8 +1525,8 @@ fn analyze_flamegraph_command_emits_text_diff() {
     std::fs::write(&before, render_test_flamegraph(&["parse 80", "read 20"])).expect("before");
     std::fs::write(&after, render_test_flamegraph(&["parse 50", "write 50"])).expect("after");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "parse",
         "flamegraph",
@@ -1560,8 +1548,8 @@ fn analyze_perfdata_command_emits_json_report() {
     let perfdata = root.path().join("perf.data");
     std::fs::write(&perfdata, tiny_period_perfdata_with_loss_counters()).expect("perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "parse",
         "perf",
@@ -1589,8 +1577,8 @@ fn analyze_perfdata_command_emits_text_report() {
     let perfdata = root.path().join("perf.data");
     std::fs::write(&perfdata, tiny_period_perfdata_with_loss_counters()).expect("perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "parse",
         "perf",
@@ -1624,13 +1612,8 @@ fn summarize_command_prints_summary_text() {
     std::fs::write(run_dir.join("summary.txt"), "folded lines: 3\n").expect("summary txt");
     std::fs::write(run_dir.join("summary.json"), "{\"folded_lines\":3}\n").expect("summary json");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
-        "plumbing",
-        "summarize",
-        run_dir.to_str().unwrap(),
-    ])
-    .expect("summarize command");
+    let output = hotlap::run_cli(["hotlap", "plumbing", "summarize", run_dir.to_str().unwrap()])
+        .expect("summarize command");
 
     assert_eq!(output.stdout, "folded lines: 3\n");
 }
@@ -1643,8 +1626,8 @@ fn summarize_command_prints_summary_json() {
     std::fs::write(run_dir.join("summary.txt"), "folded lines: 3\n").expect("summary txt");
     std::fs::write(run_dir.join("summary.json"), "{\"folded_lines\":3}\n").expect("summary json");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "summarize",
         "--json",
@@ -1662,13 +1645,8 @@ fn summarize_command_computes_text_from_folded_stacks_when_summary_is_missing() 
     std::fs::create_dir(&run_dir).expect("run dir");
     std::fs::write(run_dir.join("stacks.folded"), "a;b 2\nc 3\n").expect("folded stacks");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
-        "plumbing",
-        "summarize",
-        run_dir.to_str().unwrap(),
-    ])
-    .expect("summarize command");
+    let output = hotlap::run_cli(["hotlap", "plumbing", "summarize", run_dir.to_str().unwrap()])
+        .expect("summarize command");
 
     assert_eq!(
         output.stdout,
@@ -1683,13 +1661,8 @@ fn summarize_command_computes_text_from_raw_perfdata_when_summaries_are_missing(
     std::fs::create_dir(&run_dir).expect("run dir");
     std::fs::write(run_dir.join("profile.raw.perf.data"), tiny_perfdata()).expect("perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
-        "plumbing",
-        "summarize",
-        run_dir.to_str().unwrap(),
-    ])
-    .expect("summarize command");
+    let output = hotlap::run_cli(["hotlap", "plumbing", "summarize", run_dir.to_str().unwrap()])
+        .expect("summarize command");
 
     assert_eq!(
         output.stdout,
@@ -1704,8 +1677,8 @@ fn summarize_command_computes_json_from_raw_perfdata_when_summaries_are_missing(
     std::fs::create_dir(&run_dir).expect("run dir");
     std::fs::write(run_dir.join("profile.raw.perf.data"), tiny_perfdata()).expect("perfdata");
 
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "summarize",
         "--json",
@@ -1724,8 +1697,8 @@ fn top_level_cpu_command_uses_injected_perf_runner() {
     let root = tempfile::tempdir().expect("tempdir");
     let out = root.path().join("cpu-run");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "cpu",
         "--out",
         out.to_str().expect("utf8 path"),
@@ -1733,7 +1706,7 @@ fn top_level_cpu_command_uses_injected_perf_runner() {
         "true",
     ]);
 
-    pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").expect("run cli");
+    hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").expect("run cli");
 
     assert_eq!(runner.programs(), vec!["perf"]);
     let run_json: serde_json::Value =
@@ -1775,8 +1748,8 @@ fn profile_cpu_command_uses_injected_perf_runner() {
     let root = tempfile::tempdir().expect("tempdir");
     let out = root.path().join("profile-cpu-run");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "profile",
         "--kind",
         "cpu",
@@ -1786,7 +1759,7 @@ fn profile_cpu_command_uses_injected_perf_runner() {
         "true",
     ]);
 
-    pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").expect("run cli");
+    hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").expect("run cli");
 
     assert_eq!(runner.programs(), vec!["perf"]);
     let run_json = std::fs::read_to_string(out.join("run.json")).expect("run json");
@@ -1799,8 +1772,8 @@ fn top_level_cpu_command_uses_xctrace_on_macos() {
     let root = tempfile::tempdir().expect("tempdir");
     let out = root.path().join("macos-cpu-run");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "cpu",
         "--out",
         out.to_str().expect("utf8 path"),
@@ -1808,10 +1781,10 @@ fn top_level_cpu_command_uses_xctrace_on_macos() {
         "true",
     ]);
 
-    pyroclast::run_parsed_cli_with_runner_and_renderer_on_platform(
+    hotlap::run_parsed_cli_with_runner_and_renderer_on_platform(
         cli,
         &runner,
-        pyroclast::flamegraph::InfernoFlamegraphRenderer::new(&runner),
+        hotlap::flamegraph::InfernoFlamegraphRenderer::new(&runner),
         "macos",
     )
     .expect("run cli");
@@ -1828,8 +1801,8 @@ fn profile_memory_command_keeps_symbols_off_by_default() {
     let root = tempfile::tempdir().expect("tempdir");
     let out = root.path().join("profile-memory-run");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "profile",
         "--kind",
         "memory",
@@ -1839,7 +1812,7 @@ fn profile_memory_command_keeps_symbols_off_by_default() {
         "true",
     ]);
 
-    pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").expect("run cli");
+    hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").expect("run cli");
 
     assert_eq!(runner.programs(), vec!["heaptrack", "heaptrack_print"]);
     let run_json = std::fs::read_to_string(out.join("run.json")).expect("run json");
@@ -1852,8 +1825,8 @@ fn top_level_latency_command_uses_injected_strace_runner() {
     let root = tempfile::tempdir().expect("tempdir");
     let out = root.path().join("latency-run");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "latency",
         "--out",
         out.to_str().expect("utf8 path"),
@@ -1861,7 +1834,7 @@ fn top_level_latency_command_uses_injected_strace_runner() {
         "true",
     ]);
 
-    pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").expect("run cli");
+    hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").expect("run cli");
 
     assert_eq!(runner.programs(), vec!["strace"]);
     let run_json = std::fs::read_to_string(out.join("run.json")).expect("run json");
@@ -1878,8 +1851,8 @@ fn top_level_offcpu_command_uses_injected_perf_sched_runner() {
     let root = tempfile::tempdir().expect("tempdir");
     let out = root.path().join("offcpu-run");
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "offcpu",
         "--out",
         out.to_str().expect("utf8 path"),
@@ -1887,7 +1860,7 @@ fn top_level_offcpu_command_uses_injected_perf_sched_runner() {
         "true",
     ]);
 
-    pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").expect("run cli");
+    hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").expect("run cli");
 
     assert_eq!(runner.programs(), vec!["perf", "perf", "perf"]);
     let run_json = std::fs::read_to_string(out.join("run.json")).expect("run json");
@@ -1904,16 +1877,10 @@ fn top_level_offcpu_command_uses_injected_perf_sched_runner() {
 #[test]
 fn top_level_offcpu_command_rejects_attach_workflows() {
     let runner = RecordingRunner::default();
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
-        "offcpu",
-        "--pid",
-        "99",
-        "--duration-secs",
-        "5",
-    ]);
+    let cli =
+        hotlap::cli::Cli::parse_from(["hotlap", "offcpu", "--pid", "99", "--duration-secs", "5"]);
 
-    let error = pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux")
+    let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux")
         .expect_err("attach should fail");
 
     assert_eq!(
@@ -1925,11 +1892,11 @@ fn top_level_offcpu_command_rejects_attach_workflows() {
 
 #[derive(Default)]
 struct RecordingRunner {
-    commands: Mutex<Vec<pyroclast::process::CommandSpec>>,
+    commands: Mutex<Vec<hotlap::process::CommandSpec>>,
 }
 
 impl RecordingRunner {
-    fn commands(&self) -> Vec<pyroclast::process::CommandSpec> {
+    fn commands(&self) -> Vec<hotlap::process::CommandSpec> {
         self.commands.lock().unwrap().clone()
     }
 
@@ -1948,14 +1915,14 @@ impl RecordingRunner {
     }
 }
 
-impl pyroclast::process::CommandRunner for RecordingRunner {
+impl hotlap::process::CommandRunner for RecordingRunner {
     fn run(
         &self,
-        command: &pyroclast::process::CommandSpec,
-    ) -> std::io::Result<pyroclast::process::CommandOutput> {
+        command: &hotlap::process::CommandSpec,
+    ) -> std::io::Result<hotlap::process::CommandOutput> {
         self.commands.lock().unwrap().push(command.clone());
         if command.args == ["--version"] {
-            return Ok(pyroclast::process::CommandOutput {
+            return Ok(hotlap::process::CommandOutput {
                 status_code: Some(0),
                 stdout: format!("{} fake version\n", command.program).into_bytes(),
                 stderr: Vec::new(),
@@ -1967,7 +1934,7 @@ impl pyroclast::process::CommandRunner for RecordingRunner {
                     !command.interactive,
                     "capability probes must not launch a workload"
                 );
-                return Ok(pyroclast::process::CommandOutput {
+                return Ok(hotlap::process::CommandOutput {
                     status_code: Some(0),
                     stdout: Vec::new(),
                     stderr: Vec::new(),
@@ -1982,8 +1949,8 @@ impl pyroclast::process::CommandRunner for RecordingRunner {
             let mut launcher = command.clone();
             launcher.program = argv[0].into();
             launcher.args = argv[1..].iter().map(|arg| (*arg).into()).collect();
-            let output = pyroclast::process::CommandRunner::run(
-                &pyroclast::process::RealCommandRunner::default(),
+            let output = hotlap::process::CommandRunner::run(
+                &hotlap::process::RealCommandRunner::default(),
                 &launcher,
             )?;
             assert_eq!(
@@ -1995,7 +1962,7 @@ impl pyroclast::process::CommandRunner for RecordingRunner {
             return Ok(output);
         }
         for (name, path) in &command.env {
-            if name == "PYROCLAST_OFFCPU_TARGET_PID" {
+            if name == "HOTLAP_OFFCPU_TARGET_PID" {
                 std::fs::write(path, "42\n")?;
             }
         }
@@ -2015,7 +1982,7 @@ impl pyroclast::process::CommandRunner for RecordingRunner {
             std::fs::create_dir_all(trace_path)?;
         }
         if command.program == "xctrace" && command.args.contains(&"--toc".to_string()) {
-            return Ok(pyroclast::process::CommandOutput {status_code:Some(0),stdout:br#"<trace-toc><run><info><target><process type="launched" pid="42" return-exit-status="0"/></target></info></run></trace-toc>"#.to_vec(),stderr:Vec::new()});
+            return Ok(hotlap::process::CommandOutput {status_code:Some(0),stdout:br#"<trace-toc><run><info><target><process type="launched" pid="42" return-exit-status="0"/></target></info></run></trace-toc>"#.to_vec(),stderr:Vec::new()});
         }
         if let Some(xml_path) = xctrace_export_output_path(command) {
             std::fs::write(
@@ -2037,7 +2004,7 @@ impl pyroclast::process::CommandRunner for RecordingRunner {
             "inferno-flamegraph" => b"<svg></svg>\n".to_vec(),
             _ => Vec::new(),
         };
-        Ok(pyroclast::process::CommandOutput {
+        Ok(hotlap::process::CommandOutput {
             status_code: Some(0),
             stdout,
             stderr: Vec::new(),
@@ -2056,21 +2023,21 @@ impl RecordingRenderer {
     }
 }
 
-impl pyroclast::flamegraph::FlamegraphRenderer for &RecordingRenderer {
+impl hotlap::flamegraph::FlamegraphRenderer for &RecordingRenderer {
     fn render(
         &self,
-        request: &pyroclast::flamegraph::FlamegraphRequest,
-    ) -> pyroclast::backends::BackendResult<pyroclast::flamegraph::FlamegraphRenderResult> {
+        request: &hotlap::flamegraph::FlamegraphRequest,
+    ) -> hotlap::backends::BackendResult<hotlap::flamegraph::FlamegraphRenderResult> {
         self.folded_stacks
             .lock()
             .unwrap()
             .clone_from(&request.folded_stacks);
         std::fs::write(&request.output, "<svg>cli plugin</svg>\n")?;
-        Ok(pyroclast::flamegraph::FlamegraphRenderResult { stderr: Vec::new() })
+        Ok(hotlap::flamegraph::FlamegraphRenderResult { stderr: Vec::new() })
     }
 }
 
-fn perf_output_path(command: &pyroclast::process::CommandSpec) -> Option<&str> {
+fn perf_output_path(command: &hotlap::process::CommandSpec) -> Option<&str> {
     command
         .args
         .windows(2)
@@ -2078,7 +2045,7 @@ fn perf_output_path(command: &pyroclast::process::CommandSpec) -> Option<&str> {
         .map(|window| window[1].as_str())
 }
 
-fn strace_output_path(command: &pyroclast::process::CommandSpec) -> Option<&str> {
+fn strace_output_path(command: &hotlap::process::CommandSpec) -> Option<&str> {
     (command.program == "strace")
         .then(|| {
             command
@@ -2090,7 +2057,7 @@ fn strace_output_path(command: &pyroclast::process::CommandSpec) -> Option<&str>
         .flatten()
 }
 
-fn heaptrack_output_path(command: &pyroclast::process::CommandSpec) -> Option<&str> {
+fn heaptrack_output_path(command: &hotlap::process::CommandSpec) -> Option<&str> {
     (command.program == "heaptrack")
         .then(|| {
             command
@@ -2102,7 +2069,7 @@ fn heaptrack_output_path(command: &pyroclast::process::CommandSpec) -> Option<&s
         .flatten()
 }
 
-fn xctrace_record_output_path(command: &pyroclast::process::CommandSpec) -> Option<&str> {
+fn xctrace_record_output_path(command: &hotlap::process::CommandSpec) -> Option<&str> {
     (command.program == "xctrace" && command.args.first().map(String::as_str) == Some("record"))
         .then(|| {
             command
@@ -2114,7 +2081,7 @@ fn xctrace_record_output_path(command: &pyroclast::process::CommandSpec) -> Opti
         .flatten()
 }
 
-fn xctrace_export_output_path(command: &pyroclast::process::CommandSpec) -> Option<&str> {
+fn xctrace_export_output_path(command: &hotlap::process::CommandSpec) -> Option<&str> {
     (command.program == "xctrace" && command.args.first().map(String::as_str) == Some("export"))
         .then(|| {
             command

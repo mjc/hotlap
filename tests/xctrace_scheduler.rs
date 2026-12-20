@@ -1,4 +1,4 @@
-use pyroclast::parsers::xctrace::{parse_thread_states, parse_thread_states_with_stacks};
+use hotlap::parsers::xctrace::{parse_thread_states, parse_thread_states_with_stacks};
 
 #[test]
 fn reconciles_launch_suspension_sleep_wake_exit_interrupted_and_concurrent_waits() {

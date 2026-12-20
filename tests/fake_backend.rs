@@ -1,6 +1,6 @@
-use pyroclast::backends::fake::FakeBackend;
-use pyroclast::backends::{ProfileRequest, ProfilerBackend};
-use pyroclast::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
+use hotlap::backends::fake::FakeBackend;
+use hotlap::backends::{ProfileRequest, ProfilerBackend};
+use hotlap::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
 
 #[test]
 fn fake_backend_writes_required_artifacts() {
@@ -27,7 +27,7 @@ fn fake_backend_writes_required_artifacts() {
 
     assert_eq!(
         result.manifest.actual_backend,
-        pyroclast::manifest::BackendName::Fake
+        hotlap::manifest::BackendName::Fake
     );
     assert!(result.layout.run_json().is_file());
     assert!(result.layout.stdout_log().is_file());

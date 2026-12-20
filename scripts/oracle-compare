@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
-# Fast oracle iteration: rebuild pyroclast from THIS worktree inside the oracle
-# container and regenerate only the *.pyroclast.* artifacts + bench reports
+# Fast oracle iteration: rebuild hotlap from THIS worktree inside the oracle
+# container and regenerate only the *.hotlap.* artifacts + bench reports
 # against the already-recorded oracle inputs in the MAIN repo's target/oracle.
 # Prints the fp script/folded diffs and the inferno_compare scoreboard.
 #
@@ -32,11 +32,11 @@ if [ ! -d "$out" ]; then
     exit 1
 fi
 
-docker build -t pyroclast-oracle -f "$worktree/scripts/oracle/Dockerfile" "$worktree/scripts/oracle"
+docker build -t hotlap-oracle -f "$worktree/scripts/oracle/Dockerfile" "$worktree/scripts/oracle"
 
 exec docker run --rm \
     -v "$worktree:/work" \
     -v "$out:/oracle-out" \
-    -v pyroclast-oracle-cargo-registry:/usr/local/cargo/registry \
+    -v hotlap-oracle-cargo-registry:/usr/local/cargo/registry \
     -e "ORACLE_NAMES=${ORACLE_NAMES:-fp dwarf}" \
-    pyroclast-oracle bash /work/scripts/oracle/compare-in-container.sh
+    hotlap-oracle bash /work/scripts/oracle/compare-in-container.sh

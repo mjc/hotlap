@@ -1,18 +1,18 @@
-use proptest::prelude::*;
-use proptest::string::string_regex;
-use pyroclast::backends::heaptrack::build_heaptrack_command;
-use pyroclast::backends::linux_perf::{PerfRecordTarget, build_perf_record_command};
-use pyroclast::backends::macos_xctrace::{
+use hotlap::backends::heaptrack::build_heaptrack_command;
+use hotlap::backends::linux_perf::{PerfRecordTarget, build_perf_record_command};
+use hotlap::backends::macos_xctrace::{
     build_xctrace_export_cpu_command, build_xctrace_record_command,
 };
-use pyroclast::backends::offcpu::{
+use hotlap::backends::offcpu::{
     build_bpftrace_offcpu_command, build_perf_cpu_clock_command, build_perf_sched_record_command,
     build_perf_sched_timehist_command,
 };
-use pyroclast::backends::strace::build_strace_command;
-use pyroclast::cli::PerfEvent;
-use pyroclast::flamegraph::build_inferno_flamegraph_command;
-use pyroclast::symbols::{SymbolRequest, build_addr2line_command};
+use hotlap::backends::strace::build_strace_command;
+use hotlap::cli::PerfEvent;
+use hotlap::flamegraph::build_inferno_flamegraph_command;
+use hotlap::symbols::{SymbolRequest, build_addr2line_command};
+use proptest::prelude::*;
+use proptest::string::string_regex;
 use std::fmt::Write;
 use std::path::PathBuf;
 
@@ -314,7 +314,7 @@ fn builds_batched_addr2line_command() {
                 addr2line_address: None,
                 kernel_module_address: None,
                 path: PathBuf::from("/bin/app"),
-                symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+                symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
                 relative_address: 0x10,
                 kernel_mapping_range: None,
                 build_id: None,
@@ -325,7 +325,7 @@ fn builds_batched_addr2line_command() {
                 addr2line_address: None,
                 kernel_module_address: None,
                 path: PathBuf::from("/bin/app"),
-                symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+                symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
                 relative_address: 0x20,
                 kernel_mapping_range: None,
                 build_id: None,
@@ -525,7 +525,7 @@ proptest! {
         );
         prop_assert!(strace.interactive);
 
-        let heaptrack_print = pyroclast::backends::heaptrack::build_heaptrack_print_command(&raw_output);
+        let heaptrack_print = hotlap::backends::heaptrack::build_heaptrack_print_command(&raw_output);
         prop_assert_eq!(heaptrack_print.program, "heaptrack_print");
         prop_assert_eq!(heaptrack_print.args, vec![raw_output.display().to_string()]);
         prop_assert!(!heaptrack_print.interactive);
@@ -678,7 +678,7 @@ proptest! {
                 addr2line_address: None,
                 kernel_module_address: None,
                 path: path.clone(),
-                symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+                symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
                 relative_address: *relative_address,
                 kernel_mapping_range: None,
                 build_id: None,

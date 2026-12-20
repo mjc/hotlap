@@ -47,11 +47,11 @@ fn assert_parsed_label_pair(source: &[u8], runtime: &[u8], source_name: &str, ru
 }
 
 pub(super) fn label_recording(bytes: &[u8], sample: u64) -> Vec<u8> {
-    let header = pyroclast::perfdata::header::parse_header(bytes).unwrap();
+    let header = hotlap::perfdata::header::parse_header(bytes).unwrap();
     let offset = usize::try_from(header.data_offset).unwrap();
     let mut rewritten = bytes[..offset].to_vec();
     let mut replaced = 0;
-    for record in pyroclast::perfdata::records::iter_records(bytes, header).unwrap() {
+    for record in hotlap::perfdata::records::iter_records(bytes, header).unwrap() {
         let replacement;
         let payload = if record.header.record_type == PERF_RECORD_SAMPLE
             && u64::from_le_bytes(record.payload[..8].try_into().unwrap()) == 0xffff_ffff_8100_0010
@@ -164,7 +164,7 @@ fn native_split_debug_label_only_source_uses_runtime_eligibility() {
 }
 
 fn assert_loaded_empty_api_routes(root: &std::path::Path, bytes: &[u8]) {
-    use pyroclast::symbols::{
+    use hotlap::symbols::{
         SelectedObjectResolver, SymbolDsoName, SymbolLookup, SymbolSourceState, SymbolizerKind,
     };
     use std::fmt::Write as _;
@@ -194,7 +194,7 @@ fn assert_loaded_empty_api_routes(root: &std::path::Path, bytes: &[u8]) {
             kernel_relocation: mapping.kernel_relocation,
         }
     });
-    let runner = pyroclast::process::RealCommandRunner::default();
+    let runner = hotlap::process::RealCommandRunner::default();
     for backend in [SymbolizerKind::RustAddr2line, SymbolizerKind::Addr2line] {
         let make_resolver = || {
             let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
@@ -355,7 +355,7 @@ fn write_loaded_empty_pair(root: &std::path::Path, cache: &std::path::Path) {
 }
 
 fn core_first_recording(bytes: &[u8]) -> Vec<u8> {
-    let header = pyroclast::perfdata::header::parse_header(bytes).unwrap();
+    let header = hotlap::perfdata::header::parse_header(bytes).unwrap();
     let offset = usize::try_from(header.data_offset).unwrap();
     let mut result = bytes[..offset].to_vec();
     let queries = [
@@ -364,7 +364,7 @@ fn core_first_recording(bytes: &[u8]) -> Vec<u8> {
         0xffff_ffff_c100_0010,
     ];
     let mut sample = 0;
-    for record in pyroclast::perfdata::records::iter_records(bytes, header).unwrap() {
+    for record in hotlap::perfdata::records::iter_records(bytes, header).unwrap() {
         let replacement;
         let payload = if record.header.record_type == PERF_RECORD_SAMPLE {
             let ip = queries[sample];

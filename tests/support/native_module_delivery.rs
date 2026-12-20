@@ -1,6 +1,6 @@
 use super::*;
-use pyroclast::perfdata::mappings::{MmapTable, ResolvedMappingRef};
-use pyroclast::symbols::{KernelModuleObjectMetadata, RustAddr2lineResolver};
+use hotlap::perfdata::mappings::{MmapTable, ResolvedMappingRef};
+use hotlap::symbols::{KernelModuleObjectMetadata, RustAddr2lineResolver};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -40,7 +40,7 @@ impl<R: SymbolResolver> SymbolResolver for DeliveredRequests<R> {
     fn loaded_kernel_module(
         &self,
         mapping: &ResolvedMappingRef<'_>,
-    ) -> Option<pyroclast::symbols::LoadedKernelModule> {
+    ) -> Option<hotlap::symbols::LoadedKernelModule> {
         self.inner.loaded_kernel_module(mapping)
     }
 
@@ -177,7 +177,7 @@ fn generated_child_uses_selected_base_arena_and_runtime_long_name_for_inlines() 
         requests.iter().any(|request| request.path == source
             && matches!(
                 request.symbol_lookup,
-                pyroclast::symbols::SymbolLookup::KernelModuleSection { .. }
+                hotlap::symbols::SymbolLookup::KernelModuleSection { .. }
             )),
         "selected arena must supply child base metadata: {requests:?}"
     );
@@ -283,10 +283,10 @@ fn move_extra_section(path: &Path, start: u64) {
 }
 
 fn kernel_chain_without_module_event_preload(bytes: &[u8], query: u64) -> Vec<u8> {
-    let header = pyroclast::perfdata::header::parse_header(bytes).unwrap();
+    let header = hotlap::perfdata::header::parse_header(bytes).unwrap();
     let offset = usize::try_from(header.data_offset).unwrap();
     let mut output = bytes[..offset].to_vec();
-    for record in pyroclast::perfdata::records::iter_records(bytes, header).unwrap() {
+    for record in hotlap::perfdata::records::iter_records(bytes, header).unwrap() {
         if record.header.record_type == PERF_RECORD_SAMPLE {
             output.extend(record_bytes_with_misc(
                 PERF_RECORD_SAMPLE,

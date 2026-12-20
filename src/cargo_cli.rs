@@ -20,30 +20,30 @@ pub struct CargoCli {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum CargoCommand {
-    #[command(about = "Build a Rust target and profile it with Pyroclast")]
-    Pyroclast {
+    #[command(about = "Build a Rust target and profile it with Hotlap")]
+    Hotlap {
         #[command(subcommand)]
-        command: CargoPyroclastCommand,
+        command: CargoHotlapCommand,
     },
 }
 
 impl CargoCommand {
     #[must_use]
     pub fn json(&self) -> bool {
-        let Self::Pyroclast { command } = self;
+        let Self::Hotlap { command } = self;
         match command {
-            CargoPyroclastCommand::Memory(args)
-            | CargoPyroclastCommand::Cpu(args)
-            | CargoPyroclastCommand::Offcpu(args)
-            | CargoPyroclastCommand::Latency(args)
-            | CargoPyroclastCommand::Async(args) => args.json,
+            CargoHotlapCommand::Memory(args)
+            | CargoHotlapCommand::Cpu(args)
+            | CargoHotlapCommand::Offcpu(args)
+            | CargoHotlapCommand::Latency(args)
+            | CargoHotlapCommand::Async(args) => args.json,
         }
     }
 
     #[must_use]
-    pub fn pyroclast_command(self) -> CargoPyroclastCommand {
+    pub fn hotlap_command(self) -> CargoHotlapCommand {
         match self {
-            Self::Pyroclast { command } => command,
+            Self::Hotlap { command } => command,
         }
     }
 }
@@ -56,7 +56,7 @@ pub enum UnitTestTargetKind {
 }
 
 #[derive(Debug, Clone, Subcommand)]
-pub enum CargoPyroclastCommand {
+pub enum CargoHotlapCommand {
     #[command(alias = "heap")]
     Memory(CargoRunArgs),
     Cpu(CargoRunArgs),
@@ -66,9 +66,9 @@ pub enum CargoPyroclastCommand {
     Async(CargoRunArgs),
 }
 
-impl CargoPyroclastCommand {
+impl CargoHotlapCommand {
     /// Resolves the selected Cargo target, builds it, and converts the result
-    /// into a Pyroclast profile invocation.
+    /// into a Hotlap profile invocation.
     ///
     /// # Errors
     ///
@@ -89,7 +89,7 @@ impl CargoPyroclastCommand {
         crate::artifacts::ArtifactLayout::new(
             args.out
                 .clone()
-                .unwrap_or_else(|| PathBuf::from("pyroclast-runs/latest")),
+                .unwrap_or_else(|| PathBuf::from("hotlap-runs/latest")),
         )
         .prepare()?;
         let target_kind = auto_select_target(&mut args)?;
@@ -223,9 +223,9 @@ where
     }
     if normalized
         .get(1)
-        .is_none_or(|arg| arg.as_os_str() != OsStr::new("pyroclast"))
+        .is_none_or(|arg| arg.as_os_str() != OsStr::new("hotlap"))
     {
-        normalized.insert(1, OsString::from("pyroclast"));
+        normalized.insert(1, OsString::from("hotlap"));
     }
     reorder_leading_cargo_build_args(normalized)
 }
@@ -744,15 +744,11 @@ mod tests {
 
     #[test]
     fn normalizes_direct_binary_invocation_to_cargo_shape() {
-        let cli = CargoCli::parse_from(normalize_cargo_args([
-            "cargo-pyroclast",
-            "cpu",
-            "--",
-            "--tui",
-        ]));
+        let cli =
+            CargoCli::parse_from(normalize_cargo_args(["cargo-hotlap", "cpu", "--", "--tui"]));
 
-        let CargoCommand::Pyroclast { command } = cli.command;
-        let CargoPyroclastCommand::Cpu(args) = command else {
+        let CargoCommand::Hotlap { command } = cli.command;
+        let CargoHotlapCommand::Cpu(args) = command else {
             panic!("expected cpu command");
         };
         assert_eq!(args.trailing_arguments, vec!["--tui"]);
@@ -762,7 +758,7 @@ mod tests {
     fn parses_cargo_style_cpu_invocation_with_profile_options() {
         let cli = CargoCli::parse_from(normalize_cargo_args([
             "cargo",
-            "pyroclast",
+            "hotlap",
             "--profile",
             "profiling",
             "cpu",
@@ -776,8 +772,8 @@ mod tests {
             "--tui",
         ]));
 
-        let CargoCommand::Pyroclast { command } = cli.command;
-        let CargoPyroclastCommand::Cpu(args) = command else {
+        let CargoCommand::Hotlap { command } = cli.command;
+        let CargoHotlapCommand::Cpu(args) = command else {
             panic!("expected cpu command");
         };
         assert_eq!(args.profile.as_deref(), Some("profiling"));
@@ -791,7 +787,7 @@ mod tests {
     fn parses_leading_manifest_path_before_profile_kind() {
         let cli = CargoCli::parse_from(normalize_cargo_args([
             "cargo",
-            "pyroclast",
+            "hotlap",
             "--manifest-path",
             "demo/Cargo.toml",
             "memory",
@@ -799,8 +795,8 @@ mod tests {
             "--tui",
         ]));
 
-        let CargoCommand::Pyroclast { command } = cli.command;
-        let CargoPyroclastCommand::Memory(args) = command else {
+        let CargoCommand::Hotlap { command } = cli.command;
+        let CargoHotlapCommand::Memory(args) = command else {
             panic!("expected memory command");
         };
         assert_eq!(args.manifest_path, Some(PathBuf::from("demo/Cargo.toml")));
@@ -822,8 +818,8 @@ mod tests {
         ));
 
         let cli = CargoCli::parse_from(normalize_cargo_args([
-            "cargo-pyroclast",
-            "pyroclast",
+            "cargo-hotlap",
+            "hotlap",
             "cpu",
             "--out",
             root.path()
@@ -838,7 +834,7 @@ mod tests {
 
         let invocation = cli
             .command
-            .pyroclast_command()
+            .hotlap_command()
             .into_profile_invocation(&runner)
             .expect("profile invocation");
 
@@ -882,8 +878,8 @@ mod tests {
         ));
 
         let cli = CargoCli::parse_from(normalize_cargo_args([
-            "cargo-pyroclast",
-            "pyroclast",
+            "cargo-hotlap",
+            "hotlap",
             "cpu",
             "--out",
             root.path()
@@ -896,7 +892,7 @@ mod tests {
 
         let invocation = cli
             .command
-            .pyroclast_command()
+            .hotlap_command()
             .into_profile_invocation(&runner)
             .expect("profile invocation");
 
@@ -919,7 +915,7 @@ mod tests {
         ));
 
         let cli = CargoCli::parse_from(normalize_cargo_args([
-            "cargo-pyroclast",
+            "cargo-hotlap",
             "cpu",
             "--out",
             root.path()
@@ -932,7 +928,7 @@ mod tests {
 
         let invocation = cli
             .command
-            .pyroclast_command()
+            .hotlap_command()
             .into_profile_invocation(&runner)
             .expect("profile invocation");
 
@@ -983,7 +979,7 @@ mod tests {
         ));
 
         let cli = CargoCli::parse_from(normalize_cargo_args([
-            "cargo-pyroclast",
+            "cargo-hotlap",
             "cpu",
             "--out",
             root.path()
@@ -997,7 +993,7 @@ mod tests {
         ]));
 
         cli.command
-            .pyroclast_command()
+            .hotlap_command()
             .into_profile_invocation(&runner)
             .expect("profile invocation");
 
@@ -1028,7 +1024,7 @@ mod tests {
         ));
 
         let cli = CargoCli::parse_from(normalize_cargo_args([
-            "cargo-pyroclast",
+            "cargo-hotlap",
             "cpu",
             "--out",
             root.path()
@@ -1050,7 +1046,7 @@ mod tests {
 
         let invocation = cli
             .command
-            .pyroclast_command()
+            .hotlap_command()
             .into_profile_invocation(&runner)
             .expect("profile invocation");
 
@@ -1086,7 +1082,7 @@ mod tests {
         let runner = CargoBuildRunner::successful(Vec::new());
 
         let cli = CargoCli::parse_from(normalize_cargo_args([
-            "cargo-pyroclast",
+            "cargo-hotlap",
             "cpu",
             "--out",
             root.path()
@@ -1099,7 +1095,7 @@ mod tests {
 
         let error = cli
             .command
-            .pyroclast_command()
+            .hotlap_command()
             .into_profile_invocation(&runner)
             .expect_err("ambiguous target should fail");
 
@@ -1115,7 +1111,7 @@ mod tests {
         let runner = CargoBuildRunner::failing(b"compile failed\n".to_vec());
 
         let cli = CargoCli::parse_from(normalize_cargo_args([
-            "cargo-pyroclast",
+            "cargo-hotlap",
             "cpu",
             "--out",
             root.path()
@@ -1128,7 +1124,7 @@ mod tests {
 
         let error = cli
             .command
-            .pyroclast_command()
+            .hotlap_command()
             .into_profile_invocation(&runner)
             .expect_err("cargo build should fail");
 
@@ -1148,7 +1144,7 @@ mod tests {
         ));
 
         let cli = CargoCli::parse_from(normalize_cargo_args([
-            "cargo-pyroclast",
+            "cargo-hotlap",
             "cpu",
             "--out",
             root.path()
@@ -1161,7 +1157,7 @@ mod tests {
 
         let error = cli
             .command
-            .pyroclast_command()
+            .hotlap_command()
             .into_profile_invocation(&runner)
             .expect_err("missing executable should fail");
 
@@ -1188,7 +1184,7 @@ mod tests {
         ));
 
         let cli = CargoCli::parse_from(normalize_cargo_args([
-            "cargo-pyroclast",
+            "cargo-hotlap",
             "memory",
             "--manifest-path",
             manifest_path.to_str().expect("utf8 path"),

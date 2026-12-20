@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Record through Pyroclast on Darwin; independently re-export memgraph and verify with oracle.
+# Record through Hotlap on Darwin; independently re-export memgraph and verify with oracle.
 set -euo pipefail
 export LC_ALL=C
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -10,8 +10,8 @@ if [ -n "${MallocStackLogging+x}" ]; then
     exit 1
 fi
 target=${CARGO_TARGET_DIR:-$repo/target}
-pyroclast=${PYROCLAST_BIN:-$target/release/pyroclast}
-[ -x "$pyroclast" ] || { echo "missing release binary: $pyroclast" >&2; exit 1; }
+hotlap=${HOTLAP_BIN:-$target/release/hotlap}
+[ -x "$hotlap" ] || { echo "missing release binary: $hotlap" >&2; exit 1; }
 for tool in cc leaks malloc_history jq python3 sha256sum; do
     command -v "$tool" >/dev/null || { echo "missing macOS heap parity tool: $tool" >&2; exit 1; }
 done
@@ -25,9 +25,9 @@ else
 fi
 echo "native macOS heap parity capture: $scratch" >&2
 cc -O2 -g -fno-omit-frame-pointer "$repo/scripts/oracle/macos-heap-workload.c" -o "$scratch/workload"
-"$pyroclast" memory --json --out "$scratch/run" -- "$scratch/workload" > "$scratch/manifest.json"
+"$hotlap" memory --json --out "$scratch/run" -- "$scratch/workload" > "$scratch/manifest.json"
 memgraph="$scratch/run/profile.raw.memgraph"
-[ -f "$memgraph" ] && [ -s "$memgraph" ] || { echo 'Pyroclast produced no native memgraph' >&2; exit 1; }
+[ -f "$memgraph" ] && [ -s "$memgraph" ] || { echo 'Hotlap produced no native memgraph' >&2; exit 1; }
 jq -e '.actual_backend == "macos_malloc_history" and .platform == "macos" and .exit_status == 0' \
     "$scratch/run/run.json" >/dev/null
 

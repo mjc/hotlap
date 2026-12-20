@@ -2,8 +2,8 @@
 # Runs inside the oracle container: records perf.data from the sample
 # workload, exports perf script text, and folds it with inferno-collapse-perf.
 # Writes ONLY the recorded oracle inputs (*.perf.data, *.perf.script,
-# *.inferno.folded) plus perf.version. Does NOT build or run pyroclast — use
-# compare-in-container.sh for the fast pyroclast iteration path.
+# *.inferno.folded) plus perf.version. Does NOT build or run hotlap — use
+# compare-in-container.sh for the fast hotlap iteration path.
 set -euo pipefail
 
 ORACLE_OUT="${ORACLE_OUT:-/oracle-out}"

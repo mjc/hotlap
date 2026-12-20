@@ -9,7 +9,7 @@ pub const DEFAULT_SAMPLE_FREQUENCY: u32 = 997;
 pub const DEFAULT_PROFILE_DURATION_SECS: u32 = 3600;
 
 #[derive(Debug, Parser)]
-#[command(name = "pyroclast", version)]
+#[command(name = "hotlap", version)]
 #[command(about = "Profile any application with the appropriate native OS tools")]
 pub struct Cli {
     #[command(subcommand)]

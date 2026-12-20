@@ -1,7 +1,7 @@
-# Pyroclast
+# Hotlap
 
 Profile applications in any language with the appropriate tools already available on the OS.
-Pyroclast chooses the recorder for the requested question, collects its output, and produces
+Hotlap chooses the recorder for the requested question, collects its output, and produces
 summaries and flamegraphs. Its aim is the fastest correct end-to-end profiling path with as
 few additional dependencies as possible.
 
@@ -14,50 +14,50 @@ stack quality still depends on the runtime, debug information, and recording con
 ## Porcelain
 
 ```sh
-pyroclast profile -- <command...>
-pyroclast profile --kind cpu -- <command...>
-pyroclast profile --kind heap -- <command...>
-pyroclast profile --kind memory -- <command...>
-pyroclast profile --kind offcpu -- <command...>
-pyroclast profile --kind syscalls -- <command...>
-pyroclast profile --kind latency -- <command...>
+hotlap profile -- <command...>
+hotlap profile --kind cpu -- <command...>
+hotlap profile --kind heap -- <command...>
+hotlap profile --kind memory -- <command...>
+hotlap profile --kind offcpu -- <command...>
+hotlap profile --kind syscalls -- <command...>
+hotlap profile --kind latency -- <command...>
 
 ```
 
 Top-level profiler aliases are also available:
 
 ```sh
-pyroclast cpu -- <command...>
-pyroclast heap -- <command...>
-pyroclast memory -- <command...>
-pyroclast offcpu -- <command...>
-pyroclast syscalls -- <command...>
-pyroclast latency -- <command...>
-pyroclast async -- <command...>
+hotlap cpu -- <command...>
+hotlap heap -- <command...>
+hotlap memory -- <command...>
+hotlap offcpu -- <command...>
+hotlap syscalls -- <command...>
+hotlap latency -- <command...>
+hotlap async -- <command...>
 ```
 
-Pyroclast also ships a cargo-subcommand wrapper that mirrors `cargo-flamegraph` target
+Hotlap also ships a cargo-subcommand wrapper that mirrors `cargo-flamegraph` target
 selection/build behavior and forwards trailing arguments to the built executable:
 
 ```sh
-cargo pyroclast cpu -- --tui
-cargo pyroclast --profile profiling cpu -- --tui
-cargo pyroclast memory --example demo -- --serve
+cargo hotlap cpu -- --tui
+cargo hotlap --profile profiling cpu -- --tui
+cargo hotlap memory --example demo -- --serve
 ```
 
 ## Plumbing
 
 ```sh
-pyroclast plumbing fold <perf.data>
-pyroclast plumbing flamegraph <perf.data>
-pyroclast plumbing summarize <artifact-dir>
+hotlap plumbing fold <perf.data>
+hotlap plumbing flamegraph <perf.data>
+hotlap plumbing summarize <artifact-dir>
 
-pyroclast plumbing parse perf summary <perf.data>
-pyroclast plumbing parse flamegraph summary <flamegraph.svg>
-pyroclast plumbing parse flamegraph top <flamegraph.svg>
-pyroclast plumbing parse flamegraph search <flamegraph.svg> <pattern>
-pyroclast plumbing parse flamegraph syscalls <flamegraph.svg>
-pyroclast plumbing parse flamegraph diff <before.svg> <after.svg>
+hotlap plumbing parse perf summary <perf.data>
+hotlap plumbing parse flamegraph summary <flamegraph.svg>
+hotlap plumbing parse flamegraph top <flamegraph.svg>
+hotlap plumbing parse flamegraph search <flamegraph.svg> <pattern>
+hotlap plumbing parse flamegraph syscalls <flamegraph.svg>
+hotlap plumbing parse flamegraph diff <before.svg> <after.svg>
 ```
 
 To replay saved xctrace CPU XML on any host, pass the original process ID.
@@ -65,8 +65,8 @@ Launched profiles save it in `xctrace-target.pid`. For an attachment, use the
 PID from `command.txt`. Replay reads the XML directly without Xcode.
 
 ```sh
-pyroclast plumbing fold --xctrace-pid 1234 profile.raw.xctrace.xml
-pyroclast plumbing flamegraph --xctrace-pid 1234 profile.raw.xctrace.xml -o cpu.svg
+hotlap plumbing fold --xctrace-pid 1234 profile.raw.xctrace.xml
+hotlap plumbing flamegraph --xctrace-pid 1234 profile.raw.xctrace.xml -o cpu.svg
 ```
 
 Perf summaries report `PERF_RECORD_LOST` payloads, non-BPF
@@ -77,13 +77,13 @@ as an estimate of unique physical losses.
 ## Flamegraph Analysis
 
 ```sh
-pyroclast analyze flamegraph.svg
-pyroclast analyze flamegraph.svg --json --limit 10 --min-percent 1
-pyroclast analyze flamegraph.svg top --self --limit 30
-pyroclast analyze flamegraph.svg search planner
-pyroclast analyze flamegraph.svg syscalls
-pyroclast analyze flamegraph.svg summary
-pyroclast analyze before.svg diff after.svg --self
+hotlap analyze flamegraph.svg
+hotlap analyze flamegraph.svg --json --limit 10 --min-percent 1
+hotlap analyze flamegraph.svg top --self --limit 30
+hotlap analyze flamegraph.svg search planner
+hotlap analyze flamegraph.svg syscalls
+hotlap analyze flamegraph.svg summary
+hotlap analyze before.svg diff after.svg --self
 ```
 
 Reports inclusive hotspots, self samples, heuristic categories and syscall coverage.
@@ -115,7 +115,7 @@ applied per category. Their coverage overlaps and must not be added together.
 
 ## Outputs
 
-Profile runs write a Pyroclast artifact directory containing the command, stdout/stderr logs,
+Profile runs write a Hotlap artifact directory containing the command, stdout/stderr logs,
 raw profiler output, summaries, tool diagnostics, and a `run.json` manifest.
 The manifest separates `requested_controls` from native `measurement` metadata.
 On macOS, xctrace records the template and native unit. CPU profiles include
@@ -127,8 +127,8 @@ To profile a running process on Linux or macOS, give its PID and recording durat
 Linux also accepts individual thread IDs. The other profiles launch a command.
 
 ```sh
-pyroclast cpu --pid 1234 --duration-secs 30 --out run
-pyroclast analyze run/flamegraph.svg top --self
+hotlap cpu --pid 1234 --duration-secs 30 --out run
+hotlap analyze run/flamegraph.svg top --self
 ```
 
 On macOS, `latency` reports elapsed time in system calls and Mach traps for the target
@@ -192,31 +192,31 @@ completed output and include recording, analysis, rendering, and peak memory on 
 
 ### Nix Package
 
-Add Pyroclast as an input in `devenv.yaml` and include its flake package:
+Add Hotlap as an input in `devenv.yaml` and include its flake package:
 
 ```yaml
 # devenv.yaml
 inputs:
-  pyroclast:
-    url: github:mjc/pyroclast
+  hotlap:
+    url: github:mjc/hotlap
 ```
 
 ```nix
 # devenv.nix
 { pkgs, inputs, ... }:
 {
-  packages = [ inputs.pyroclast.packages.${pkgs.system}.default ];
+  packages = [ inputs.hotlap.packages.${pkgs.system}.default ];
 }
 ```
 
-For source-only consumption, set `flake: false` on the `pyroclast` input and
+For source-only consumption, set `flake: false` on the `hotlap` input and
 provide Crane separately, then call the reusable derivation:
 
 ```yaml
 # devenv.yaml
 inputs:
-  pyroclast:
-    url: github:mjc/pyroclast
+  hotlap:
+    url: github:mjc/hotlap
     flake: false
   crane:
     url: github:ipetkov/crane/edb38893982a3338972bb4a2ec7ce7c29ba10fd9
@@ -227,9 +227,9 @@ inputs:
 { pkgs, inputs, ... }:
 {
   packages = [
-    (pkgs.callPackage "${inputs.pyroclast}/nix/pyroclast.nix" {
+    (pkgs.callPackage "${inputs.hotlap}/nix/hotlap.nix" {
       crane = inputs.crane;
-      src = inputs.pyroclast;
+      src = inputs.hotlap;
     })
   ];
 }
@@ -251,7 +251,7 @@ Enter the development environment and run the full test suite:
 ```sh
 devenv shell
 cargo nextest run
-scripts/pyroclast-bench [<perf.data>] [--perf-script <perf.script>] [--export-perf-script <out>] [--symbols]
+scripts/hotlap-bench [<perf.data>] [--perf-script <perf.script>] [--export-perf-script <out>] [--symbols]
 ```
 
 The pre-commit hook uses the current project environment, entering `devenv shell`
@@ -267,16 +267,16 @@ The devenv Linux oracle uses perf 7.2.9. Its
 [`unwind-libdw.c` thread callbacks](https://github.com/gregkh/linux/blob/v7.2.9/tools/perf/util/unwind-libdw.c#L166-L189)
 read the current sample's TID while retaining the shared DWFL architecture and
 modules. Older perf 7.2.5 instead enumerates the initially attached TID and can
-drop later threads' DWARF samples; Pyroclast does not reproduce that bug or waive
+drop later threads' DWARF samples; Hotlap does not reproduce that bug or waive
 the resulting parity differences.
 Its [`libdw.c` inline callback](https://github.com/gregkh/linux/blob/v7.2.9/tools/perf/util/libdw.c#L85-L108)
 also retains the outer ELF symbol and prefers linkage names for inline DIEs.
-Both Pyroclast symbolizers follow those semantics; an unqualified outer DIE name
+Both Hotlap symbolizers follow those semantics; an unqualified outer DIE name
 does not turn the real function into a fake inline frame.
 
-On Darwin, the gate records a fresh CPU Profiler trace through Pyroclast, then
+On Darwin, the gate records a fresh CPU Profiler trace through Hotlap, then
 independently exports that trace with Apple's `xctrace`. An XSLT oracle run by
-`xsltproc`, not Pyroclast's XML parser, resolves native cell references and filters
+`xsltproc`, not Hotlap's XML parser, resolves native cell references and filters
 by the independently verified workload PID. Structured JSON comparison checks
 every leaf symbol and raw sample weight in order, total weight, and units; numeric
 encodings such as `189279` and `189279.0` compare equally without rounding.
@@ -297,19 +297,19 @@ defaults to `target/heaptrack-parity`. Byte totals reflect heaptrack's rounded
 decimal display units, not exact raw allocation sizes.
 
 The Linux test suite requires `cc`, `objcopy`, `addr2line`,
-`pyroclast-addr2line`, and `perf` in `PATH`.
+`hotlap-addr2line`, and `perf` in `PATH`.
 The development shell supplies them. Native-oracle tests compile ELF fixtures
 and compare against `perf script` and GNU addr2line; missing tools fail the tests
 rather than silently skipping parity checks. When running outside the development
 shell, install a C toolchain, binutils, perf, and the repository's optional
-`.#pyroclast-addr2line` package first. The private helper tests the explicit GNU
+`.#hotlap-addr2line` package first. The private helper tests the explicit GNU
 backend; ordinary Rust-default analysis does not require either GNU executable.
 Darwin also exercises compiled ELF selected-input tests through the repository
 devenv shell. Its private helper and separate GNU oracle include x86-64 and
 aarch64 ELF targets in addition to native Mach-O. `PYRO_GNU_ORACLE` identifies
 that test oracle, avoiding the compiler's LLVM addr2line shim.
 
-Some older symbol tests optionally inspect `target/profiling/pyroclast` or
+Some older symbol tests optionally inspect `target/profiling/hotlap` or
 historical store binaries. A passing test count does not prove those optional
 fixtures were exercised. The required native parity gate rejects missing inputs,
 tool failures and empty oracle output. Linux rejects script, folded-stack, or SVG
@@ -327,7 +327,7 @@ unwind formats still use Framehop. Normal symbolization stays in-process with
 fallback.
 
 External GNU symbol-only batches on Linux and Darwin use the separately named
-`pyroclast-addr2line` helper. The resolver passes its selected primary bytes in
+`hotlap-addr2line` helper. The resolver passes its selected primary bytes in
 a sealed memfd on Linux or unlinked read-only backing on Darwin, retaining the
 original logical filename for
 GNU debuglink discovery. A missing helper reports how to install it or keep
@@ -410,12 +410,12 @@ summary totals retain their separate saturating policy.
 
 ## License
 
-Pyroclast's original code is licensed under either [Apache-2.0](LICENSE-APACHE)
+Hotlap's original code is licensed under either [Apache-2.0](LICENSE-APACHE)
 or [MIT](LICENSE-MIT), at your option. Third-party code retains its own licenses
 and notices; see the vendored components' license files and
 [GNU provider notices](vendor/binutils-provider/licenses/upstream-notices.txt).
 Redistributions must preserve the applicable third-party license and attribution
-notices rather than apply Pyroclast's license to dependencies. The Nix application
+notices rather than apply Hotlap's license to dependencies. The Nix application
 package installs project and vendored Rust license files under
-`share/doc/pyroclast`; the optional GNU helper carries its own upstream notices
-under `share/doc/pyroclast-addr2line`.
+`share/doc/hotlap`; the optional GNU helper carries its own upstream notices
+under `share/doc/hotlap-addr2line`.

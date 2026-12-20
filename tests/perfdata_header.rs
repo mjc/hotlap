@@ -1,7 +1,7 @@
-use proptest::prelude::*;
-use pyroclast::perfdata::header::{
+use hotlap::perfdata::header::{
     PerfFeatureSection, PerfHeader, parse_feature_sections, parse_header, parse_header_arch,
 };
+use proptest::prelude::*;
 
 #[test]
 fn parses_perfdata_header_sections() {

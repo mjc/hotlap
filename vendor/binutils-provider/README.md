@@ -1,8 +1,8 @@
 # Private GNU Input Provider
 
-`nix/binutils-provider.nix` packages `pyroclast-addr2line` separately from GNU
+`nix/binutils-provider.nix` packages `hotlap-addr2line` separately from GNU
 `addr2line`. It does not override `pkgs.binutils`, shadow the independent
-oracle, or change Pyroclast's in-process Rust default.
+oracle, or change Hotlap's in-process Rust default.
 
 Default symbolization remains in-process `rust-addr2line`. This helper is an
 optional GNU backend component, not a replacement default or an automatic
@@ -24,7 +24,7 @@ the provider patch and explicitly retains the independent base package's
 configured global debug directory. BFD's logical filenames and its discovery
 order, debuglink CRC checks, build-ID lookup, altlink behavior, DWARF parsing
 and output formatting remain GNU's. Only addr2line and its private shared
-libraries are installed; the sole executable is `pyroclast-addr2line`.
+libraries are installed; the sole executable is `hotlap-addr2line`.
 
 Darwin additionally enables x86-64 and aarch64 ELF targets for Linux recordings.
 `bfd/config.bfd` otherwise selects only Mach-O for Darwin, while
@@ -34,7 +34,7 @@ native platform flags and the source patch set remain unchanged.
 
 `licenses/` contains verbatim upstream COPYING files and extracted component
 copyright/license notices from the exact archive. These notices describe the
-GNU components, not a license choice for Pyroclast or its newly authored files.
+GNU components, not a license choice for Hotlap or its newly authored files.
 The project's license-policy decision remains separate.
 
 ## Bootstrap Contract
@@ -65,7 +65,7 @@ stdin address (`binutils/addr2line.c:287-430`). The real Unix runner keeps stdin
 open and exchanges one such framed response per address. A five-second deadline
 covers each response, not an entire batch or the helper's idle lifetime. The
 duration follows perf's default in `tools/perf/util/symbol.c:72`; perf's command
-backend applies it to read waits in `util/addr2line.c:335`, whereas Pyroclast
+backend applies it to read waits in `util/addr2line.c:335`, whereas Hotlap
 uses a total request/response budget. Neither is a real-time filesystem bound.
 Malformed replies, EOF, cancellation or timeout close/reap the owned session
 and report an error; no partial response, live reopen, or automatic restart is
@@ -86,7 +86,7 @@ LD_PRELOAD, output filtering, live fallback or arbitrary file-size cap.
 On Linux x86_64, with the repo's devenv and a built helper:
 
 ```sh
-bash vendor/binutils-provider/tests/check-native.sh /path/to/pyroclast-addr2line /path/to/independent/addr2line
+bash vendor/binutils-provider/tests/check-native.sh /path/to/hotlap-addr2line /path/to/independent/addr2line
 bash vendor/binutils-provider/tests/check-native.sh --stock /path/to/independent/addr2line
 ```
 

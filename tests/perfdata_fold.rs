@@ -1,26 +1,26 @@
 // Only the linux-gated libc leaf test parses real objects.
-#[cfg(target_os = "linux")]
-use object::{Object as _, ObjectSegment as _, ObjectSymbol as _};
-use proptest::prelude::*;
-use pyroclast::perfdata::fold::{
+use hotlap::perfdata::fold::{
     FoldOptions, fold_perfdata_callchains, fold_perfdata_callchains_with_options,
     fold_perfdata_callchains_with_symbols, fold_perfdata_file_with_options, summarize_perfdata,
 };
-use pyroclast::perfdata::mappings::FileIdentity;
-use pyroclast::perfdata::records::{
+use hotlap::perfdata::mappings::FileIdentity;
+use hotlap::perfdata::records::{
     PERF_RECORD_FINISHED_ROUND, PERF_RECORD_FORK, PERF_RECORD_MISC_COMM_EXEC,
     PERF_RECORD_MISC_CPUMODE_KERNEL, PERF_RECORD_MISC_CPUMODE_USER, PERF_RECORD_MISC_MMAP_BUILD_ID,
     PERF_RECORD_SAMPLE,
 };
-use pyroclast::perfdata::samples::{
+use hotlap::perfdata::samples::{
     PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_ID, PERF_SAMPLE_IDENTIFIER, PERF_SAMPLE_IP,
     PERF_SAMPLE_PERIOD, PERF_SAMPLE_REGS_USER, PERF_SAMPLE_STACK_USER, PERF_SAMPLE_TID,
     PERF_SAMPLE_TIME,
 };
-use pyroclast::symbols::{
+use hotlap::symbols::{
     ResolvedSymbolFrames, SymbolRequest, SymbolResolver,
     perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources,
 };
+#[cfg(target_os = "linux")]
+use object::{Object as _, ObjectSegment as _, ObjectSymbol as _};
+use proptest::prelude::*;
 use std::cell::RefCell;
 #[cfg(target_os = "linux")]
 #[path = "support/kcore_inputs.rs"]
@@ -139,7 +139,7 @@ fn cfi_source_fixture(live_source: LiveCfiSource) -> CfiSourceFixture {
     let root = tempfile::tempdir().expect("CFI source fixture");
     let home = root.path().join("home");
     let live = root.path().join("live.elf");
-    let cached = pyroclast::symbols::perf_build_id_elf_path(&home.join(".debug"), "aabbccdd");
+    let cached = hotlap::symbols::perf_build_id_elf_path(&home.join(".debug"), "aabbccdd");
     std::fs::create_dir_all(cached.parent().expect("cache parent")).expect("cache directory");
     let source = root.path().join("identity.S");
     std::fs::write(&source, ".text\n.globl identity_leaf\n.type identity_leaf,@function\nidentity_leaf:\n.cfi_startproc\n#ifdef CACHE_CFI\n.cfi_def_cfa %rsp,16\n#else\n.cfi_def_cfa %rsp,8\n#endif\n.cfi_offset %rip,-8\n.fill 16,1,0x90\nret\n.cfi_endproc\n.size identity_leaf,.-identity_leaf\n.p2align 5\n.globl caller_live\n.type caller_live,@function\ncaller_live:\n.cfi_startproc\n.cfi_def_cfa %rsp,8\n.cfi_undefined %rip\n.fill 16,1,0x90\nret\n.cfi_endproc\n.size caller_live,.-caller_live\n.p2align 5\n.globl caller_cache\n.type caller_cache,@function\ncaller_cache:\n.cfi_startproc\n.cfi_def_cfa %rsp,8\n.cfi_undefined %rip\n.fill 16,1,0x90\nret\n.cfi_endproc\n.size caller_cache,.-caller_cache\n.section .note.GNU-stack,\"\",@progbits\n").expect("CFI assembly");
@@ -250,10 +250,9 @@ impl SymbolResolver for CfiAddressResolver {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn check_cfi_source_byte_and_file_routes(name: &str, live_source: LiveCfiSource) {
-    if let Some(data) = std::env::var_os("PYROCLAST_CFI_SOURCE_DATA") {
+    if let Some(data) = std::env::var_os("HOTLAP_CFI_SOURCE_DATA") {
         let data = std::path::PathBuf::from(data);
-        let expected =
-            std::env::var("PYROCLAST_CFI_SOURCE_EXPECTED").expect("expected folded frames");
+        let expected = std::env::var("HOTLAP_CFI_SOURCE_EXPECTED").expect("expected folded frames");
         let bytes = std::fs::read(&data).expect("recording bytes");
         assert_eq!(
             fold_perfdata_callchains_with_symbols(
@@ -265,7 +264,7 @@ fn check_cfi_source_byte_and_file_routes(name: &str, live_source: LiveCfiSource)
             expected
         );
         assert_eq!(
-            pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+            hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                 &data,
                 FoldOptions::default(),
                 &CfiAddressResolver
@@ -287,8 +286,8 @@ fn check_cfi_source_byte_and_file_routes(name: &str, live_source: LiveCfiSource)
     let output = Command::new(std::env::current_exe().expect("test executable"))
         .args(["--exact", name, "--nocapture"])
         .env("HOME", &fixture.home)
-        .env("PYROCLAST_CFI_SOURCE_DATA", &fixture.data)
-        .env("PYROCLAST_CFI_SOURCE_EXPECTED", expected)
+        .env("HOTLAP_CFI_SOURCE_DATA", &fixture.data)
+        .env("HOTLAP_CFI_SOURCE_EXPECTED", expected)
         .output()
         .expect("isolated byte/file routes");
     assert!(
@@ -303,7 +302,7 @@ fn check_cfi_source_byte_and_file_routes(name: &str, live_source: LiveCfiSource)
 fn check_cfi_source_perf_script(live_source: LiveCfiSource) {
     let fixture = cfi_source_fixture(live_source);
     for symbolizer in ["addr2line", "rust-addr2line"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_pyroclast"))
+        let output = Command::new(env!("CARGO_BIN_EXE_hotlap"))
             .args([
                 "plumbing",
                 "perf-script",
@@ -565,7 +564,7 @@ fn unwind_replacement_fixture(
         root.path().join("old-missing.elf").to_str().unwrap().into()
     };
     let id = "2222222222222222222222222222222222222222";
-    let cached = pyroclast::symbols::perf_build_id_elf_path_for_dso(
+    let cached = hotlap::symbols::perf_build_id_elf_path_for_dso(
         &home.join(".debug"),
         std::path::Path::new(&old),
         id,
@@ -700,9 +699,9 @@ fn unwind_replacement_expected_fold(fixture: &UnwindReplacementFixture) -> Strin
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn check_unwind_replacement_byte_file_matrix(name: &str, vdso: bool, changed_base: bool) {
-    if let Some(data) = std::env::var_os("PYROCLAST_UNWIND_REPLACEMENT_DATA") {
+    if let Some(data) = std::env::var_os("HOTLAP_UNWIND_REPLACEMENT_DATA") {
         let data = std::path::PathBuf::from(data);
-        let expected = std::env::var("PYROCLAST_UNWIND_REPLACEMENT_FOLDED").unwrap();
+        let expected = std::env::var("HOTLAP_UNWIND_REPLACEMENT_FOLDED").unwrap();
         let bytes = std::fs::read(&data).unwrap();
         assert_eq!(
             fold_perfdata_callchains_with_symbols(
@@ -715,7 +714,7 @@ fn check_unwind_replacement_byte_file_matrix(name: &str, vdso: bool, changed_bas
             "byte route"
         );
         assert_eq!(
-            pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+            hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                 &data,
                 FoldOptions::default(),
                 &CfiAddressResolver
@@ -736,9 +735,9 @@ fn check_unwind_replacement_byte_file_matrix(name: &str, vdso: bool, changed_bas
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name, "--nocapture"])
                 .env("HOME", &fixture.home)
-                .env("PYROCLAST_UNWIND_REPLACEMENT_DATA", &fixture.data)
+                .env("HOTLAP_UNWIND_REPLACEMENT_DATA", &fixture.data)
                 .env(
-                    "PYROCLAST_UNWIND_REPLACEMENT_FOLDED",
+                    "HOTLAP_UNWIND_REPLACEMENT_FOLDED",
                     unwind_replacement_expected_fold(&fixture),
                 )
                 .output()
@@ -763,7 +762,7 @@ fn check_unwind_replacement_perf_script_matrix(vdso: bool, changed_base: bool) {
         for valid in [false, true] {
             let fixture = unwind_replacement_fixture(vdso, changed_base, valid, form);
             for symbolizer in ["addr2line", "rust-addr2line"] {
-                let output = Command::new(env!("CARGO_BIN_EXE_pyroclast"))
+                let output = Command::new(env!("CARGO_BIN_EXE_hotlap"))
                     .args([
                         "plumbing",
                         "perf-script",
@@ -976,8 +975,8 @@ fn audit_regression_summary_uses_recording_architecture_for_register_ip() {
 
 #[test]
 fn file_summary_preserves_sample_timestamps_and_cpu() {
-    use pyroclast::perfdata::fold::summarize_perfdata_file;
-    use pyroclast::perfdata::samples::PERF_SAMPLE_CPU;
+    use hotlap::perfdata::fold::summarize_perfdata_file;
+    use hotlap::perfdata::samples::PERF_SAMPLE_CPU;
     let mut payload = Vec::new();
     payload.extend(0x1000_u64.to_le_bytes());
     payload.extend(11_u32.to_le_bytes());
@@ -1009,7 +1008,7 @@ fn file_summary_preserves_sample_timestamps_and_cpu() {
 
 #[test]
 fn audit_regression_summary_uses_the_event_default_period_when_payload_omits_it() {
-    use pyroclast::perfdata::fold::summarize_perfdata_file;
+    use hotlap::perfdata::fold::summarize_perfdata_file;
     for default_period in [0_u64, 37] {
         let mut attr = file_attr_bytes(
             PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_TIME | PERF_SAMPLE_CALLCHAIN,
@@ -1029,12 +1028,12 @@ fn audit_regression_summary_uses_the_event_default_period_when_payload_omits_it(
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), &bytes).unwrap();
         assert_eq!(summarize_perfdata_file(file.path()).unwrap(), memory);
-        let profile = pyroclast::summary::summarize_perf_summary(&memory, 1000, 10).unwrap();
+        let profile = hotlap::summary::summarize_perf_summary(&memory, 1000, 10).unwrap();
         assert_eq!(profile.weighted_samples, default_period);
         assert_eq!(profile.threads[0].weighted_samples, default_period);
         assert_eq!(profile.timeline.buckets[0].weighted_samples, default_period);
         assert_eq!(
-            pyroclast::perfdata::analysis::analyze_perfdata(&bytes, 10)
+            hotlap::perfdata::analysis::analyze_perfdata(&bytes, 10)
                 .unwrap()
                 .weighted_samples,
             default_period
@@ -1069,9 +1068,9 @@ fn bounded_file_profile_matches_retained_summary_for_unordered_and_untimed_sampl
         let bytes = perfdata_with_records_and_attrs([attr], records);
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), &bytes).unwrap();
-        let expected = pyroclast::summary::summarize_perfdata_profile(&bytes, 1000, 10).unwrap();
+        let expected = hotlap::summary::summarize_perfdata_profile(&bytes, 1000, 10).unwrap();
         assert_eq!(
-            pyroclast::summary::summarize_perfdata_profile_file(file.path(), 1000, 10).unwrap(),
+            hotlap::summary::summarize_perfdata_profile_file(file.path(), 1000, 10).unwrap(),
             expected
         );
         assert_eq!(expected.threads[0].comm, "renamed");
@@ -1142,10 +1141,10 @@ fn inline_die_name_without_linkage_is_demangled_like_native_perf_libdw() {
         .expect("fold native perf script");
     let native_folded = String::from_utf8(native_folded).expect("native folded UTF-8");
 
-    let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-        pyroclast::symbols::RustAddr2lineResolver::new(),
+    let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+        hotlap::symbols::RustAddr2lineResolver::new(),
     );
-    let actual = pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+    let actual = hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
         &input,
         FoldOptions {
             count_periods: false,
@@ -1153,7 +1152,7 @@ fn inline_die_name_without_linkage_is_demangled_like_native_perf_libdw() {
         },
         &resolver,
     )
-    .expect("fold Pyroclast perf fixture");
+    .expect("fold Hotlap perf fixture");
     assert_eq!(actual, native_folded);
 }
 
@@ -1247,14 +1246,11 @@ fn inline_die_name_without_linkage_perfdata(binary: &std::path::Path) -> Vec<u8>
 #[test]
 fn bounded_file_profile_storage_does_not_grow_with_repeated_samples() {
     use std::io::Write;
-    if let Some(path) = std::env::var_os("PYROCLAST_SUMMARY_MEMORY_FIXTURE") {
-        let summary = pyroclast::summary::summarize_perfdata_profile_file(
-            std::path::Path::new(&path),
-            1000,
-            10,
-        )
-        .unwrap();
-        let samples = std::env::var("PYROCLAST_SUMMARY_EXPECTED_SAMPLES")
+    if let Some(path) = std::env::var_os("HOTLAP_SUMMARY_MEMORY_FIXTURE") {
+        let summary =
+            hotlap::summary::summarize_perfdata_profile_file(std::path::Path::new(&path), 1000, 10)
+                .unwrap();
+        let samples = std::env::var("HOTLAP_SUMMARY_EXPECTED_SAMPLES")
             .unwrap()
             .parse::<usize>()
             .unwrap();
@@ -1305,8 +1301,8 @@ fn bounded_file_profile_storage_does_not_grow_with_repeated_samples() {
                 "bounded_file_profile_storage_does_not_grow_with_repeated_samples",
                 "--nocapture",
             ])
-            .env("PYROCLAST_SUMMARY_MEMORY_FIXTURE", file.path())
-            .env("PYROCLAST_SUMMARY_EXPECTED_SAMPLES", samples.to_string())
+            .env("HOTLAP_SUMMARY_MEMORY_FIXTURE", file.path())
+            .env("HOTLAP_SUMMARY_EXPECTED_SAMPLES", samples.to_string())
             .output()
             .unwrap();
         assert!(
@@ -1359,7 +1355,7 @@ fn audit_regression_summary_retains_metadata_without_callchain() {
         assert_eq!(sample.user_register_count, 1);
         assert!(sample.has_user_stack);
         assert_eq!(sample.user_stack_size, stack.len());
-        let analysis = pyroclast::perfdata::analysis::analyze_perfdata(&bytes, 10).unwrap();
+        let analysis = hotlap::perfdata::analysis::analyze_perfdata(&bytes, 10).unwrap();
         assert_eq!(analysis.user_register_samples, 1);
         assert_eq!(analysis.user_stack_samples, 1);
         assert_eq!(analysis.user_stack_bytes, stack.len());
@@ -1390,7 +1386,7 @@ fn audit_regression_summary_retains_metadata_without_callchain() {
 fn file_and_bytes_do_not_apply_future_stream_build_ids_to_earlier_samples() {
     // perf session.c:1649 dispatches stream HEADER_BUILD_ID when encountered;
     // header.c:5232/__event_process_build_id updates that DSO, not past samples.
-    use pyroclast::perfdata::fold::fold_perfdata_file_with_symbols;
+    use hotlap::perfdata::fold::fold_perfdata_file_with_symbols;
     let attr = file_attr_bytes(
         PERF_SAMPLE_IP | PERF_SAMPLE_TID | PERF_SAMPLE_CALLCHAIN,
         0,
@@ -1465,7 +1461,7 @@ fn file_and_bytes_ignore_build_id_records_with_invalid_cpu_mode_like_perf() {
     for file_route in [false, true] {
         let resolver = RecordingSymbolResolver::default();
         if file_route {
-            pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+            hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                 file.path(),
                 FoldOptions::default(),
                 &resolver,
@@ -1549,12 +1545,12 @@ fn loss_counters_wrap_independently_like_native_perf() {
             record_bytes(13, &1_u64.to_le_bytes()),
             record_bytes_with_misc(
                 13,
-                pyroclast::perfdata::records::PERF_RECORD_MISC_LOST_SAMPLES_BPF,
+                hotlap::perfdata::records::PERF_RECORD_MISC_LOST_SAMPLES_BPF,
                 &u64::MAX.to_le_bytes(),
             ),
             record_bytes_with_misc(
                 13,
-                pyroclast::perfdata::records::PERF_RECORD_MISC_LOST_SAMPLES_BPF,
+                hotlap::perfdata::records::PERF_RECORD_MISC_LOST_SAMPLES_BPF,
                 &1_u64.to_le_bytes(),
             ),
         ],
@@ -2606,8 +2602,8 @@ fn kernel_only_recorded_chain_uses_user_maps_and_current_cfi_row_like_native_per
             let (script, expected) = native_script_and_fold(&bytes);
             assert_eq!(script.contains("2 [unknown]"), has_caller, "{script}");
             assert!(!expected.is_empty());
-            let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-                pyroclast::symbols::RustAddr2lineResolver::new(),
+            let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+                hotlap::symbols::RustAddr2lineResolver::new(),
             );
             let options = FoldOptions {
                 inline: true,
@@ -2619,7 +2615,7 @@ fn kernel_only_recorded_chain_uses_user_maps_and_current_cfi_row_like_native_per
                 "ip={ip:x}"
             );
             assert_eq!(
-                pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+                hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                     file.path(),
                     options,
                     &resolver
@@ -2829,8 +2825,8 @@ fn attached_aarch64_unmapped_pc_keeps_lr_caller_like_native_perf_libdw() {
     assert!(script.contains("20000 [unknown]"), "{script}");
     assert!(script.contains("2ffff [unknown]"), "{script}");
     assert!(!expected.is_empty());
-    let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-        pyroclast::symbols::RustAddr2lineResolver::new(),
+    let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+        hotlap::symbols::RustAddr2lineResolver::new(),
     );
     assert_eq!(
         fold_perfdata_callchains_with_symbols(&bytes, FoldOptions::default(), &resolver).unwrap(),
@@ -2840,7 +2836,7 @@ fn attached_aarch64_unmapped_pc_keeps_lr_caller_like_native_perf_libdw() {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), bytes).unwrap();
     assert_eq!(
-        pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+        hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
             file.path(),
             FoldOptions::default(),
             &resolver
@@ -2934,8 +2930,8 @@ fn aarch64_cfi_pc_does_not_define_register_32_like_native_perf_libdw() {
         1,
         "{script}"
     );
-    let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-        pyroclast::symbols::RustAddr2lineResolver::new(),
+    let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+        hotlap::symbols::RustAddr2lineResolver::new(),
     );
     assert_eq!(
         fold_perfdata_callchains_with_symbols(&bytes, FoldOptions::default(), &resolver).unwrap(),
@@ -2945,7 +2941,7 @@ fn aarch64_cfi_pc_does_not_define_register_32_like_native_perf_libdw() {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), bytes).unwrap();
     assert_eq!(
-        pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+        hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
             file.path(),
             FoldOptions::default(),
             &resolver,
@@ -2995,8 +2991,8 @@ fn assert_aarch64_cfi_return_address_like_native(rule: &[u8], recovered: Option<
         recovered == Some(0x30000),
         "{script}"
     );
-    let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-        pyroclast::symbols::RustAddr2lineResolver::new(),
+    let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+        hotlap::symbols::RustAddr2lineResolver::new(),
     );
     assert_eq!(
         fold_perfdata_callchains_with_symbols(&bytes, FoldOptions::default(), &resolver).unwrap(),
@@ -3006,7 +3002,7 @@ fn assert_aarch64_cfi_return_address_like_native(rule: &[u8], recovered: Option<
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), bytes).unwrap();
     assert_eq!(
-        pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+        hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
             file.path(),
             FoldOptions::default(),
             &resolver,
@@ -3548,7 +3544,7 @@ fn zero_unwind_entries_are_suppressed_without_stopping_like_native_perf_libdw() 
         );
         let object_root = fixture.path.parent().unwrap();
         let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
-            pyroclast::symbols::RustAddr2lineResolver::new(),
+            hotlap::symbols::RustAddr2lineResolver::new(),
             file.path(),
             object_root,
             [],
@@ -3561,7 +3557,7 @@ fn zero_unwind_entries_are_suppressed_without_stopping_like_native_perf_libdw() 
             "symbolized byte replay: {script}"
         );
         assert_eq!(
-            pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+            hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                 file.path(),
                 FoldOptions::default(),
                 &resolver,
@@ -3569,7 +3565,7 @@ fn zero_unwind_entries_are_suppressed_without_stopping_like_native_perf_libdw() 
             .unwrap(),
             expected
         );
-        let output = Command::new(env!("CARGO_BIN_EXE_pyroclast"))
+        let output = Command::new(env!("CARGO_BIN_EXE_hotlap"))
             .args([
                 "plumbing",
                 "perf-script",
@@ -4010,15 +4006,15 @@ fn assert_native_x86_arch_fallback_return(
     return_pc: u64,
     expected_ips: &[u64],
 ) {
+    use hotlap::symbols::{SelectedObjectResolver, SymbolizerKind};
     use inferno::collapse::Collapse as _;
-    use pyroclast::symbols::{SelectedObjectResolver, SymbolizerKind};
     let (fixture, bytes) = x86_arch_fallback_after_unmapped_caller(bp, return_pc);
     let root = fixture.path.parent().unwrap();
     let data = root.join("fallback.perf.data");
     std::fs::write(&data, &bytes).unwrap();
     let config = root.join("perfconfig");
     std::fs::write(&config, "[addr2line]\nstyle = libdw\n").unwrap();
-    let mut unwinder = pyroclast::perfdata::unwind::FramehopUnwinder::new();
+    let mut unwinder = hotlap::perfdata::unwind::FramehopUnwinder::new();
     assert!(
         unwinder
             .add_object_mapping(&fixture.path, 0x10000, 0x10000, 0)
@@ -4068,7 +4064,7 @@ fn assert_native_x86_arch_fallback_return(
         eprintln!("native {name}, inline={inline}:\n{script}FOLDED:\n{folded}");
         oracles.push((inline, folded));
     }
-    let runner = pyroclast::process::RealCommandRunner::default();
+    let runner = hotlap::process::RealCommandRunner::default();
     let mut failures = Vec::new();
     for symbolizer in [SymbolizerKind::RustAddr2line, SymbolizerKind::Addr2line] {
         for (inline, expected) in &oracles {
@@ -4085,7 +4081,7 @@ fn assert_native_x86_arch_fallback_return(
             };
             for file_route in [false, true] {
                 let actual = if file_route {
-                    pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+                    hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                         &data, options, &resolver,
                     )
                 } else {
@@ -4241,8 +4237,8 @@ fn assert_high_dwarf_caller_symbol_routes(
     native_script: &str,
     native_folded: &str,
 ) {
-    use pyroclast::symbols::{SelectedObjectResolver, SymbolizerKind};
-    let runner = pyroclast::process::RealCommandRunner::default();
+    use hotlap::symbols::{SelectedObjectResolver, SymbolizerKind};
+    let runner = hotlap::process::RealCommandRunner::default();
     let root = data.parent().unwrap();
     for (symbolizer, name) in [
         (SymbolizerKind::RustAddr2line, "rust-addr2line"),
@@ -4266,13 +4262,11 @@ fn assert_high_dwarf_caller_symbol_routes(
                 "{symbolizer:?}, inline={inline}: {native_script}"
             );
             assert_eq!(
-                pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
-                    data, options, &resolver
-                )
-                .unwrap(),
+                hotlap::perfdata::fold::fold_perfdata_file_with_symbols(data, options, &resolver)
+                    .unwrap(),
                 native_folded
             );
-            let output = Command::new(env!("CARGO_BIN_EXE_pyroclast"))
+            let output = Command::new(env!("CARGO_BIN_EXE_hotlap"))
                 .args([
                     "plumbing",
                     "perf-script",
@@ -5085,7 +5079,7 @@ fn disabled_deferral_retains_cookie_without_tid_sample_id_like_perf_script() {
             0,
         )],
         [
-            record_bytes(3, &comm_payload(11, 11, "pyroclast")),
+            record_bytes(3, &comm_payload(11, 11, "hotlap")),
             record_bytes(
                 9,
                 &sample_payload(
@@ -5117,7 +5111,7 @@ fn disabled_deferral_does_not_merge_even_with_matching_tid_sample_id_like_perf_s
             1 << 18,
         )],
         [
-            record_bytes(3, &comm_payload(11, 11, "pyroclast")),
+            record_bytes(3, &comm_payload(11, 11, "hotlap")),
             record_bytes(
                 9,
                 &sample_payload(
@@ -5149,7 +5143,7 @@ fn disabled_deferral_retains_cookie_when_a_different_tid_record_arrives_like_per
             1 << 18,
         )],
         [
-            record_bytes(3, &comm_payload(11, 11, "pyroclast")),
+            record_bytes(3, &comm_payload(11, 11, "hotlap")),
             record_bytes(
                 9,
                 &sample_payload(
@@ -5179,7 +5173,7 @@ fn disabled_deferral_retains_cookie_when_a_different_cookie_record_arrives_like_
             0,
         )],
         [
-            record_bytes(3, &comm_payload(11, 11, "pyroclast")),
+            record_bytes(3, &comm_payload(11, 11, "hotlap")),
             record_bytes(
                 9,
                 &sample_payload(
@@ -5245,7 +5239,7 @@ fn prefixes_folded_stacks_with_sample_tid_comm_like_perf_script() {
             0,
         )],
         [
-            record_bytes(3, &comm_payload(11, 11, "pyroclast")),
+            record_bytes(3, &comm_payload(11, 11, "hotlap")),
             record_bytes(
                 3,
                 &comm_payload_with_sample_id_time(11, 12, "perf-exec", 10),
@@ -5256,7 +5250,7 @@ fn prefixes_folded_stacks_with_sample_tid_comm_like_perf_script() {
 
     let folded = fold_perfdata_callchains(&bytes).expect("folded");
 
-    assert_eq!(folded, "pyroclast;[unknown] 1\n");
+    assert_eq!(folded, "hotlap;[unknown] 1\n");
 }
 
 #[test]
@@ -5270,7 +5264,7 @@ fn uses_comm_name_from_sample_time_like_perf_script() {
         [
             record_bytes(3, &comm_payload(11, 11, "perf-exec")),
             record_bytes(9, &sample_payload(0x1000, 11, 12, [0x2000])),
-            record_bytes(3, &comm_payload(11, 11, "pyroclast")),
+            record_bytes(3, &comm_payload(11, 11, "hotlap")),
             record_bytes(9, &sample_payload(0x1000, 11, 12, [0x3000])),
         ],
     );
@@ -5296,7 +5290,7 @@ fn thread_comm_takes_precedence_over_process_exec_comm_like_perf_script() {
             record_bytes_with_misc(
                 3,
                 PERF_RECORD_MISC_COMM_EXEC,
-                &comm_payload(11, 11, "pyroclast"),
+                &comm_payload(11, 11, "hotlap"),
             ),
             record_bytes(9, &sample_payload(0x1000, 11, 12, [0x2000])),
         ],
@@ -5319,7 +5313,7 @@ fn process_exec_comm_is_fallback_when_sample_thread_has_no_comm() {
             record_bytes_with_misc(
                 3,
                 PERF_RECORD_MISC_COMM_EXEC,
-                &comm_payload(11, 11, "pyroclast"),
+                &comm_payload(11, 11, "hotlap"),
             ),
             record_bytes(9, &sample_payload(0x1000, 11, 12, [0x2000])),
         ],
@@ -5380,7 +5374,7 @@ fn applies_comm_records_by_perf_timestamp_like_perf_script() {
             record_bytes_with_misc(
                 3,
                 PERF_RECORD_MISC_COMM_EXEC,
-                &comm_payload_with_sample_id_time(11, 11, "pyroclast", 20),
+                &comm_payload_with_sample_id_time(11, 11, "hotlap", 20),
             ),
         ],
     );
@@ -5744,8 +5738,8 @@ fn write_native_cached_kallsyms_queries_fixture(
 ) -> (tempfile::TempDir, Vec<u8>) {
     let (root, original) =
         write_native_ordered_module_kallsyms_fixture(rows, queries, false, ["[a]", "[b]"]);
-    let header = pyroclast::perfdata::header::parse_header(&original).unwrap();
-    let records = pyroclast::perfdata::records::iter_records(&original, header)
+    let header = hotlap::perfdata::header::parse_header(&original).unwrap();
+    let records = hotlap::perfdata::records::iter_records(&original, header)
         .unwrap()
         .into_iter()
         .map(|record| {
@@ -5874,7 +5868,7 @@ fn write_native_cached_kernel_elf_fixture(
                 && symbol.address() == 0xffff_ffff_8100_0010)
     );
     let elf =
-        pyroclast::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &"a5".repeat(20));
+        hotlap::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &"a5".repeat(20));
     std::fs::create_dir_all(elf.parent().unwrap()).unwrap();
     std::fs::write(&elf, bytes).unwrap();
     // perf v7.2.9 symbol.c:2665-2672 redirects the cache under --symfs.
@@ -5892,16 +5886,16 @@ fn rewrite_native_cached_kernel_elf_fixture_mapping(
     zero_reference: bool,
     sample_offset: u64,
 ) -> Vec<u8> {
-    let header = pyroclast::perfdata::header::parse_header(original).unwrap();
+    let header = hotlap::perfdata::header::parse_header(original).unwrap();
     let mut saw_kernel_mapping = false;
-    let records = pyroclast::perfdata::records::iter_records(original, header)
+    let records = hotlap::perfdata::records::iter_records(original, header)
         .unwrap()
         .into_iter()
         .map(|record| {
             let payload = if record.header.record_type
-                == pyroclast::perfdata::records::PERF_RECORD_MMAP
+                == hotlap::perfdata::records::PERF_RECORD_MMAP
                 && matches!(
-                    pyroclast::perfdata::records::parse_mmap_record(record.payload),
+                    hotlap::perfdata::records::parse_mmap_record(record.payload),
                     Ok(ref mmap) if mmap.path == "[kernel.kallsyms]_stext"
                 ) {
                 assert!(!saw_kernel_mapping, "duplicate kernel reference mapping");
@@ -5953,24 +5947,24 @@ fn rewrite_native_cached_kernel_elf_recorded_reference(
     original: &[u8],
     recorded_reference: u64,
 ) {
-    let header = pyroclast::perfdata::header::parse_header(original).unwrap();
+    let header = hotlap::perfdata::header::parse_header(original).unwrap();
     let mut bytes = original.to_vec();
-    let mapping = pyroclast::perfdata::records::iter_records(original, header)
+    let mapping = hotlap::perfdata::records::iter_records(original, header)
         .unwrap()
         .into_iter()
         .find(|record| {
-            record.header.record_type == pyroclast::perfdata::records::PERF_RECORD_MMAP
+            record.header.record_type == hotlap::perfdata::records::PERF_RECORD_MMAP
                 && matches!(
-                    pyroclast::perfdata::records::parse_mmap_record(record.payload),
+                    hotlap::perfdata::records::parse_mmap_record(record.payload),
                     Ok(ref mmap) if mmap.path == "[kernel.kallsyms]_stext"
                 )
         })
         .expect("kernel reference mapping");
-    let parsed = pyroclast::perfdata::records::parse_mmap_record(mapping.payload).unwrap();
+    let parsed = hotlap::perfdata::records::parse_mmap_record(mapping.payload).unwrap();
     assert_eq!(parsed.start, 0xffff_ffff_8100_0000);
     put_u64(&mut bytes, mapping.offset + 8 + 24, recorded_reference);
     assert_eq!(
-        pyroclast::perfdata::records::parse_mmap_record(
+        hotlap::perfdata::records::parse_mmap_record(
             &bytes[mapping.offset + 8..mapping.offset + usize::from(mapping.header.size)]
         )
         .unwrap()
@@ -6311,8 +6305,8 @@ fn query_native_automatic_kernel_cache(root: &std::path::Path) -> (String, Strin
 
 #[cfg(target_os = "linux")]
 fn assert_automatic_kernel_routes(root: &std::path::Path, bytes: &[u8], native: &[u8]) {
-    use pyroclast::symbols::{SelectedObjectResolver, SymbolizerKind};
-    let runner = pyroclast::process::RealCommandRunner::default();
+    use hotlap::symbols::{SelectedObjectResolver, SymbolizerKind};
+    let runner = hotlap::process::RealCommandRunner::default();
     let input = root.join("perf.data");
     let missing = root.join("missing-system-source");
     let mut actual = Vec::new();
@@ -6321,7 +6315,7 @@ fn assert_automatic_kernel_routes(root: &std::path::Path, bytes: &[u8], native: 
             for file_route in [false, true] {
                 for eager_cache in [false, true] {
                     let resolver = if eager_cache {
-                        pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
+                        hotlap::symbols::PerfSymbolResolver::from_object_resolver(
                             SelectedObjectResolver::new(&runner, symbolizer),
                         )
                         .with_perfdata_kernel_cache(bytes, &root.join(".debug"))
@@ -6341,7 +6335,7 @@ fn assert_automatic_kernel_routes(root: &std::path::Path, bytes: &[u8], native: 
                         count_periods: true,
                     };
                     let folded = if file_route {
-                        pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+                        hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                             &input, options, &resolver,
                         )
                     } else {
@@ -6441,7 +6435,7 @@ fn matching_dynsym_only_module_elf_is_rejected_like_native_perf() {
         write!(hex, "{byte:02x}").unwrap();
         hex
     });
-    let cache = pyroclast::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &hex);
+    let cache = hotlap::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &hex);
     let strip = Command::new("objcopy")
         .arg("--strip-all")
         .arg(&cache)
@@ -6656,7 +6650,7 @@ fn automatic_kernel_elf_filters_local_marker_before_base_tree_like_native_perf()
 
 #[cfg(target_os = "linux")]
 fn native_local_marker_artifact_root() -> std::path::PathBuf {
-    std::env::var_os("PYROCLAST_NATIVE_TEST_ARTIFACT_DIR").map_or_else(
+    std::env::var_os("HOTLAP_NATIVE_TEST_ARTIFACT_DIR").map_or_else(
         || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/native-perf-local-marker"),
         std::path::PathBuf::from,
     )
@@ -6957,8 +6951,8 @@ fn automatic_kernel_elf_ignored_text_labels_preserve_native_core_map() {
 #[test]
 fn automatic_selected_kernel_elf_gap_is_not_refilled_from_cached_kallsyms() {
     let (root, original, _) = write_native_cached_kernel_elf_fixture(Some(&[0xa5; 20]), true);
-    let header = pyroclast::perfdata::header::parse_header(&original).unwrap();
-    let mut records = pyroclast::perfdata::records::iter_records(&original, header)
+    let header = hotlap::perfdata::header::parse_header(&original).unwrap();
+    let mut records = hotlap::perfdata::records::iter_records(&original, header)
         .unwrap()
         .into_iter()
         .map(|record| {
@@ -7019,16 +7013,16 @@ fn explicit_kallsyms_still_precedes_matching_kernel_elf_like_native_perf() {
     assert!(script.contains("cached_kernel_entry+0x0 ("), "{script}");
     assert_eq!(native, b"worker;cached_kernel_entry 1\n");
     // Explicit selection is a separate builder path, not automatic discovery.
-    let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-        pyroclast::symbols::RustAddr2lineResolver::new(),
+    let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+        hotlap::symbols::RustAddr2lineResolver::new(),
     )
     .with_kallsyms(
-        pyroclast::symbols::Kallsyms::parse(
+        hotlap::symbols::Kallsyms::parse(
             &std::fs::read_to_string(root.path().join("kallsyms")).unwrap(),
         )
         .unwrap(),
     )
-    .with_kernel_elf(pyroclast::symbols::perf_build_id_elf_path(
+    .with_kernel_elf(hotlap::symbols::perf_build_id_elf_path(
         &root.path().join(".debug"),
         &"a5".repeat(20),
     ));
@@ -7081,15 +7075,15 @@ fn assert_native_kernel_elf_id_rejected(id: Option<&[u8]>) {
 
 #[cfg(target_os = "linux")]
 fn assert_kernel_cache_scalar_without_request_id(root: &std::path::Path, bytes: &[u8]) {
-    use pyroclast::symbols::{SelectedObjectResolver, SymbolizerKind};
-    let runner = pyroclast::process::RealCommandRunner::default();
+    use hotlap::symbols::{SelectedObjectResolver, SymbolizerKind};
+    let runner = hotlap::process::RealCommandRunner::default();
     let missing = root.join("missing-system-source");
     let maps = summarize_perfdata(bytes).unwrap().mmap_table;
     let request = SymbolRequest {
         path: "[kernel.kallsyms]".into(),
         relative_address: 0xffff_ffff_8100_0010,
         addr2line_address: None,
-        symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+        symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
         kernel_module_address: None,
         kernel_mapping_range: None,
         build_id: None,
@@ -7202,9 +7196,9 @@ fn assert_cached_kallsyms_routes_with_live_source(
     old_layout: bool,
     live: &std::path::Path,
 ) {
-    use pyroclast::symbols::{PerfSymbolResolver, SelectedObjectResolver, SymbolizerKind};
+    use hotlap::symbols::{PerfSymbolResolver, SelectedObjectResolver, SymbolizerKind};
 
-    let runner = pyroclast::process::RealCommandRunner::default();
+    let runner = hotlap::process::RealCommandRunner::default();
     let input = root.path().join("perf.data");
     let missing = root.path().join("missing-system-source");
     for eager in [false, true] {
@@ -7232,7 +7226,7 @@ fn assert_cached_kallsyms_routes_with_live_source(
                         count_periods: true,
                     };
                     let actual = if file_input {
-                        pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+                        hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                             &input, options, &resolver,
                         )
                     } else {
@@ -7425,8 +7419,8 @@ fn assert_native_first_event_cursor(ips: [u64; 2], interleave: bool, rejected_el
         install_and_guard_rejected_kernel_elf(root.path());
     }
     let summary = summarize_perfdata(&bytes).unwrap();
-    let header = pyroclast::perfdata::header::parse_header(&bytes).unwrap();
-    let attrs = pyroclast::perfdata::attrs::parse_file_attrs(&bytes, header).unwrap();
+    let header = hotlap::perfdata::header::parse_header(&bytes).unwrap();
+    let attrs = hotlap::perfdata::attrs::parse_file_attrs(&bytes, header).unwrap();
     assert_eq!(attrs.len(), 1);
     assert_eq!(attrs[0].sample_type, sample_type);
     assert_eq!(attrs[0].sample_type & PERF_SAMPLE_CALLCHAIN, 0);
@@ -7473,7 +7467,7 @@ fn assert_native_first_event_cursor(ips: [u64; 2], interleave: bool, rejected_el
 #[cfg(target_os = "linux")]
 fn install_and_guard_rejected_kernel_elf(root: &std::path::Path) {
     let (_elf_root, _, elf) = write_native_cached_kernel_elf_fixture(Some(&[0x5a; 20]), true);
-    let target = pyroclast::symbols::perf_build_id_elf_path(&root.join(".debug"), &"a5".repeat(20));
+    let target = hotlap::symbols::perf_build_id_elf_path(&root.join(".debug"), &"a5".repeat(20));
     std::fs::create_dir_all(target.parent().unwrap()).unwrap();
     std::fs::copy(&elf, &target).unwrap();
     std::os::unix::fs::symlink(root.join(".debug"), root.join("symfs/.debug")).unwrap();
@@ -7493,8 +7487,8 @@ fn install_and_guard_rejected_kernel_elf(root: &std::path::Path) {
 
 #[cfg(target_os = "linux")]
 fn assert_first_event_cursor_routes(root: &tempfile::TempDir, bytes: &[u8], native: &[u8]) {
-    use pyroclast::symbols::{PerfSymbolResolver, SelectedObjectResolver, SymbolizerKind};
-    let runner = pyroclast::process::RealCommandRunner::default();
+    use hotlap::symbols::{PerfSymbolResolver, SelectedObjectResolver, SymbolizerKind};
+    let runner = hotlap::process::RealCommandRunner::default();
     let missing = root.path().join("missing-system-source");
     let input = root.path().join("perf.data");
     let mut actual = Vec::new();
@@ -7527,7 +7521,7 @@ fn assert_first_event_cursor_routes(root: &tempfile::TempDir, bytes: &[u8], nati
                         count_periods: true,
                     };
                     let folded = if file {
-                        pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+                        hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                             &input, options, &resolver,
                         )
                     } else {
@@ -7685,7 +7679,7 @@ fn assert_native_live_source_competition(zero_cache: bool) {
     assert_ne!(std::fs::canonicalize(&path).unwrap(), cache_path);
     assert!(!root.path().join("kcore").exists());
     assert!(
-        !pyroclast::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &"a5".repeat(20))
+        !hotlap::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &"a5".repeat(20))
             .exists()
     );
     let (script, stderr, native) = query_native_module_kallsyms(root.path(), &[]);
@@ -7801,14 +7795,14 @@ fn assert_native_split_kallsyms_fixture(root: &std::path::Path, bytes: &[u8], ro
             .next()
             .is_none()
     );
-    let header = pyroclast::perfdata::header::parse_header(bytes).unwrap();
-    let maps = pyroclast::perfdata::records::iter_records(bytes, header)
+    let header = hotlap::perfdata::header::parse_header(bytes).unwrap();
+    let maps = hotlap::perfdata::records::iter_records(bytes, header)
         .unwrap()
         .into_iter()
         .filter(|record| record.header.record_type == 1)
         .map(|record| {
             assert_eq!(record.header.misc, PERF_RECORD_MISC_CPUMODE_KERNEL);
-            let map = pyroclast::perfdata::records::parse_mmap_record(record.payload).unwrap();
+            let map = hotlap::perfdata::records::parse_mmap_record(record.payload).unwrap();
             (map.start, map.len, map.pgoff, map.path)
         })
         .collect::<Vec<_>>();
@@ -8160,8 +8154,8 @@ fn assert_module_symbol_routes_match_native(
     script: &str,
     native: &[u8],
 ) {
-    use pyroclast::symbols::{SelectedObjectResolver, SymbolizerKind};
-    let runner = pyroclast::process::RealCommandRunner::default();
+    use hotlap::symbols::{SelectedObjectResolver, SymbolizerKind};
+    let runner = hotlap::process::RealCommandRunner::default();
     let input = root.join("perf.data");
     for symbolizer in [SymbolizerKind::RustAddr2line, SymbolizerKind::Addr2line] {
         for inline in [false, true] {
@@ -8179,7 +8173,7 @@ fn assert_module_symbol_routes_match_native(
                     count_periods: true,
                 };
                 let actual = if file_route {
-                    pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+                    hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                         &input, options, &resolver,
                     )
                 } else {
@@ -8210,7 +8204,7 @@ fn assert_native_module_kallsyms_queries_parity(
         ["[a]", "[b]"],
     );
     let (script, stderr, native) = query_native_module_kallsyms(root.path(), expected_ends);
-    // Establish the native result independently before checking Pyroclast.
+    // Establish the native result independently before checking Hotlap.
     if let Some(expected) = expected_native {
         assert_eq!(
             native,
@@ -8271,11 +8265,11 @@ fn assert_native_module_kallsyms_queries_parity(
 #[cfg(target_os = "linux")]
 fn resolved_kernel_dso<'a>(
     resolver: &impl SymbolResolver,
-    mapping: &pyroclast::perfdata::mappings::ResolvedMappingRef<'a>,
+    mapping: &hotlap::perfdata::mappings::ResolvedMappingRef<'a>,
 ) -> &'a str {
     let request = SymbolRequest {
         addr2line_address: None,
-        symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+        symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
         kernel_module_address: None,
         path: mapping.path.into(),
         relative_address: mapping.relative_address,
@@ -8288,7 +8282,7 @@ fn resolved_kernel_dso<'a>(
         .resolve_frame_batch_with_metadata(&[request])
         .unwrap()[0]
         .kernel_dso
-        == pyroclast::symbols::SymbolDsoName::KernelKallsyms
+        == hotlap::symbols::SymbolDsoName::KernelKallsyms
     {
         "[kernel.kallsyms]"
     } else {
@@ -8440,7 +8434,7 @@ fn native_ordinary_kallsyms_relocation_moves_resolution_and_both_map_boundaries(
             assert!(mapping.build_id.is_none());
             let request = SymbolRequest {
                 addr2line_address: None,
-                symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+                symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
                 path: mapping.path.into(),
                 relative_address: mapping.relative_address,
                 kernel_module_address: None,
@@ -8455,7 +8449,7 @@ fn native_ordinary_kallsyms_relocation_moves_resolution_and_both_map_boundaries(
                     .unwrap();
                 assert_eq!(frames[0].frames.first().map(String::as_str), expected);
                 assert_eq!(
-                    frames[0].kernel_dso == pyroclast::symbols::SymbolDsoName::Unmapped,
+                    frames[0].kernel_dso == hotlap::symbols::SymbolDsoName::Unmapped,
                     expected.is_none()
                 );
             } else {
@@ -8587,7 +8581,7 @@ fn native_kcore_replaces_module_dso_names_only_when_recorded_addresses_match() {
     );
     let request = SymbolRequest {
         addr2line_address: None,
-        symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+        symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
         kernel_module_address: None,
         path: "[a]".into(),
         relative_address: MODULE_IP,
@@ -8661,7 +8655,7 @@ fn native_kcore_replaces_module_dso_names_only_when_recorded_addresses_match() {
 
 #[cfg(target_os = "linux")]
 fn assert_later_kernel_map_does_not_change_kcore_load(path: &str, misc: u16, pgoff: u64) {
-    use pyroclast::symbols::{SelectedObjectResolver, SymbolizerKind};
+    use hotlap::symbols::{SelectedObjectResolver, SymbolizerKind};
     // symbol.c:validate_kcore_addresses validates the delivered machine maps,
     // not future records. dso__load caches that first kernel load.
     let (root, mut bytes) = write_native_kcore_fixture("[a]");
@@ -8670,7 +8664,7 @@ fn assert_later_kernel_map_does_not_change_kcore_load(path: &str, misc: u16, pgo
         .mmap_table
         .resolve_ref(11, 0xffff_ffff_c100_0010)
         .unwrap();
-    let header = pyroclast::perfdata::header::parse_header(&bytes).unwrap();
+    let header = hotlap::perfdata::header::parse_header(&bytes).unwrap();
     assert_eq!(
         header.data_offset + header.data_size,
         u64::try_from(bytes.len()).unwrap()
@@ -8696,7 +8690,7 @@ fn assert_later_kernel_map_does_not_change_kcore_load(path: &str, misc: u16, pgo
         script.contains("first+0x10 ([kernel.kallsyms])"),
         "{script}"
     );
-    let runner = pyroclast::process::RealCommandRunner::default();
+    let runner = hotlap::process::RealCommandRunner::default();
     for symbolizer in [SymbolizerKind::RustAddr2line, SymbolizerKind::Addr2line] {
         for inline in [false, true] {
             for file_route in [false, true] {
@@ -8713,7 +8707,7 @@ fn assert_later_kernel_map_does_not_change_kcore_load(path: &str, misc: u16, pgo
                     count_periods: true,
                 };
                 let actual = if file_route {
-                    pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+                    hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                         &root.path().join("perf.data"),
                         options,
                         &resolver,
@@ -8813,8 +8807,8 @@ fn kcore_failed_first_load_is_not_retried_after_source_files_change() {
 #[cfg(target_os = "linux")]
 #[test]
 fn native_kcore_accepts_matching_absolute_and_compressed_module_addresses() {
-    use pyroclast::symbols::{SelectedObjectResolver, SymbolizerKind};
-    let runner = pyroclast::process::RealCommandRunner::default();
+    use hotlap::symbols::{SelectedObjectResolver, SymbolizerKind};
+    let runner = hotlap::process::RealCommandRunner::default();
     for module_path in [
         "/lib/modules/a.ko",
         "/lib/modules/a.ko.gz",
@@ -8855,9 +8849,7 @@ fn native_kcore_accepts_matching_absolute_and_compressed_module_addresses() {
                 count_periods: true,
             };
             let actual = if file_route {
-                pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
-                    &input, options, &resolver,
-                )
+                hotlap::perfdata::fold::fold_perfdata_file_with_symbols(&input, options, &resolver)
             } else {
                 fold_perfdata_callchains_with_symbols(&bytes, options, &resolver)
             }
@@ -8874,8 +8866,8 @@ fn native_kcore_accepts_matching_absolute_and_compressed_module_addresses() {
 #[cfg(target_os = "linux")]
 #[test]
 fn absolute_module_kallsyms_fallback_matches_native_with_missing_or_rejected_kcore() {
-    use pyroclast::symbols::{SelectedObjectResolver, SymbolizerKind};
-    let runner = pyroclast::process::RealCommandRunner::default();
+    use hotlap::symbols::{SelectedObjectResolver, SymbolizerKind};
+    let runner = hotlap::process::RealCommandRunner::default();
     for (module_path, missing) in [
         ("/lib/modules/a.ko", true),
         ("/lib/modules/a.ko.gz", true),
@@ -8917,9 +8909,7 @@ fn absolute_module_kallsyms_fallback_matches_native_with_missing_or_rejected_kco
                 count_periods: true,
             };
             let actual = if file_route {
-                pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
-                    &input, options, &resolver,
-                )
+                hotlap::perfdata::fold::fold_perfdata_file_with_symbols(&input, options, &resolver)
             } else {
                 fold_perfdata_callchains_with_symbols(&bytes, options, &resolver)
             }
@@ -8967,10 +8957,10 @@ fn selected_kallsyms_source_does_not_mix_live_module_rows_like_native_perf() {
     assert!(script.contains("[unknown] ([a])"), "{script}\n{stderr}");
     assert_eq!(native, b"worker;[[a]] 1\nworker;_stext 1\n");
 
-    let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-        pyroclast::symbols::RustAddr2lineResolver::new(),
+    let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+        hotlap::symbols::RustAddr2lineResolver::new(),
     )
-    .with_kallsyms(pyroclast::symbols::Kallsyms::parse(selected).unwrap())
+    .with_kallsyms(hotlap::symbols::Kallsyms::parse(selected).unwrap())
     .with_system_kallsyms_from_path(&live);
     let actual = fold_perfdata_callchains_with_symbols(
         &bytes,
@@ -9077,8 +9067,8 @@ fn assert_module_object_bare_queries(
     module: &std::path::Path,
     ips: &[u64],
 ) {
-    let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-        pyroclast::symbols::RustAddr2lineResolver::new(),
+    let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+        hotlap::symbols::RustAddr2lineResolver::new(),
     )
     .with_system_kallsyms_from_path(&root.join("kallsyms"));
     for &ip in ips {
@@ -9098,7 +9088,7 @@ fn assert_module_object_bare_queries(
             kernel_mapping_range: is_module
                 .then_some((0xffff_ffff_c100_0000, 0xffff_ffff_c100_4000)),
             addr2line_address: None,
-            symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+            symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
             build_id: None,
             file_identity: None,
             kernel_relocation: None,
@@ -9171,8 +9161,8 @@ fn write_native_module_miss_refresh_fixture() -> (tempfile::TempDir, Vec<u8>) {
             (MODULE + 0x1_0000, 0x4000, 0, "[b]"),
         ],
     );
-    let header = pyroclast::perfdata::header::parse_header(&original).unwrap();
-    let mut records = pyroclast::perfdata::records::iter_records(&original, header)
+    let header = hotlap::perfdata::header::parse_header(&original).unwrap();
+    let mut records = hotlap::perfdata::records::iter_records(&original, header)
         .unwrap()
         .into_iter()
         .map(|record| {
@@ -9314,11 +9304,11 @@ fn native_module_miss_refresh_fold(root: &std::path::Path, inline: bool) -> Vec<
 #[cfg(target_os = "linux")]
 #[test]
 fn native_module_misses_before_core_load_refresh_in_the_next_sample() {
-    use pyroclast::symbols::{SelectedObjectResolver, SymbolizerKind};
+    use hotlap::symbols::{SelectedObjectResolver, SymbolizerKind};
 
     let (root, bytes) = write_native_module_miss_refresh_fixture();
     let native = [false, true].map(|inline| native_module_miss_refresh_fold(root.path(), inline));
-    let runner = pyroclast::process::RealCommandRunner::default();
+    let runner = hotlap::process::RealCommandRunner::default();
     let input = root.path().join("perf.data");
     let mut actual = Vec::new();
     let mut expected = Vec::new();
@@ -9338,7 +9328,7 @@ fn native_module_misses_before_core_load_refresh_in_the_next_sample() {
                     count_periods: true,
                 };
                 let result = if file_route {
-                    pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+                    hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                         &input, options, &resolver,
                     )
                 } else {
@@ -9674,7 +9664,7 @@ fn write_cached_kernel_module_elf(
         write!(hex, "{byte:02x}").unwrap();
         hex
     });
-    let cache = pyroclast::symbols::perf_build_id_elf_path(&root.join(".debug"), &hex);
+    let cache = hotlap::symbols::perf_build_id_elf_path(&root.join(".debug"), &hex);
     std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
     std::fs::write(cache, &elf_bytes).unwrap();
     id.to_vec()
@@ -9736,7 +9726,7 @@ fn write_native_module_object_queries(
             write!(hex, "{byte:02x}").unwrap();
             hex
         });
-        std::fs::remove_file(pyroclast::symbols::perf_build_id_elf_path(
+        std::fs::remove_file(hotlap::symbols::perf_build_id_elf_path(
             &root.path().join(".debug"),
             &hex,
         ))
@@ -9814,7 +9804,7 @@ fn write_native_module_object_queries(
 #[test]
 fn native_kcore_preserves_cached_module_objects_until_core_replacement() {
     struct CountedObjectResolver {
-        inner: pyroclast::symbols::RustAddr2lineResolver,
+        inner: hotlap::symbols::RustAddr2lineResolver,
         calls: std::cell::Cell<usize>,
     }
     impl SymbolResolver for CountedObjectResolver {
@@ -9822,7 +9812,7 @@ fn native_kcore_preserves_cached_module_objects_until_core_replacement() {
             &self,
             path: &std::path::Path,
             module: &SymbolRequest,
-        ) -> Option<std::sync::Arc<pyroclast::symbols::KernelModuleObjectMetadata>> {
+        ) -> Option<std::sync::Arc<hotlap::symbols::KernelModuleObjectMetadata>> {
             self.inner.selected_object_module_metadata(path, module)
         }
 
@@ -9877,7 +9867,7 @@ fn native_kcore_preserves_cached_module_objects_until_core_replacement() {
         for inline in [false, true] {
             let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
                 CountedObjectResolver {
-                    inner: pyroclast::symbols::RustAddr2lineResolver::new(),
+                    inner: hotlap::symbols::RustAddr2lineResolver::new(),
                     calls: std::cell::Cell::new(0),
                 },
                 &root.path().join("perf.data"),
@@ -9926,7 +9916,7 @@ fn check_kcore_module_object_resolution(has_symtab: bool) {
     }
     let (root, recording) = write_native_kcore_fixture("[a]");
     let debug = root.path().join(".debug");
-    let object = pyroclast::symbols::perf_build_id_elf_path(&debug, "abcdef");
+    let object = hotlap::symbols::perf_build_id_elf_path(&debug, "abcdef");
     std::fs::create_dir_all(object.parent().unwrap()).unwrap();
     std::fs::write(object, kcore_module_routing_elf(has_symtab)).unwrap();
     let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
@@ -9939,7 +9929,7 @@ fn check_kcore_module_object_resolution(has_symtab: bool) {
     resolver.initialize_kernel_maps(&summarize_perfdata(&recording).unwrap().mmap_table);
     let module = SymbolRequest {
         addr2line_address: None,
-        symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+        symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
         kernel_module_address: None,
         path: "[a]".into(),
         relative_address: 0xffff_ffff_c100_0010,
@@ -9961,11 +9951,11 @@ fn check_kcore_module_object_resolution(has_symtab: bool) {
     );
     assert_eq!(
         initial[0].kernel_dso,
-        pyroclast::symbols::SymbolDsoName::Mapping
+        hotlap::symbols::SymbolDsoName::Mapping
     );
     let core = SymbolRequest {
         addr2line_address: None,
-        symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+        symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
         kernel_module_address: None,
         path: "[kernel.kallsyms]".into(),
         relative_address: 0xffff_ffff_8100_0010,
@@ -9976,7 +9966,7 @@ fn check_kcore_module_object_resolution(has_symtab: bool) {
     };
     assert_eq!(
         resolver.resolve_frame_batch_with_metadata(&[core]).unwrap()[0].kernel_dso,
-        pyroclast::symbols::SymbolDsoName::KernelKallsyms
+        hotlap::symbols::SymbolDsoName::KernelKallsyms
     );
     let later = resolver
         .resolve_frame_batch_with_metadata(&[module])
@@ -9984,7 +9974,7 @@ fn check_kcore_module_object_resolution(has_symtab: bool) {
     assert_eq!(later[0].frames, ["first+0x10"]);
     assert_eq!(
         later[0].kernel_dso,
-        pyroclast::symbols::SymbolDsoName::KernelKallsyms
+        hotlap::symbols::SymbolDsoName::KernelKallsyms
     );
 }
 
@@ -10328,7 +10318,7 @@ fn context_markers_do_not_consume_perf_default_recorded_stack_depth() {
 fn callchain_context_fixture<const N: usize>(frames: &[u64; N]) -> Vec<u8> {
     let mut comm = comm_payload(11, 12, "worker");
     comm.resize(comm.len().next_multiple_of(8), 0);
-    let mut mmap = mmap_payload(11, 11, 0x1000, 0x100, 0, "/pyroclast-missing-context/app");
+    let mut mmap = mmap_payload(11, 11, 0x1000, 0x100, 0, "/hotlap-missing-context/app");
     mmap.resize(mmap.len().next_multiple_of(8), 0);
     perfdata_with_records_and_attrs(
         [file_attr_bytes(
@@ -10423,7 +10413,7 @@ fn assert_deferred_context_with_cookie_mapping_matches_native(
     // remove the original cookie only on a matching merge, before resolution.
     let mut comm = comm_payload(11, 12, "worker");
     comm.resize(comm.len().next_multiple_of(8), 0);
-    let mut mmap = mmap_payload(11, 11, 0x1000, 0x100, 0, "/pyroclast-missing-context/app");
+    let mut mmap = mmap_payload(11, 11, 0x1000, 0x100, 0, "/hotlap-missing-context/app");
     mmap.resize(mmap.len().next_multiple_of(8), 0);
     for payload in [&mut comm, &mut mmap] {
         payload.extend(11_u32.to_le_bytes());
@@ -10583,8 +10573,7 @@ fn period_overflow_wraps_byte_folding_while_profile_summaries_saturate() {
     )
     .unwrap();
     assert_eq!(folded, ":12;[unknown] 0\n");
-    let summary =
-        pyroclast::summary::summarize_perfdata_profile(&bytes, 1_000_000_000, 10).unwrap();
+    let summary = hotlap::summary::summarize_perfdata_profile(&bytes, 1_000_000_000, 10).unwrap();
     assert_eq!(summary.weighted_samples, u64::MAX);
     assert_eq!(summary.threads[0].weighted_samples, u64::MAX);
 }
@@ -10603,8 +10592,7 @@ fn period_overflow_wraps_file_folding_while_profile_summaries_saturate() {
     .unwrap();
     assert_eq!(folded, ":12;[unknown] 0\n");
     let summary =
-        pyroclast::summary::summarize_perfdata_profile_file(file.path(), 1_000_000_000, 10)
-            .unwrap();
+        hotlap::summary::summarize_perfdata_profile_file(file.path(), 1_000_000_000, 10).unwrap();
     assert_eq!(summary.weighted_samples, u64::MAX);
     assert_eq!(summary.threads[0].weighted_samples, u64::MAX);
 }
@@ -11159,11 +11147,11 @@ fn cross_section_perf_tree_recording(elf_path: &std::path::Path) -> Vec<u8> {
 #[cfg(target_os = "linux")]
 #[test]
 fn normalized_cross_section_overlap_uses_native_perf_tree_order() {
+    use hotlap::symbols::{SelectedObjectResolver, SymbolizerKind};
     use inferno::collapse::Collapse as _;
-    use pyroclast::symbols::{SelectedObjectResolver, SymbolizerKind};
     use std::fmt::Write as _;
 
-    let root = std::env::var_os("PYROCLAST_NATIVE_TEST_ARTIFACT_DIR").map_or_else(
+    let root = std::env::var_os("HOTLAP_NATIVE_TEST_ARTIFACT_DIR").map_or_else(
         || {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("target/native-perf-cross-section")
@@ -11211,7 +11199,7 @@ fn normalized_cross_section_overlap_uses_native_perf_tree_order() {
     assert_eq!(native_frame, "text_tail+0x807");
     let native_symbol = native_frame.split('+').next().unwrap();
 
-    let runner = pyroclast::process::RealCommandRunner::default();
+    let runner = hotlap::process::RealCommandRunner::default();
     let summary = summarize_perfdata(&bytes).unwrap();
     let mapping = summary.mmap_table.resolve_ref(11, ip).unwrap();
     assert_eq!(mapping.relative_address, 0x2007);
@@ -11227,9 +11215,7 @@ fn normalized_cross_section_overlap_uses_native_perf_tree_order() {
             addr2line_address: None,
             path: mapping.path.into(),
             relative_address: mapping.relative_address,
-            symbol_lookup: pyroclast::symbols::SymbolLookup::UserFileOffset(
-                mapping.relative_address,
-            ),
+            symbol_lookup: hotlap::symbols::SymbolLookup::UserFileOffset(mapping.relative_address),
             kernel_module_address: mapping.kernel_module_address,
             kernel_mapping_range: Some((mapping.start, mapping.end)),
             build_id: mapping.build_id.map(|id| {
@@ -11620,16 +11606,15 @@ fn assert_inline_range_tail_parity(truncated: bool, ip: u64, inline: bool, from_
     eprintln!(
         "range-tail truncated={truncated} ip={ip:#x} inline={inline} from_file={from_file}\nNATIVE SCRIPT:\n{script}NATIVE FOLDED:\n{expected}"
     );
-    let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-        pyroclast::symbols::RustAddr2lineResolver::new(),
+    let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+        hotlap::symbols::RustAddr2lineResolver::new(),
     );
     let options = FoldOptions {
         count_periods: false,
         inline,
     };
     let actual = if from_file {
-        pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(&input, options, &resolver)
-            .unwrap()
+        hotlap::perfdata::fold::fold_perfdata_file_with_symbols(&input, options, &resolver).unwrap()
     } else {
         fold_perfdata_callchains_with_symbols(&bytes, options, &resolver).unwrap()
     };
@@ -11706,16 +11691,15 @@ fn assert_absent_parent_inline_range_parity(inline: bool, from_file: bool) {
     eprintln!(
         "absent-parent ip=0x401006 inline={inline} from_file={from_file}\nNATIVE SCRIPT:\n{script}NATIVE FOLDED:\n{expected}"
     );
-    let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-        pyroclast::symbols::RustAddr2lineResolver::new(),
+    let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+        hotlap::symbols::RustAddr2lineResolver::new(),
     );
     let options = FoldOptions {
         count_periods: false,
         inline,
     };
     let actual = if from_file {
-        pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(&input, options, &resolver)
-            .unwrap()
+        hotlap::perfdata::fold::fold_perfdata_file_with_symbols(&input, options, &resolver).unwrap()
     } else {
         fold_perfdata_callchains_with_symbols(&bytes, options, &resolver).unwrap()
     };
@@ -12000,11 +11984,11 @@ fn assert_inline_traversal_parity(
     };
     let mut actual = Vec::new();
     for from_file in [false, true] {
-        let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-            pyroclast::symbols::RustAddr2lineResolver::new(),
+        let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+            hotlap::symbols::RustAddr2lineResolver::new(),
         );
         let folded = if from_file {
-            pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(&input, options, &resolver)
+            hotlap::perfdata::fold::fold_perfdata_file_with_symbols(&input, options, &resolver)
                 .unwrap()
         } else {
             fold_perfdata_callchains_with_symbols(&bytes, options, &resolver).unwrap()
@@ -12162,18 +12146,16 @@ fn native_inline_range_tail_truncated_before_first_row() {
             "truncated BEFORE first pair ip={ip:#x}\nNATIVE SCRIPT:\n{script}NATIVE FOLDED:\n{folded}"
         );
         for from_file in [false, true] {
-            let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-                pyroclast::symbols::RustAddr2lineResolver::new(),
+            let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+                hotlap::symbols::RustAddr2lineResolver::new(),
             );
             let options = FoldOptions {
                 count_periods: false,
                 inline: true,
             };
             let result = if from_file {
-                pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
-                    &input, options, &resolver,
-                )
-                .unwrap()
+                hotlap::perfdata::fold::fold_perfdata_file_with_symbols(&input, options, &resolver)
+                    .unwrap()
             } else {
                 fold_perfdata_callchains_with_symbols(&bytes, options, &resolver).unwrap()
             };
@@ -12483,15 +12465,15 @@ fn assert_inline_range_boundary_parity(case: InlineRangeBoundary) {
                 "{case:?} ip={ip:#x} inline={inline}\nNATIVE SCRIPT:\n{script}NATIVE FOLDED:\n{folded}"
             );
             for from_file in [false, true] {
-                let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-                    pyroclast::symbols::RustAddr2lineResolver::new(),
+                let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+                    hotlap::symbols::RustAddr2lineResolver::new(),
                 );
                 let options = FoldOptions {
                     count_periods: false,
                     inline,
                 };
                 let result = if from_file {
-                    pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+                    hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                         &input, options, &resolver,
                     )
                     .unwrap()
@@ -12637,8 +12619,8 @@ fn native_dwarf_source_routes(
     bytes: &[u8],
     native: &[(String, String); 2],
 ) -> Vec<(Result<String, String>, String)> {
-    use pyroclast::symbols::{PerfSymbolResolver, SelectedObjectResolver, SymbolizerKind};
-    let runner = pyroclast::process::RealCommandRunner::default();
+    use hotlap::symbols::{PerfSymbolResolver, SelectedObjectResolver, SymbolizerKind};
+    let runner = hotlap::process::RealCommandRunner::default();
     let mut outcomes = Vec::new();
     for symbolizer in [SymbolizerKind::RustAddr2line, SymbolizerKind::Addr2line] {
         for (inline, (_, expected)) in [false, true].into_iter().zip(native) {
@@ -12651,7 +12633,7 @@ fn native_dwarf_source_routes(
                     inline,
                 };
                 let actual = if from_file {
-                    pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+                    hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                         input, options, &resolver,
                     )
                 } else {
@@ -13219,8 +13201,8 @@ fn assert_data_symbol_routes_match_native(
     native: &[(String, String); 2],
     callchain: bool,
 ) {
-    use pyroclast::symbols::{SelectedObjectResolver, SymbolizerKind};
-    let runner = pyroclast::process::RealCommandRunner::default();
+    use hotlap::symbols::{SelectedObjectResolver, SymbolizerKind};
+    let runner = hotlap::process::RealCommandRunner::default();
     for (symbolizer, name) in [
         (SymbolizerKind::Addr2line, "addr2line"),
         (SymbolizerKind::RustAddr2line, "rust-addr2line"),
@@ -13243,15 +13225,13 @@ fn assert_data_symbol_routes_match_native(
                 "{symbolizer:?}, inline={inline}, callchain={callchain}: {script}"
             );
             assert_eq!(
-                pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
-                    input, options, &resolver
-                )
-                .unwrap(),
+                hotlap::perfdata::fold::fold_perfdata_file_with_symbols(input, options, &resolver)
+                    .unwrap(),
                 *expected,
                 "file: {symbolizer:?}, inline={inline}, callchain={callchain}: {script}"
             );
-            let binary = std::env::var_os("PYROCLAST_NATIVE_TEST_BIN")
-                .unwrap_or_else(|| env!("CARGO_BIN_EXE_pyroclast").into());
+            let binary = std::env::var_os("HOTLAP_NATIVE_TEST_BIN")
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_hotlap").into());
             let output = Command::new(binary)
                 .args([
                     "plumbing",
@@ -13376,8 +13356,8 @@ fn assert_elf_symbol_text_matches_native_pipeline(name: &str) {
             count_periods: true,
             inline,
         };
-        let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-            pyroclast::symbols::RustAddr2lineResolver::new(),
+        let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+            hotlap::symbols::RustAddr2lineResolver::new(),
         );
         let actual =
             fold_perfdata_callchains_with_symbols(&bytes, options, &resolver).expect("fold");
@@ -13386,7 +13366,7 @@ fn assert_elf_symbol_text_matches_native_pipeline(name: &str) {
             "symbol={name:?}, inline={inline}; native script={script}"
         );
         let file_backed =
-            pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(&input, options, &resolver)
+            hotlap::perfdata::fold::fold_perfdata_file_with_symbols(&input, options, &resolver)
                 .expect("fold file");
         assert_eq!(
             file_backed, expected,
@@ -14226,8 +14206,8 @@ fn folds_identical_untimed_stacks_across_pids_using_unit_weights() {
             0,
         )],
         [
-            record_bytes(3, &comm_payload(11, 12, "pyroclast")),
-            record_bytes(3, &comm_payload(21, 22, "pyroclast")),
+            record_bytes(3, &comm_payload(11, 12, "hotlap")),
+            record_bytes(3, &comm_payload(21, 22, "hotlap")),
             record_bytes(9, &sample_payload_with_period(0x1000, 11, 12, 7, [0x2000])),
             record_bytes(9, &sample_payload_with_period(0x1000, 21, 22, 3, [0x2000])),
         ],
@@ -14242,7 +14222,7 @@ fn folds_identical_untimed_stacks_across_pids_using_unit_weights() {
     )
     .expect("folded");
 
-    assert_eq!(folded, "pyroclast;[unknown] 2\n");
+    assert_eq!(folded, "hotlap;[unknown] 2\n");
 }
 
 #[test]
@@ -14321,7 +14301,7 @@ fn applies_comm_records_by_perf_timestamp_from_file_path_like_perf_script() {
             record_bytes_with_misc(
                 3,
                 PERF_RECORD_MISC_COMM_EXEC,
-                &comm_payload_with_sample_id_time(11, 11, "pyroclast", 20),
+                &comm_payload_with_sample_id_time(11, 11, "hotlap", 20),
             ),
             record_bytes(PERF_RECORD_FINISHED_ROUND, b""),
         ],
@@ -14730,7 +14710,7 @@ fn symbolized_fold_carries_mmap2_build_ids_to_symbol_requests() {
         resolver.calls(),
         vec![vec![SymbolRequest {
             addr2line_address: None,
-            symbol_lookup: pyroclast::symbols::SymbolLookup::UserFileOffset(0x30),
+            symbol_lookup: hotlap::symbols::SymbolLookup::UserFileOffset(0x30),
             kernel_module_address: None,
             path: std::path::PathBuf::from("[igb]"),
             relative_address: 0x30,
@@ -14826,7 +14806,7 @@ fn symbolized_fold_carries_mmap2_file_identity_to_symbol_requests() {
         resolver.calls(),
         vec![vec![SymbolRequest {
             addr2line_address: None,
-            symbol_lookup: pyroclast::symbols::SymbolLookup::UserFileOffset(0x30),
+            symbol_lookup: hotlap::symbols::SymbolLookup::UserFileOffset(0x30),
             kernel_module_address: None,
             path: std::path::PathBuf::from("/bin/app"),
             relative_address: 0x30,
@@ -14874,7 +14854,7 @@ fn symbolized_fold_carries_header_build_ids_to_mmap2_symbol_requests() {
         resolver.calls(),
         vec![vec![SymbolRequest {
             addr2line_address: None,
-            symbol_lookup: pyroclast::symbols::SymbolLookup::UserFileOffset(0x30),
+            symbol_lookup: hotlap::symbols::SymbolLookup::UserFileOffset(0x30),
             kernel_module_address: None,
             path: std::path::PathBuf::from("/tmp/stale-app"),
             relative_address: 0x30,
@@ -15209,11 +15189,11 @@ fn file_fold_rejects_unmapped_kernel_tail_like_native_perf() {
         native, b"worker;[unknown] 1\nworker;_stext 1\n",
         "native script={script}\nstderr={stderr}"
     );
-    let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-        pyroclast::symbols::RustAddr2lineResolver::new(),
+    let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+        hotlap::symbols::RustAddr2lineResolver::new(),
     )
     .with_system_kallsyms_from_path(&kallsyms);
-    let actual = pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+    let actual = hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
         &input,
         FoldOptions {
             count_periods: false,
@@ -15442,7 +15422,7 @@ fn resolves_unique_addresses_once_per_delivered_sample() {
         vec![
             SymbolRequest {
                 addr2line_address: None,
-                symbol_lookup: pyroclast::symbols::SymbolLookup::UserFileOffset(0x10),
+                symbol_lookup: hotlap::symbols::SymbolLookup::UserFileOffset(0x10),
                 kernel_module_address: None,
                 path: std::path::PathBuf::from("/bin/app"),
                 relative_address: 0x10,
@@ -15453,7 +15433,7 @@ fn resolves_unique_addresses_once_per_delivered_sample() {
             },
             SymbolRequest {
                 addr2line_address: None,
-                symbol_lookup: pyroclast::symbols::SymbolLookup::UserFileOffset(0x20),
+                symbol_lookup: hotlap::symbols::SymbolLookup::UserFileOffset(0x20),
                 kernel_module_address: None,
                 path: std::path::PathBuf::from("/bin/app"),
                 relative_address: 0x20,
@@ -16219,8 +16199,8 @@ impl SymbolResolver for SampleIpInlineSymbolResolver {
                 {
                     ResolvedSymbolFrames {
                         frames: vec!["app::main".to_string()],
-                        source_state: pyroclast::symbols::SymbolSourceState::AddressDependent,
-                        kernel_dso: pyroclast::symbols::SymbolDsoName::Mapping,
+                        source_state: hotlap::symbols::SymbolSourceState::AddressDependent,
+                        kernel_dso: hotlap::symbols::SymbolDsoName::Mapping,
                         has_base_symbol: true,
                         has_inline_frames: false,
                         has_non_inline_base_frame: true,
@@ -16576,12 +16556,12 @@ impl SymbolResolver for RecordingSymbolResolver {
 fn kcore_failed_cached_module_loading_preserves_first_cursor_then_replaces_maps() {
     let (root, recording) = write_native_kcore_fixture("[a]");
     let debug = root.path().join(".debug");
-    let object = pyroclast::symbols::perf_build_id_elf_path(&debug, "abcdef");
+    let object = hotlap::symbols::perf_build_id_elf_path(&debug, "abcdef");
     std::fs::create_dir_all(object.parent().unwrap()).unwrap();
     std::fs::write(object, b"malformed ELF").unwrap();
     let module = SymbolRequest {
         addr2line_address: None,
-        symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+        symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
         kernel_module_address: None,
         path: "[a]".into(),
         relative_address: 0xffff_ffff_c100_0010,
@@ -16592,7 +16572,7 @@ fn kcore_failed_cached_module_loading_preserves_first_cursor_then_replaces_maps(
     };
     for scalar in [false, true] {
         let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
-            pyroclast::symbols::RustAddr2lineResolver::new(),
+            hotlap::symbols::RustAddr2lineResolver::new(),
             &root.path().join("perf.data"),
             root.path(),
             [],
@@ -16659,7 +16639,7 @@ fn native_kcore_rejects_shared_module_with_a_separate_dynamic_map() {
         .unwrap();
     for inline in [false, true] {
         let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
-            pyroclast::symbols::RustAddr2lineResolver::new(),
+            hotlap::symbols::RustAddr2lineResolver::new(),
             &root.path().join("perf.data"),
             root.path(),
             [],
@@ -16712,7 +16692,7 @@ fn native_kcore_accepts_shared_module_with_only_text_symbols() {
         object::ObjectKind::Dynamic
     );
     std::fs::write(
-        pyroclast::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &hex),
+        hotlap::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &hex),
         selected,
     )
     .unwrap();
@@ -16950,7 +16930,7 @@ fn write_native_split_debug_module_fixture() -> (tempfile::TempDir, Vec<u8>, std
     let mut selected = Vec::new();
     builder.write(&mut selected).unwrap();
     std::fs::write(&path, selected).unwrap();
-    let cache = pyroclast::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &hex);
+    let cache = hotlap::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &hex);
     let copy = Command::new("objcopy")
         .arg("--only-keep-debug")
         .arg(&path)
@@ -17109,9 +17089,9 @@ fn native_split_debug_module_runtime_requires_matching_id_and_runtime_sections()
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn split_debug_module_metadata_retains_each_runtime_source_pair() {
+    use hotlap::symbols::{KernelModuleSectionMap, SelectedObjectResolver, SymbolizerKind};
     use object::{Object, ObjectSection};
-    use pyroclast::symbols::{KernelModuleSectionMap, SelectedObjectResolver, SymbolizerKind};
-    let runner = pyroclast::process::RealCommandRunner::default();
+    let runner = hotlap::process::RealCommandRunner::default();
     for kind in [SymbolizerKind::RustAddr2line, SymbolizerKind::Addr2line] {
         let (root, _, cache) = write_native_split_debug_module_fixture();
         let path = root.path().join("a.ko");
@@ -17119,7 +17099,7 @@ fn split_debug_module_metadata_retains_each_runtime_source_pair() {
         std::fs::copy(&cache, &other_path).unwrap();
         let request = SymbolRequest {
             addr2line_address: None,
-            symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+            symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
             path: path.clone(),
             relative_address: 0,
             kernel_module_address: None,
@@ -17361,10 +17341,10 @@ fn write_native_module_path_replacement_fixture(
     // the independent-name control.
     let path = directory.join(if same_short_name { "a.ko" } else { "c.ko" });
     std::fs::write(&path, replacement).unwrap();
-    let header = pyroclast::perfdata::header::parse_header(&bytes).unwrap();
+    let header = hotlap::perfdata::header::parse_header(&bytes).unwrap();
     let data_offset = usize::try_from(header.data_offset).unwrap();
     let mut replaced = bytes[..data_offset].to_vec();
-    for record in pyroclast::perfdata::records::iter_records(&bytes, header).unwrap() {
+    for record in hotlap::perfdata::records::iter_records(&bytes, header).unwrap() {
         replaced.extend(record_bytes_with_misc(
             record.header.record_type,
             record.header.misc,
@@ -17435,9 +17415,9 @@ fn write_native_kernel_header_module_fixture(
     let old = std::fs::read(&old_path).unwrap();
     let elf = object::File::parse(old.as_slice()).unwrap();
     let id: &[u8; 20] = elf.build_id().unwrap().unwrap().try_into().unwrap();
-    let header = pyroclast::perfdata::header::parse_header(&bytes).unwrap();
+    let header = hotlap::perfdata::header::parse_header(&bytes).unwrap();
     let mut first_module = true;
-    let mut records = pyroclast::perfdata::records::iter_records(&bytes, header)
+    let mut records = hotlap::perfdata::records::iter_records(&bytes, header)
         .unwrap()
         .into_iter()
         .filter_map(|record| {
@@ -17608,7 +17588,7 @@ fn native_module_event_ip_discovers_live_build_id_before_cache_selection() {
                 .unwrap(),
             Some(id)
         );
-        let cache = pyroclast::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &hex);
+        let cache = hotlap::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &hex);
         let (cached, live) = if cache_data_symbol {
             (&original, &text_only)
         } else {
@@ -17619,10 +17599,10 @@ fn native_module_event_ip_discovers_live_build_id_before_cache_selection() {
 
         // symbol.c:dso__load discovers an undefined ID from the live ELF
         // before selecting the cache. Use an ordinary MMAP with no ID.
-        let header = pyroclast::perfdata::header::parse_header(&bytes).unwrap();
+        let header = hotlap::perfdata::header::parse_header(&bytes).unwrap();
         let data_offset = usize::try_from(header.data_offset).unwrap();
         let mut no_id = bytes[..data_offset].to_vec();
-        for record in pyroclast::perfdata::records::iter_records(&bytes, header).unwrap() {
+        for record in hotlap::perfdata::records::iter_records(&bytes, header).unwrap() {
             if record.header.record_type == 10 {
                 let mut payload = mmap_payload(
                     u32::MAX,
@@ -17702,7 +17682,7 @@ fn kernel_symbol_batches_preserve_native_module_core_cursor_order() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn assert_kernel_symbol_batch_cursor_order(data_symbol: bool) {
-    use pyroclast::symbols::{SelectedObjectResolver, SymbolizerKind};
+    use hotlap::symbols::{SelectedObjectResolver, SymbolizerKind};
     use std::fmt::Write as _;
     const MODULE: u64 = 0xffff_ffff_c100_0010;
     const CORE: u64 = 0xffff_ffff_8100_0010;
@@ -17729,7 +17709,7 @@ fn assert_kernel_symbol_batch_cursor_order(data_symbol: bool) {
         let mapping = summary.mmap_table.resolve_ref(11, ip).unwrap();
         SymbolRequest {
             addr2line_address: None,
-            symbol_lookup: pyroclast::symbols::SymbolLookup::VirtualAddress,
+            symbol_lookup: hotlap::symbols::SymbolLookup::VirtualAddress,
             path: mapping.path.into(),
             relative_address: mapping.relative_address,
             kernel_module_address: mapping.kernel_module_address,
@@ -17744,7 +17724,7 @@ fn assert_kernel_symbol_batch_cursor_order(data_symbol: bool) {
             kernel_relocation: mapping.kernel_relocation,
         }
     });
-    let runner = pyroclast::process::RealCommandRunner::default();
+    let runner = hotlap::process::RealCommandRunner::default();
     for symbolizer in [SymbolizerKind::RustAddr2line, SymbolizerKind::Addr2line] {
         let make_resolver = || {
             let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
@@ -17779,8 +17759,8 @@ fn assert_kernel_symbol_batch_cursor_order(data_symbol: bool) {
             "{symbolizer:?} data={data_symbol}: {script}"
         );
         for inline in [false, true] {
-            let resolve = |resolver: &pyroclast::symbols::PerfSymbolResolver<
-                SelectedObjectResolver<'_, pyroclast::process::RealCommandRunner>,
+            let resolve = |resolver: &hotlap::symbols::PerfSymbolResolver<
+                SelectedObjectResolver<'_, hotlap::process::RealCommandRunner>,
             >,
                            batch: &[SymbolRequest]| {
                 if inline {

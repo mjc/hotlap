@@ -1,7 +1,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use framehop::x86_64::Reg;
-use pyroclast::perfdata::unwind::{FramehopUnwinder, PerfUserRegs, PerfX86_64Regs};
+use hotlap::perfdata::unwind::{FramehopUnwinder, PerfUserRegs, PerfX86_64Regs};
 
 fn registers(ip: u64, sp: u64, bp: u64) -> PerfUserRegs {
     let mut registers = [0; 16];

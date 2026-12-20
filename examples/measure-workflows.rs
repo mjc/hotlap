@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 struct Args {
     /// Already-built shipping binary; never built by this runner.
     #[arg(long)]
-    pyroclast: PathBuf,
+    hotlap: PathBuf,
     #[arg(long)]
     matrix: PathBuf,
     /// Must not exist, so stale artifacts cannot satisfy checks.
@@ -196,7 +196,7 @@ fn artifact_file(root: &Path, path: &Path) -> Result<File, String> {
 fn expand(arg: &str, binary: &str, run_dir: &str) -> String {
     arg.split_inclusive('}')
         .fold(String::new(), |mut rendered, segment| {
-            for (key, value) in [("{pyroclast}", binary), ("{run_dir}", run_dir)] {
+            for (key, value) in [("{hotlap}", binary), ("{run_dir}", run_dir)] {
                 if let Some(prefix) = segment.strip_suffix(key) {
                     rendered.push_str(prefix);
                     rendered.push_str(value);
@@ -367,7 +367,7 @@ fn prepare(matrix: &Matrix, binary: &Path, out: &Path, time: &Path) -> Result<Fi
     std::fs::write(
         out.join("identity.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
-            "pyroclast": binary, "bytes": identity.0, "blake3": identity.1,
+            "hotlap": binary, "bytes": identity.0, "blake3": identity.1,
             "inputs": inputs, "time_version": version
         }))
         .map_err(|error| error.to_string())?,
@@ -524,7 +524,7 @@ fn run(args: &Args) -> Result<bool, String> {
     let matrix: Matrix =
         serde_json::from_slice(&std::fs::read(&args.matrix).map_err(|error| error.to_string())?)
             .map_err(|error| error.to_string())?;
-    let observations = measure_with_time(&matrix, &args.pyroclast, &args.out, &args.time)?;
+    let observations = measure_with_time(&matrix, &args.hotlap, &args.out, &args.time)?;
     println!(
         "{}",
         serde_json::to_string(&observations).map_err(|error| error.to_string())?
@@ -628,7 +628,7 @@ mod tests {
         let spec = matrix(serde_json::json!({
             "repetitions": 1,
             "rows": [{"name": "arguments", "stages": [{"name": "print", "argv": [
-                "sh", "-c", "printf '%s' \"$1\"", "sh", "{pyroclast}"
+                "sh", "-c", "printf '%s' \"$1\"", "sh", "{hotlap}"
             ], "stdout": "argument"}]}], "comparisons": []
         }));
         let out = root.path().join("out");

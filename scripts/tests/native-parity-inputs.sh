@@ -20,11 +20,11 @@ printf '%s\n' '#!/bin/sh' \
     "record) [ \"\${FAIL_RECORD:-}\" != yes ] || exit 23; shift; while [ \"\$#\" -gt 0 ]; do if [ \"\$1\" = -o ]; then shift; : > \"\$1\"; exit 0; fi; shift; done; exit 91;;" \
     "script) [ \"\${EMPTY_ORACLE:-}\" != yes ] || exit 0; echo 'stack 1';;" \
     '*) exit 92;; esac' > "$tools/perf"
-printf '%s\n' '#!/bin/sh' 'echo "stack 1"' > "$tools/pyroclast"
+printf '%s\n' '#!/bin/sh' 'echo "stack 1"' > "$tools/hotlap"
 printf '%s\n' '#!/bin/sh' "cat \"\$1\"" > "$tools/inferno-collapse-perf"
 printf '%s\n' '#!/bin/sh' 'cat' > "$tools/inferno-flamegraph"
 chmod +x "$tools/"*
-export PATH="$tools:$PATH" PYROCLAST_BIN="$tools/pyroclast" PERF_BIN="$tools/perf"
+export PATH="$tools:$PATH" HOTLAP_BIN="$tools/hotlap" PERF_BIN="$tools/perf"
 export PERF_PARITY_OUT="$root/parity" TMPDIR="$root/does-not-exist"
 unset PERF_PARITY_DATA
 : > "$AUDIT_LOG"

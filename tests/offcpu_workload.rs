@@ -1,13 +1,13 @@
 #![cfg(unix)]
 
-use pyroclast::backends::offcpu::{OffcpuBackend, OffcpuMethod};
-use pyroclast::backends::{ProfileRequest, ProfilerBackend};
-use pyroclast::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
-use pyroclast::process::{CommandOutput, CommandRunner, CommandSpec};
+use hotlap::backends::offcpu::{OffcpuBackend, OffcpuMethod};
+use hotlap::backends::{ProfileRequest, ProfilerBackend};
+use hotlap::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
+use hotlap::process::{CommandOutput, CommandRunner, CommandSpec};
 
 #[test]
 fn typed_completion_requires_recorder_evidence_for_unobserved_workloads() {
-    use pyroclast::backends::{ProfileCompletion, WorkloadOutcome};
+    use hotlap::backends::{ProfileCompletion, WorkloadOutcome};
 
     for (recorder_status, expected) in [(None, 1), (Some(0), 0), (Some(7), 7)] {
         let completion = ProfileCompletion {
@@ -21,7 +21,7 @@ fn typed_completion_requires_recorder_evidence_for_unobserved_workloads() {
 
 #[test]
 fn typed_completion_preserves_actual_workload_130_and_parent_cancellation_separately() {
-    use pyroclast::backends::{ProfileCompletion, WorkloadOutcome};
+    use hotlap::backends::{ProfileCompletion, WorkloadOutcome};
 
     let completed = ProfileCompletion {
         recorder_status: Some(0),
@@ -42,7 +42,7 @@ fn typed_completion_preserves_actual_workload_130_and_parent_cancellation_separa
 
 #[test]
 fn typed_completion_distinguishes_incomplete_interrupted_and_duration_limited() {
-    use pyroclast::backends::{ProfileCompletion, WorkloadOutcome};
+    use hotlap::backends::{ProfileCompletion, WorkloadOutcome};
 
     for (workload, expected) in [
         (WorkloadOutcome::Incomplete, 1),
@@ -61,7 +61,7 @@ fn typed_completion_distinguishes_incomplete_interrupted_and_duration_limited() 
 
 #[test]
 fn typed_interruption_preserves_known_recorder_signal_and_parent_precedence() {
-    use pyroclast::backends::{ProfileCompletion, WorkloadOutcome};
+    use hotlap::backends::{ProfileCompletion, WorkloadOutcome};
 
     for (recorder_status, expected) in [
         (None, 130),
@@ -208,14 +208,11 @@ fn offcpu_workload_arguments_remain_literal_in_logs() {
 fn offcpu_workload_preserves_native_shell_missing_executable_failure() {
     let root = tempfile::tempdir().unwrap();
     let native = std::process::Command::new("/bin/sh")
-        .args(["-c", "exec /pyroclast-nonexistent-executable"])
+        .args(["-c", "exec /hotlap-nonexistent-executable"])
         .output()
         .unwrap();
     assert!(!native.status.success());
-    let request = request(
-        root.path(),
-        vec!["/pyroclast-nonexistent-executable".into()],
-    );
+    let request = request(root.path(), vec!["/hotlap-nonexistent-executable".into()]);
     let result = OffcpuBackend::new(&Recorder { stop: None })
         .profile(&request)
         .unwrap();
@@ -374,11 +371,7 @@ exit 0
     .unwrap();
     std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cargo = tools.join("cargo");
-    std::fs::write(
-        &cargo,
-        "#!/bin/sh\ncat \"$PYROCLAST_TEST_CARGO_ARTIFACT\"\n",
-    )
-    .unwrap();
+    std::fs::write(&cargo, "#!/bin/sh\ncat \"$HOTLAP_TEST_CARGO_ARTIFACT\"\n").unwrap();
     std::fs::set_permissions(cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
@@ -417,14 +410,14 @@ fn assert_cli_workload_status(workload: &[&str], status: i32) {
         cli_recorder_fixture(&tools);
         let out = root.path().join("run");
         let mut command = std::process::Command::new(if cargo {
-            env!("CARGO_BIN_EXE_cargo-pyroclast")
+            env!("CARGO_BIN_EXE_cargo-hotlap")
         } else {
-            env!("CARGO_BIN_EXE_pyroclast")
+            env!("CARGO_BIN_EXE_hotlap")
         });
         if cargo {
-            command.args(["pyroclast", "offcpu", "--bin", "fixture"]);
+            command.args(["hotlap", "offcpu", "--bin", "fixture"]);
             command.env(
-                "PYROCLAST_TEST_CARGO_ARTIFACT",
+                "HOTLAP_TEST_CARGO_ARTIFACT",
                 cli_cargo_artifact(root.path(), workload[0]),
             );
         } else {
@@ -481,7 +474,7 @@ fn cli_offcpu_returns_actual_workload_failure_in_both_output_modes() {
 #[cfg(target_os = "linux")]
 #[test]
 fn cli_offcpu_returns_launch_failure_in_both_output_modes() {
-    assert_cli_workload_status(&["/pyroclast-nonexistent-executable"], 127);
+    assert_cli_workload_status(&["/hotlap-nonexistent-executable"], 127);
 }
 
 #[cfg(target_os = "linux")]

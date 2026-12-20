@@ -33,11 +33,11 @@ fn oracle_perf_wrapper_fallback_survives_record_compare_and_child_parity() {
         "#!/bin/sh\ncat \"$1\"\n",
     );
     executable(&tools.join("inferno-flamegraph"), "#!/bin/sh\ncat\n");
-    executable(&tools.join("fake-pyroclast"), "#!/bin/sh\necho 'stack 1'\n");
+    executable(&tools.join("fake-hotlap"), "#!/bin/sh\necho 'stack 1'\n");
     executable(&tools.join("fake-bench"), "#!/bin/sh\nexit 0\n");
     executable(
         &tools.join("cargo"),
-        "#!/bin/sh\nmkdir -p \"$CARGO_TARGET_DIR/release/examples\"\ncp \"$FAKE_PYROCLAST\" \"$CARGO_TARGET_DIR/release/pyroclast\"\ncp \"$FAKE_BENCH\" \"$CARGO_TARGET_DIR/release/examples/pyroclast-bench\"\n",
+        "#!/bin/sh\nmkdir -p \"$CARGO_TARGET_DIR/release/examples\"\ncp \"$FAKE_HOTLAP\" \"$CARGO_TARGET_DIR/release/hotlap\"\ncp \"$FAKE_BENCH\" \"$CARGO_TARGET_DIR/release/examples/hotlap-bench\"\n",
     );
     let log = root.path().join("perf.log");
     let output = std::process::Command::new("bash")
@@ -48,7 +48,7 @@ fn oracle_perf_wrapper_fallback_survives_record_compare_and_child_parity() {
         )
         .env_remove("PERF_BIN")
         .env("REAL_PERF", tools.join("real-perf"))
-        .env("FAKE_PYROCLAST", tools.join("fake-pyroclast"))
+        .env("FAKE_HOTLAP", tools.join("fake-hotlap"))
         .env("FAKE_BENCH", tools.join("fake-bench"))
         .env("AUDIT_LOG", &log)
         .env("REPO", repo)
@@ -147,7 +147,7 @@ fn native_parity_gate_checks_both_inline_modes_and_symbolizers_and_fails_mismatc
         "#!/bin/sh\n[ \"${PARITY_EMPTY:-}\" = yes ] && exit 0\n[ \"${PARITY_TOOL_FAIL:-}\" = yes ] && exit 23\nprintf '%s\\n' \"$*\" >> \"$AUDIT_LOG\"\ncase \" $* \" in *' --no-inline '*) echo 'plain 1';; *) echo 'inline 1';; esac\n",
     );
     executable(
-        &tools.join("pyroclast"),
+        &tools.join("hotlap"),
         "#!/bin/sh\nif [ \"${PARITY_MISMATCH:-}\" = yes ]; then echo 'wrong 1'; exit 0; fi\ncase \" $* \" in *' --no-inline '*) echo 'plain 1';; *) echo 'inline 1';; esac\n",
     );
     executable(
@@ -164,7 +164,7 @@ fn native_parity_gate_checks_both_inline_modes_and_symbolizers_and_fails_mismatc
             "PATH",
             format!("{}:{}", tools.display(), std::env::var("PATH").unwrap()),
         )
-        .env("PYROCLAST_BIN", tools.join("pyroclast"))
+        .env("HOTLAP_BIN", tools.join("hotlap"))
         .env_remove("PERF_BIN")
         .env("PERF_PARITY_OUT", root.path().join("parity"))
         .env("AUDIT_LOG", &log);

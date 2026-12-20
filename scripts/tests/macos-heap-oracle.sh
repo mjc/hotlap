@@ -19,7 +19,7 @@ root = pathlib.Path(sys.argv[1])
 def make_fixture(name, *, include_transient=True, footer=True, separator=True,
                  extra_body=None, dup_live=False, bad_free=False, bad_range=False,
                  stderr_text="leaks(1) MallocStackLogging: stack logging compaction turned off; size of log files on disk can increase rapidly\n",
-                 leak_symbol="pyroclast_heap_leaked", leaked_bytes=4096, leaks_exit=1,
+                 leak_symbol="hotlap_heap_leaked", leaked_bytes=4096, leaks_exit=1,
                  summary_overrides=None):
     d = root / name
     d.mkdir(parents=True, exist_ok=True)
@@ -35,32 +35,32 @@ def make_fixture(name, *, include_transient=True, footer=True, separator=True,
     for i in range(8):
         s = base + i * 0x10000
         e = s + 65535
-        lines.append(f"ALLOC {hex(s)}-{hex(e)} [size=65536]: main | pyroclast_heap_alloc_retained")
+        lines.append(f"ALLOC {hex(s)}-{hex(e)} [size=65536]: main | hotlap_heap_alloc_retained")
     # 1 reachable block of 2048
-    lines.append("ALLOC 0x300000-0x3007ff [size=2048]: main | pyroclast_heap_reachable")
+    lines.append("ALLOC 0x300000-0x3007ff [size=2048]: main | hotlap_heap_reachable")
     # 64 transient allocations reusing the same address, with a VM event between one pair
     if include_transient:
         for i in range(64):
             sz = 1024 + i * 16
-            lines.append(f"ALLOC 0x400000-{hex(0x400000 + sz - 1)} [size={sz}]: main | pyroclast_heap_transient")
+            lines.append(f"ALLOC 0x400000-{hex(0x400000 + sz - 1)} [size={sz}]: main | hotlap_heap_transient")
             if i == 3:
                 lines.append("VM_DEALLOC  0x900000: dyld | vm_deallocate")
-            lines.append("FREE  0x400000: main | pyroclast_heap_transient")
+            lines.append("FREE  0x400000: main | hotlap_heap_transient")
     # Nested: outer, inner, free inner (temp), free outer
-    lines.append("ALLOC 0x500000-0x5007ff [size=2048]: main | pyroclast_heap_nested")
-    lines.append("ALLOC 0x501000-0x501bff [size=3072]: main | pyroclast_heap_nested")
-    lines.append("FREE  0x501000: main | pyroclast_heap_nested")
-    lines.append("FREE  0x500000: main | pyroclast_heap_nested")
+    lines.append("ALLOC 0x500000-0x5007ff [size=2048]: main | hotlap_heap_nested")
+    lines.append("ALLOC 0x501000-0x501bff [size=3072]: main | hotlap_heap_nested")
+    lines.append("FREE  0x501000: main | hotlap_heap_nested")
+    lines.append("FREE  0x500000: main | hotlap_heap_nested")
     # Interleaved: first, second, free first, free second (0 temp)
-    lines.append("ALLOC 0x600000-0x600fff [size=4096]: main | pyroclast_heap_interleaved")
-    lines.append("ALLOC 0x602000-0x6033ff [size=5120]: main | pyroclast_heap_interleaved")
-    lines.append("FREE  0x600000: main | pyroclast_heap_interleaved")
-    lines.append("FREE  0x602000: main | pyroclast_heap_interleaved")
+    lines.append("ALLOC 0x600000-0x600fff [size=4096]: main | hotlap_heap_interleaved")
+    lines.append("ALLOC 0x602000-0x6033ff [size=5120]: main | hotlap_heap_interleaved")
+    lines.append("FREE  0x600000: main | hotlap_heap_interleaved")
+    lines.append("FREE  0x602000: main | hotlap_heap_interleaved")
     # Reuse: two adjacent pairs reusing 0x700000
-    lines.append("ALLOC 0x700000-0x7002ff [size=768]: main | pyroclast_heap_reuse")
-    lines.append("FREE  0x700000: main | pyroclast_heap_reuse")
-    lines.append("ALLOC 0x700000-0x7002ff [size=768]: main | pyroclast_heap_reuse")
-    lines.append("FREE  0x700000: main | pyroclast_heap_reuse")
+    lines.append("ALLOC 0x700000-0x7002ff [size=768]: main | hotlap_heap_reuse")
+    lines.append("FREE  0x700000: main | hotlap_heap_reuse")
+    lines.append("ALLOC 0x700000-0x7002ff [size=768]: main | hotlap_heap_reuse")
+    lines.append("FREE  0x700000: main | hotlap_heap_reuse")
     if dup_live:
         lines.append("ALLOC 0x300000-0x30000f [size=16]: main | dup")
     if bad_free:
@@ -72,9 +72,9 @@ def make_fixture(name, *, include_transient=True, footer=True, separator=True,
     # Free 8 retained blocks
     for i in range(8):
         s = base + i * 0x10000
-        lines.append(f"FREE  {hex(s)}: main | pyroclast_heap_free_retained")
+        lines.append(f"FREE  {hex(s)}: main | hotlap_heap_free_retained")
     # Leaked block
-    lines.append("ALLOC 0x880000-0x880fff [size=4096]: main | pyroclast_heap_leaked")
+    lines.append("ALLOC 0x880000-0x880fff [size=4096]: main | hotlap_heap_leaked")
     if footer:
         lines.append("Binary Images:")
         lines.append("0x1000 - 0x2000 workload")
@@ -114,7 +114,7 @@ make_fixture("bad_free", bad_free=True)
 make_fixture("bad_range", bad_range=True)
 make_fixture("leaks_exit_mismatch", leaks_exit=0)
 make_fixture("wrong_leak_symbol", leak_symbol="other_func")
-make_fixture("reachable_flagged", leak_symbol="pyroclast_heap_reachable")
+make_fixture("reachable_flagged", leak_symbol="hotlap_heap_reachable")
 make_fixture("zero_leaks", leaked_bytes=0, leaks_exit=0)
 make_fixture("null_temp", summary_overrides={"temporary_allocations": None})
 for k in ("total_allocations", "peak_heap_bytes", "temporary_allocations", "leaked_bytes"):
@@ -169,9 +169,9 @@ if bash "$checker" "$root/valid" > "$root/arg.out" 2> "$root/arg.err"; then
     exit 1
 fi
 mkdir -p "$root/fakebin"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$root/fakebin/pyroclast"
-chmod +x "$root/fakebin/pyroclast"
-if PATH="/usr/bin" PYROCLAST_BIN="$root/fakebin/pyroclast" bash "$checker" > "$root/tool.out" 2> "$root/tool.err"; then
+printf '#!/usr/bin/env bash\nexit 0\n' > "$root/fakebin/hotlap"
+chmod +x "$root/fakebin/hotlap"
+if PATH="/usr/bin" HOTLAP_BIN="$root/fakebin/hotlap" bash "$checker" > "$root/tool.out" 2> "$root/tool.err"; then
     echo "checker succeeded without required tools" >&2
     exit 1
 fi

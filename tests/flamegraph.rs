@@ -1,5 +1,5 @@
-use pyroclast::flamegraph::{FlamegraphRenderer, FlamegraphRequest, InfernoFlamegraphRenderer};
-use pyroclast::process::{CommandOutput, CommandRunner, CommandSpec};
+use hotlap::flamegraph::{FlamegraphRenderer, FlamegraphRequest, InfernoFlamegraphRenderer};
+use hotlap::process::{CommandOutput, CommandRunner, CommandSpec};
 
 #[test]
 fn inferno_renderer_rejects_nonzero_exit_status() {

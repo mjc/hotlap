@@ -1,5 +1,5 @@
 {
-  description = "pyroclast CLI";
+  description = "hotlap CLI";
 
   inputs = {
     crane.url = "github:ipetkov/crane";
@@ -14,7 +14,7 @@
       ...
     }:
     let
-      packageDescription = "pyroclast CLI";
+      packageDescription = "hotlap CLI";
       systems = [
         "aarch64-darwin"
         "aarch64-linux"
@@ -36,28 +36,28 @@
       packages = forAllSystems (
         { pkgs, ... }:
         {
-          default = import ./nix/pyroclast.nix { inherit pkgs crane; };
+          default = import ./nix/hotlap.nix { inherit pkgs crane; };
         }
         // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux || pkgs.stdenv.hostPlatform.isDarwin) {
-          pyroclast-addr2line = pkgs.callPackage ./nix/binutils-provider.nix { };
+          hotlap-addr2line = pkgs.callPackage ./nix/binutils-provider.nix { };
         }
       );
 
       checks = forAllSystems (
         { pkgs, system }:
         let
-          callPackagePyroclast = pkgs.callPackage ./nix/pyroclast.nix {
+          callPackageHotlap = pkgs.callPackage ./nix/hotlap.nix {
             inherit crane;
             src = ./.;
           };
         in
         {
           package-callpackage-interface =
-            assert callPackagePyroclast.drvPath == self.packages.${system}.default.drvPath;
-            pkgs.runCommand "pyroclast-callpackage-interface" { } ''
+            assert callPackageHotlap.drvPath == self.packages.${system}.default.drvPath;
+            pkgs.runCommand "hotlap-callpackage-interface" { } ''
               mkdir "$out"
             '';
-          package-source-assets = pkgs.runCommand "pyroclast-package-source-assets" { } ''
+          package-source-assets = pkgs.runCommand "hotlap-package-source-assets" { } ''
             test -s ${self.packages.${system}.default.src}/vendor/inferno/src/flamegraph/flamegraph.css
             test -s ${self.packages.${system}.default.src}/vendor/inferno/src/flamegraph/flamegraph.js
             for file in LICENSE-APACHE LICENSE-MIT vendor/addr2line/LICENSE-APACHE vendor/addr2line/LICENSE-MIT vendor/inferno/LICENSE; do
@@ -65,10 +65,10 @@
             done
             mkdir "$out"
           '';
-          package-license-files = pkgs.runCommand "pyroclast-package-license-files" { } ''
+          package-license-files = pkgs.runCommand "hotlap-package-license-files" { } ''
             for file in LICENSE-APACHE LICENSE-MIT vendor/addr2line/LICENSE-APACHE vendor/addr2line/LICENSE-MIT vendor/inferno/LICENSE; do
               cmp ${self.packages.${system}.default.src}/"$file" \
-                ${self.packages.${system}.default}/share/doc/pyroclast/"$file"
+                ${self.packages.${system}.default}/share/doc/hotlap/"$file"
             done
             mkdir "$out"
           '';
@@ -80,12 +80,12 @@
         {
           default = {
             type = "app";
-            program = "${self.packages.${system}.default}/bin/pyroclast";
+            program = "${self.packages.${system}.default}/bin/hotlap";
             meta.description = packageDescription;
           };
-          pyroclast = {
+          hotlap = {
             type = "app";
-            program = "${self.packages.${system}.default}/bin/pyroclast";
+            program = "${self.packages.${system}.default}/bin/hotlap";
             meta.description = packageDescription;
           };
         }

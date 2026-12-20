@@ -1,6 +1,6 @@
+use hotlap::summary::threads::summarize_folded_stacks;
 use proptest::prelude::*;
 use proptest::string::string_regex;
-use pyroclast::summary::threads::summarize_folded_stacks;
 
 #[test]
 fn folded_summary_total_saturates_when_distinct_stack_counts_overflow() {

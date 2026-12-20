@@ -1,11 +1,11 @@
 use std::fmt::Write as _;
 
-use proptest::prelude::*;
-use proptest::string::string_regex;
-use pyroclast::parsers::xctrace::{
+use hotlap::parsers::xctrace::{
     XctraceWeightUnit, parse_cpu_profile, parse_cpu_profile_for_pid,
     render_cpu_profile_summary_text,
 };
+use proptest::prelude::*;
+use proptest::string::string_regex;
 
 #[test]
 fn parses_live_xcode27_cpu_profiler_cycle_samples() {

@@ -87,19 +87,19 @@ pub struct FoldBenchmarkReport {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FoldComparisonReport {
-    pub pyroclast_folded_lines: usize,
+    pub hotlap_folded_lines: usize,
     pub inferno_folded_lines: usize,
     pub matches: bool,
     pub svg_matches: bool,
-    pub pyroclast_svg_bytes: usize,
+    pub hotlap_svg_bytes: usize,
     pub inferno_svg_bytes: usize,
-    pub only_pyroclast: Vec<String>,
+    pub only_hotlap: Vec<String>,
     pub only_inferno: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StreamingComparisonReport {
-    pub pyroclast_fold: FoldBenchmarkReport,
+    pub hotlap_fold: FoldBenchmarkReport,
     pub inferno_fold: FoldBenchmarkReport,
     pub comparison: FoldComparisonReport,
 }
@@ -153,7 +153,7 @@ where
     } else if args.perf_script.is_some() {
         "provided-perf-script"
     } else {
-        "pyroclast-self-consistency"
+        "hotlap-self-consistency"
     };
     let output = format!(
         "comparison.source={source}\ncomparison.inline={}\n{}",
@@ -169,7 +169,7 @@ where
 #[must_use]
 pub fn format_bench_output(report: &StreamingComparisonReport) -> String {
     let mut output = String::new();
-    append_bench_report("pyroclast_fold", &report.pyroclast_fold, &mut output);
+    append_bench_report("hotlap_fold", &report.hotlap_fold, &mut output);
     append_bench_report("inferno_collapse_perf", &report.inferno_fold, &mut output);
     output.push_str(&format_comparison_report(
         "inferno_compare",
@@ -294,31 +294,31 @@ pub fn format_comparison_report(name: &str, report: &FoldComparisonReport) -> St
         concat!(
             "{name}.matches={matches}\n",
             "{name}.svg_matches={svg_matches}\n",
-            "{name}.pyroclast_folded_lines={pyroclast_folded_lines}\n",
+            "{name}.hotlap_folded_lines={hotlap_folded_lines}\n",
             "{name}.inferno_folded_lines={inferno_folded_lines}\n",
-            "{name}.pyroclast_svg_bytes={pyroclast_svg_bytes}\n",
+            "{name}.hotlap_svg_bytes={hotlap_svg_bytes}\n",
             "{name}.inferno_svg_bytes={inferno_svg_bytes}\n",
-            "{name}.only_pyroclast={only_pyroclast}\n",
+            "{name}.only_hotlap={only_hotlap}\n",
             "{name}.only_inferno={only_inferno}\n",
         ),
         name = name,
         matches = report.matches,
         svg_matches = report.svg_matches,
-        pyroclast_folded_lines = report.pyroclast_folded_lines,
+        hotlap_folded_lines = report.hotlap_folded_lines,
         inferno_folded_lines = report.inferno_folded_lines,
-        pyroclast_svg_bytes = report.pyroclast_svg_bytes,
+        hotlap_svg_bytes = report.hotlap_svg_bytes,
         inferno_svg_bytes = report.inferno_svg_bytes,
-        only_pyroclast = report.only_pyroclast.len(),
+        only_hotlap = report.only_hotlap.len(),
         only_inferno = report.only_inferno.len(),
     )
 }
 
-/// Compares Pyroclast's direct folded stacks with the old
+/// Compares Hotlap's direct folded stacks with the old
 /// `perf script | inferno-collapse-perf` folded-stack output.
 ///
 /// # Errors
 ///
-/// Returns an error when Pyroclast cannot fold the `perf.data`, Inferno cannot
+/// Returns an error when Hotlap cannot fold the `perf.data`, Inferno cannot
 /// collapse the saved script, or either folded output is malformed.
 pub fn compare_with_inferno_collapse<R>(
     perf_data: &Path,
@@ -331,13 +331,13 @@ where
     compare_with_inferno_collapse_with_symbols(perf_data, perf_script, runner, false, true)
 }
 
-/// Compares Pyroclast's direct folded stacks with the old
+/// Compares Hotlap's direct folded stacks with the old
 /// `perf script | inferno-collapse-perf` folded-stack output, optionally using
-/// Pyroclast's symbolizing fold path.
+/// Hotlap's symbolizing fold path.
 ///
 /// # Errors
 ///
-/// Returns an error when Pyroclast cannot fold the `perf.data`, Inferno cannot
+/// Returns an error when Hotlap cannot fold the `perf.data`, Inferno cannot
 /// collapse the saved script, either SVG render fails, or either folded output
 /// is malformed.
 pub fn compare_with_inferno_collapse_with_symbols<R>(
@@ -350,7 +350,7 @@ pub fn compare_with_inferno_collapse_with_symbols<R>(
 where
     R: CommandRunner,
 {
-    let pyroclast_folded = if symbols {
+    let hotlap_folded = if symbols {
         let resolver = perf_symbol_resolver_for_current_home(runner, perf_data);
         fold_perfdata_file_with_symbols(perf_data, benchmark_fold_options(inline), &resolver)?
     } else {
@@ -366,27 +366,27 @@ where
         ));
     }
     let inferno_folded = String::from_utf8_lossy(&inferno_output.stdout);
-    let pyroclast = parse_folded_counts(&pyroclast_folded)?;
+    let hotlap = parse_folded_counts(&hotlap_folded)?;
     let inferno = parse_folded_counts(&inferno_folded)?;
-    let only_pyroclast = folded_difference(&pyroclast, &inferno);
-    let only_inferno = folded_difference(&inferno, &pyroclast);
-    let pyroclast_svg = render_inferno_svg("Pyroclast comparison", &pyroclast_folded, runner)?;
-    let inferno_svg = render_inferno_svg("Pyroclast comparison", &inferno_folded, runner)?;
-    let svg_matches = pyroclast_svg == inferno_svg;
+    let only_hotlap = folded_difference(&hotlap, &inferno);
+    let only_inferno = folded_difference(&inferno, &hotlap);
+    let hotlap_svg = render_inferno_svg("Hotlap comparison", &hotlap_folded, runner)?;
+    let inferno_svg = render_inferno_svg("Hotlap comparison", &inferno_folded, runner)?;
+    let svg_matches = hotlap_svg == inferno_svg;
 
     Ok(FoldComparisonReport {
-        pyroclast_folded_lines: pyroclast.len(),
+        hotlap_folded_lines: hotlap.len(),
         inferno_folded_lines: inferno.len(),
-        matches: only_pyroclast.is_empty() && only_inferno.is_empty() && svg_matches,
+        matches: only_hotlap.is_empty() && only_inferno.is_empty() && svg_matches,
         svg_matches,
-        pyroclast_svg_bytes: pyroclast_svg.len(),
+        hotlap_svg_bytes: hotlap_svg.len(),
         inferno_svg_bytes: inferno_svg.len(),
-        only_pyroclast,
+        only_hotlap,
         only_inferno,
     })
 }
 
-/// Streams Pyroclast and Inferno folded outputs through pipes so benchmarking
+/// Streams Hotlap and Inferno folded outputs through pipes so benchmarking
 /// and comparison do not retain multi-gigabyte intermediates in memory.
 ///
 /// # Errors
@@ -407,14 +407,14 @@ where
         let (pyro_tx, pyro_rx) = sync_channel(64);
         let (inferno_tx, inferno_rx) = sync_channel(64);
         let pyro_thread =
-            scope.spawn(move || run_pyroclast_stream(perf_data, runner, symbols, inline, pyro_tx));
+            scope.spawn(move || run_hotlap_stream(perf_data, runner, symbols, inline, pyro_tx));
         let inferno_thread = scope.spawn(move || {
             run_inferno_stream(perf_data, perf_script, runner, symbols, inline, inferno_tx)
         });
         let diff = compare_folded_line_receivers(&pyro_rx, &inferno_rx)?;
         let pyro = match pyro_thread.join() {
             Ok(result) => result?,
-            Err(_) => return Err("pyroclast fold thread panicked".to_string()),
+            Err(_) => return Err("hotlap fold thread panicked".to_string()),
         };
         let inferno = match inferno_thread.join() {
             Ok(result) => result?,
@@ -423,16 +423,16 @@ where
         let svg_matches = pyro.svg.hash == inferno.svg.hash;
 
         Ok(StreamingComparisonReport {
-            pyroclast_fold: pyro.report.clone(),
+            hotlap_fold: pyro.report.clone(),
             inferno_fold: inferno.report.clone(),
             comparison: FoldComparisonReport {
-                pyroclast_folded_lines: pyro.report.folded_lines,
+                hotlap_folded_lines: pyro.report.folded_lines,
                 inferno_folded_lines: inferno.report.folded_lines,
                 matches: diff.matches && svg_matches,
                 svg_matches,
-                pyroclast_svg_bytes: pyro.svg.bytes,
+                hotlap_svg_bytes: pyro.svg.bytes,
                 inferno_svg_bytes: inferno.svg.bytes,
-                only_pyroclast: diff.only_pyroclast,
+                only_hotlap: diff.only_hotlap,
                 only_inferno: diff.only_inferno,
             },
         })
@@ -441,7 +441,7 @@ where
 
 /// Exports `perf script` text for old-pipeline benchmarking.
 ///
-/// This is intentionally benchmark-only; Pyroclast's normal fold path parses
+/// This is intentionally benchmark-only; Hotlap's normal fold path parses
 /// `perf.data` directly.
 ///
 /// # Errors
@@ -657,7 +657,7 @@ struct ProducerResult {
 #[derive(Debug)]
 struct DiffSummary {
     matches: bool,
-    only_pyroclast: Vec<String>,
+    only_hotlap: Vec<String>,
     only_inferno: Vec<String>,
 }
 
@@ -675,7 +675,7 @@ type SpawnedFlamegraph = (
     thread::JoinHandle<Result<Vec<u8>, String>>,
 );
 
-fn run_pyroclast_stream<R>(
+fn run_hotlap_stream<R>(
     perf_data: &Path,
     runner: &R,
     symbols: bool,
@@ -688,7 +688,7 @@ where
     let perf_data = perf_data.to_path_buf();
     let started = Instant::now();
     let (mut flamegraph, flamegraph_stdin, svg_thread, stderr_thread) =
-        spawn_inferno_flamegraph_process(runner, "Pyroclast comparison")?;
+        spawn_inferno_flamegraph_process(runner, "Hotlap comparison")?;
     let line_writer = LineChannelWriter::new(line_sender);
     let tee = TeeWriter::new(
         line_writer,
@@ -712,7 +712,7 @@ where
     }
     writer
         .flush()
-        .map_err(|error| format!("failed to flush pyroclast comparison output: {error}"))?;
+        .map_err(|error| format!("failed to flush hotlap comparison output: {error}"))?;
     let elapsed = started.elapsed();
     let (tee, (folded_bytes, folded_lines)) = writer.into_inner_and_counts();
     drop(tee);
@@ -778,7 +778,7 @@ where
     let mut collapse_stdin = collapse.stdin.take();
 
     let (mut flamegraph, flamegraph_stdin, svg_thread, stderr_thread) =
-        spawn_inferno_flamegraph_process(runner, "Pyroclast comparison")?;
+        spawn_inferno_flamegraph_process(runner, "Hotlap comparison")?;
     let line_writer = LineChannelWriter::new(line_sender);
     let tee = TeeWriter::new(
         line_writer,
@@ -915,13 +915,13 @@ fn finish_hashed_child(
 }
 
 fn compare_folded_line_receivers(
-    pyroclast: &Receiver<String>,
+    hotlap: &Receiver<String>,
     inferno: &Receiver<String>,
 ) -> Result<DiffSummary, String> {
-    let mut left = next_folded_entry(pyroclast)?;
+    let mut left = next_folded_entry(hotlap)?;
     let mut right = next_folded_entry(inferno)?;
     let mut matches = true;
-    let mut only_pyroclast = Vec::new();
+    let mut only_hotlap = Vec::new();
     let mut only_inferno = Vec::new();
     while left.is_some() || right.is_some() {
         match (&left, &right) {
@@ -929,8 +929,8 @@ fn compare_folded_line_receivers(
             {
                 Ordering::Less => {
                     matches = false;
-                    record_difference(&mut only_pyroclast, &left_entry.raw);
-                    left = next_folded_entry(pyroclast)?;
+                    record_difference(&mut only_hotlap, &left_entry.raw);
+                    left = next_folded_entry(hotlap)?;
                 }
                 Ordering::Greater => {
                     matches = false;
@@ -940,17 +940,17 @@ fn compare_folded_line_receivers(
                 Ordering::Equal => {
                     if left_entry.count != right_entry.count {
                         matches = false;
-                        record_difference(&mut only_pyroclast, &left_entry.raw);
+                        record_difference(&mut only_hotlap, &left_entry.raw);
                         record_difference(&mut only_inferno, &right_entry.raw);
                     }
-                    left = next_folded_entry(pyroclast)?;
+                    left = next_folded_entry(hotlap)?;
                     right = next_folded_entry(inferno)?;
                 }
             },
             (Some(left_entry), None) => {
                 matches = false;
-                record_difference(&mut only_pyroclast, &left_entry.raw);
-                left = next_folded_entry(pyroclast)?;
+                record_difference(&mut only_hotlap, &left_entry.raw);
+                left = next_folded_entry(hotlap)?;
             }
             (None, Some(right_entry)) => {
                 matches = false;
@@ -962,7 +962,7 @@ fn compare_folded_line_receivers(
     }
     Ok(DiffSummary {
         matches,
-        only_pyroclast,
+        only_hotlap,
         only_inferno,
     })
 }
@@ -1042,7 +1042,7 @@ fn join_result_thread<T>(
 
 fn benchmark_fold_options(inline: bool) -> FoldOptions {
     // Plain `perf script` decides from the recorded stack and debuginfo whether
-    // DWARF inline frames are printable. Keep Pyroclast's inline-capable path on:
+    // DWARF inline frames are printable. Keep Hotlap's inline-capable path on:
     // fp data naturally remains one frame per callchain entry, while DWARF data
     // can match the `(inlined)` rows that perf emits.
     FoldOptions {
@@ -1077,7 +1077,7 @@ mod tests {
         let diff = compare_folded_line_receivers(&left_rx, &right_rx).unwrap();
 
         assert!(!diff.matches);
-        assert_eq!(diff.only_pyroclast, vec!["c 2"]);
+        assert_eq!(diff.only_hotlap, vec!["c 2"]);
         assert_eq!(diff.only_inferno, vec!["b 3"]);
     }
 }

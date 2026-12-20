@@ -32,7 +32,7 @@ impl SelectedGnuObject {
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        "pyroclast-addr2line".clone_into(&mut command.program);
+        "hotlap-addr2line".clone_into(&mut command.program);
         Ok(command
             .env("PYRO_PRIMARY_NAME", logical_name)
             .env("PYRO_PRIMARY_CANONICAL", canonical_name)
@@ -46,7 +46,7 @@ fn selected_input(bytes: &[u8]) -> std::io::Result<File> {
     // supplies the already-selected bytes, never a relocated -e pathname.
     let fd = unsafe {
         libc::memfd_create(
-            c"pyroclast-gnu-primary".as_ptr(),
+            c"hotlap-gnu-primary".as_ptr(),
             libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
         )
     };

@@ -3,8 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pyroclast::perfdata::records::PERF_RECORD_MISC_CPUMODE_USER;
-use pyroclast::perfdata::samples::{
+use hotlap::perfdata::records::PERF_RECORD_MISC_CPUMODE_USER;
+use hotlap::perfdata::samples::{
     PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD, PERF_SAMPLE_TID, PERF_SAMPLE_TIME,
 };
 
@@ -128,7 +128,7 @@ fn assert_native_parity(data: &Path, home: &Path, expected: &[&str]) {
                 ("perf-script", script.as_bytes()),
                 ("fold", native_folded.stdout.as_slice()),
             ] {
-                let output = Command::new(env!("CARGO_BIN_EXE_pyroclast"))
+                let output = Command::new(env!("CARGO_BIN_EXE_hotlap"))
                     .args(["plumbing", command, mode, "--symbolizer", symbolizer])
                     .arg(data)
                     .env("HOME", home)
@@ -148,21 +148,21 @@ fn assert_native_parity(data: &Path, home: &Path, expected: &[&str]) {
                 );
             }
         }
-        let options = pyroclast::perfdata::fold::FoldOptions {
+        let options = hotlap::perfdata::fold::FoldOptions {
             inline: mode == "--inline",
             count_periods: true,
         };
-        let resolver = pyroclast::symbols::PerfSymbolResolver::from_object_resolver(
-            pyroclast::symbols::RustAddr2lineResolver::new(),
+        let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
+            hotlap::symbols::RustAddr2lineResolver::new(),
         )
         .with_debug_dir(debug.clone());
         let bytes = std::fs::read(data).unwrap();
         for folded in [
-            pyroclast::perfdata::fold::fold_perfdata_callchains_with_symbols(
+            hotlap::perfdata::fold::fold_perfdata_callchains_with_symbols(
                 &bytes, options, &resolver,
             )
             .unwrap(),
-            pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(data, options, &resolver)
+            hotlap::perfdata::fold::fold_perfdata_file_with_symbols(data, options, &resolver)
                 .unwrap(),
         ] {
             assert_eq!(
@@ -192,7 +192,7 @@ fn mapping(path: &Path, build_id: Option<u8>) -> Vec<u8> {
     let (kind, misc) = if build_id.is_some() {
         (
             10,
-            pyroclast::perfdata::records::PERF_RECORD_MISC_MMAP_BUILD_ID,
+            hotlap::perfdata::records::PERF_RECORD_MISC_MMAP_BUILD_ID,
         )
     } else {
         (1, 0)
@@ -222,7 +222,7 @@ fn native_perf_stream_build_ids_obey_delivery_order_and_keep_loaded_symbols() {
     let cached = compile_elf(root.path(), "cached_leaf", 0x22);
     let home = root.path().join("home");
     let debug = home.join(".debug");
-    let cache = pyroclast::symbols::perf_build_id_elf_path(&debug, &"22".repeat(20));
+    let cache = hotlap::symbols::perf_build_id_elf_path(&debug, &"22".repeat(20));
     std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
     std::fs::copy(cached, cache).unwrap();
     let mapping = mapping(&live, None);
@@ -289,7 +289,7 @@ fn native_perf_discovered_elf_id_distinguishes_a_later_mmap2_identity() {
     let live = compile_elf(root.path(), "live_leaf", 0x11);
     let cached = compile_elf(root.path(), "cached_leaf", 0x22);
     let home = root.path().join("home");
-    let cache = pyroclast::symbols::perf_build_id_elf_path(&home.join(".debug"), &"22".repeat(20));
+    let cache = hotlap::symbols::perf_build_id_elf_path(&home.join(".debug"), &"22".repeat(20));
     std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
     std::fs::copy(cached, cache).unwrap();
     let data = root.path().join("remapped.perf.data");
@@ -317,7 +317,7 @@ fn native_perf_discovered_elf_id_selects_its_build_id_cache() {
     let live = compile_elf(root.path(), "live_leaf", 0x11);
     let cached = compile_elf(root.path(), "cached_auto_leaf", 0x11);
     let home = root.path().join("home");
-    let cache = pyroclast::symbols::perf_build_id_elf_path(&home.join(".debug"), &"11".repeat(20));
+    let cache = hotlap::symbols::perf_build_id_elf_path(&home.join(".debug"), &"11".repeat(20));
     std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
     std::fs::copy(cached, cache).unwrap();
     let data = root.path().join("auto-cache.perf.data");
@@ -339,7 +339,7 @@ fn native_perf_failed_dso_load_is_not_retried_after_a_stream_build_id() {
     let live = root.path().join("missing.elf");
     let cached = compile_elf(root.path(), "cached_leaf", 0x22);
     let home = root.path().join("home");
-    let cache = pyroclast::symbols::perf_build_id_elf_path(&home.join(".debug"), &"22".repeat(20));
+    let cache = hotlap::symbols::perf_build_id_elf_path(&home.join(".debug"), &"22".repeat(20));
     std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
     std::fs::copy(cached, cache).unwrap();
     let data = root.path().join("missing.perf.data");
@@ -367,7 +367,7 @@ fn native_perf_cleared_build_id_retains_loaded_symbols_when_mmap2_enriches_it() 
     let live = compile_elf(root.path(), "live_leaf", 0x11);
     let cached = compile_elf(root.path(), "cached_leaf", 0x22);
     let home = root.path().join("home");
-    let cache = pyroclast::symbols::perf_build_id_elf_path(&home.join(".debug"), &"22".repeat(20));
+    let cache = hotlap::symbols::perf_build_id_elf_path(&home.join(".debug"), &"22".repeat(20));
     std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
     std::fs::copy(cached, cache).unwrap();
     let mut clear = build_id(&live, PERF_RECORD_MISC_CPUMODE_USER);
@@ -401,7 +401,7 @@ fn native_perf_stream_build_id_preserves_lookup_order_of_loaded_dsos() {
     let home = root.path().join("home");
     for (name, id) in [("cached_first", 0x11), ("cached_second", 0x22)] {
         let cached = compile_elf(root.path(), name, id);
-        let cache = pyroclast::symbols::perf_build_id_elf_path(
+        let cache = hotlap::symbols::perf_build_id_elf_path(
             &home.join(".debug"),
             &format!("{id:02x}").repeat(20),
         );

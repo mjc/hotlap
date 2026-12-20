@@ -8,17 +8,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use pyroclast::backends::heaptrack::HeaptrackBackend;
-use pyroclast::backends::offcpu::{OffcpuBackend, OffcpuMethod};
-use pyroclast::backends::{ProfileRequest, ProfilerBackend, WorkloadOutcome};
-use pyroclast::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
-use pyroclast::parsers::heaptrack::parse_heaptrack_summary;
-use pyroclast::process::{CommandOutput, CommandPurpose, CommandRunner, CommandSpec};
+use hotlap::backends::heaptrack::HeaptrackBackend;
+use hotlap::backends::offcpu::{OffcpuBackend, OffcpuMethod};
+use hotlap::backends::{ProfileRequest, ProfilerBackend, WorkloadOutcome};
+use hotlap::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
+use hotlap::parsers::heaptrack::parse_heaptrack_summary;
+use hotlap::process::{CommandOutput, CommandPurpose, CommandRunner, CommandSpec};
 
-const ACTOR_MODE: &str = "PYROCLAST_HEAPTRACK_ACTOR_MODE";
-const ACTOR_READY: &str = "PYROCLAST_HEAPTRACK_ACTOR_READY";
-const ACTOR_RELEASE: &str = "PYROCLAST_HEAPTRACK_ACTOR_RELEASE";
-const ACTOR_SIGNAL: &str = "PYROCLAST_HEAPTRACK_ACTOR_SIGNAL";
+const ACTOR_MODE: &str = "HOTLAP_HEAPTRACK_ACTOR_MODE";
+const ACTOR_READY: &str = "HOTLAP_HEAPTRACK_ACTOR_READY";
+const ACTOR_RELEASE: &str = "HOTLAP_HEAPTRACK_ACTOR_RELEASE";
+const ACTOR_SIGNAL: &str = "HOTLAP_HEAPTRACK_ACTOR_SIGNAL";
 
 #[derive(Clone, Debug)]
 struct ProcessIdentity {
@@ -239,7 +239,7 @@ fn spawn_profile(root: &Path, mode: &str) -> Probe {
     let heaptrack_print = path_on_path("heaptrack_print");
     assert_eq!(heaptrack.parent(), heaptrack_print.parent());
     let out = root.join("run");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pyroclast"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hotlap"));
     command
         .args(["memory", "--json", "--out"])
         .arg(&out)
@@ -258,10 +258,10 @@ fn spawn_profile(root: &Path, mode: &str) -> Probe {
             std::fs::File::create(root.join("stderr")).unwrap(),
         ));
 
-    let child = ChildGuard::new(command.spawn().expect("start Pyroclast"))
-        .track_recorder(heaptrack.clone());
+    let child =
+        ChildGuard::new(command.spawn().expect("start Hotlap")).track_recorder(heaptrack.clone());
     let leader = ProcessIdentity::read(i32::try_from(child.child.as_ref().unwrap().id()).unwrap())
-        .expect("read Pyroclast identity");
+        .expect("read Hotlap identity");
     let mut probe = Probe {
         child: child.into_inner(),
         leader,
@@ -284,16 +284,16 @@ fn spawn_profile(root: &Path, mode: &str) -> Probe {
         probe.exit_code(),
         std::fs::read_to_string(root.join("stderr")).unwrap_or_default()
     );
-    let cli = ProcessIdentity::read(probe.leader.pid).expect("refreshed Pyroclast identity");
+    let cli = ProcessIdentity::read(probe.leader.pid).expect("refreshed Hotlap identity");
     assert_eq!(cli.start, probe.leader.start);
     assert_eq!(cli.group, probe.leader.group);
     let cli_args: Vec<_> = cli.command.split(|byte| *byte == 0).collect();
     assert!(
         cli_args
             .iter()
-            .any(|arg| { *arg == env!("CARGO_BIN_EXE_pyroclast").as_bytes() })
+            .any(|arg| { *arg == env!("CARGO_BIN_EXE_hotlap").as_bytes() })
             && cli_args.iter().any(|arg| *arg == b"memory"),
-        "Pyroclast command line was not ready at actor barrier: {}",
+        "Hotlap command line was not ready at actor barrier: {}",
         String::from_utf8_lossy(&cli.command)
     );
     probe.leader = cli;
@@ -518,7 +518,7 @@ fn parent_sigint_with_graceful_actor_exit_130_finalizes_native_heaptrack_data() 
     let probe = spawn_profile(root.path(), "handled-sigint");
     assert!(
         probe.leader.signal(libc::SIGINT),
-        "verified Pyroclast SIGINT; captured={:?}, current={:?}",
+        "verified Hotlap SIGINT; captured={:?}, current={:?}",
         probe.leader,
         ProcessIdentity::read(probe.leader.pid)
     );

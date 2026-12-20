@@ -1747,10 +1747,8 @@ mod tests {
         // paths starting with /tmp/jitted- use map__start(al->map) as the
         // DWFL base instead of map__start(al->map) - map__pgoff(al->map).
         let current_exe = std::env::current_exe().expect("current exe");
-        let jitted_path = std::path::PathBuf::from(format!(
-            "/tmp/jitted-pyroclast-test-{}.so",
-            std::process::id()
-        ));
+        let jitted_path =
+            std::path::PathBuf::from(format!("/tmp/jitted-hotlap-test-{}.so", std::process::id()));
         std::fs::copy(&current_exe, &jitted_path).expect("copy test object");
         let bytes = std::fs::read(&jitted_path).expect("read jitted object");
         let object = object::File::parse(&bytes[..]).expect("parse jitted object");

@@ -66,7 +66,7 @@ struct PerfSchedThread {
     run_ms: f64,
 }
 
-pub const OFFCPU_PID_ENV: &str = "PYROCLAST_OFFCPU_TARGET_PID";
+pub const OFFCPU_PID_ENV: &str = "HOTLAP_OFFCPU_TARGET_PID";
 
 #[must_use]
 pub fn build_bpftrace_offcpu_command(profiled_command: String, duration_secs: u32) -> CommandSpec {
@@ -299,7 +299,7 @@ where
             "sh".to_string(),
             "-c".to_string(),
             format!("printf '%s\\n' \"$$\" > \"${OFFCPU_PID_ENV}\"; exec \"$@\""),
-            "pyroclast-offcpu-launch".to_string(),
+            "hotlap-offcpu-launch".to_string(),
         ]
         .into_iter()
         .chain(request.command.clone())
@@ -365,7 +365,7 @@ where
         // bpftrace's status describes the recorder, not its -c child. A private
         // supervisor waits once for the workload, independently of recorder I/O.
         let private = tempfile::Builder::new()
-            .prefix("pyroclast-offcpu-")
+            .prefix("hotlap-offcpu-")
             .tempdir_in("/tmp")?;
         let status_path = private.path().join("status");
         let data_path = private.path().join("recorder");

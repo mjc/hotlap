@@ -1,13 +1,13 @@
 use clap::Parser as _;
 use std::sync::Mutex;
 
-use pyroclast::backends::macos_xctrace::{MacosXctraceBackend, build_xctrace_export_cpu_command};
-use pyroclast::backends::{ProfileRequest, ProfilerBackend};
-use pyroclast::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
-use pyroclast::process::{CommandOutput, CommandRunner, CommandSpec};
+use hotlap::backends::macos_xctrace::{MacosXctraceBackend, build_xctrace_export_cpu_command};
+use hotlap::backends::{ProfileRequest, ProfilerBackend};
+use hotlap::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
+use hotlap::process::{CommandOutput, CommandRunner, CommandSpec};
 
 fn default_request(out_dir: std::path::PathBuf) -> ProfileRequest {
-    let cli = pyroclast::cli::Cli::try_parse_from(["pyroclast", "cpu", "--", "workload"]).unwrap();
+    let cli = hotlap::cli::Cli::try_parse_from(["hotlap", "cpu", "--", "workload"]).unwrap();
     let invocation = cli.command.profile_invocation().unwrap();
     ProfileRequest {
         kind: invocation.kind,
@@ -31,7 +31,7 @@ fn default_request(out_dir: std::path::PathBuf) -> ProfileRequest {
 fn assert_rejected_before_invocation(change: impl FnOnce(&mut ProfileRequest), setting: &str) {
     let root = tempfile::tempdir().unwrap();
     let mut request = default_request(root.path().join("reused-run"));
-    let layout = pyroclast::artifacts::ArtifactLayout::new(request.out_dir.clone());
+    let layout = hotlap::artifacts::ArtifactLayout::new(request.out_dir.clone());
     std::fs::create_dir_all(layout.root()).unwrap();
     let stale = [
         layout.run_json(),
@@ -101,7 +101,7 @@ fn rejects_custom_duration_before_invocation() {
 fn rejects_offcpu_method_before_invocation() {
     assert_rejected_before_invocation(
         |request| {
-            request.offcpu_method = Some(pyroclast::backends::offcpu::OffcpuMethod::PerfSched);
+            request.offcpu_method = Some(hotlap::backends::offcpu::OffcpuMethod::PerfSched);
         },
         "offcpu",
     );
@@ -174,7 +174,7 @@ fn macos_xctrace_backend_writes_cpu_summary_artifacts() {
     assert_eq!(runner.programs(), vec!["xctrace"; 3]);
     assert_eq!(
         result.manifest.actual_backend,
-        pyroclast::manifest::BackendName::MacosXctrace
+        hotlap::manifest::BackendName::MacosXctrace
     );
 }
 
@@ -391,7 +391,7 @@ fn attaches_by_pid_and_renders_native_weighted_stacks() {
     );
     let svg = std::fs::read_to_string(result.layout.flamegraph_svg()).unwrap();
     assert!(svg.contains("cycles"));
-    let profile = pyroclast::flamegraph::analysis::parse_flamegraph(&svg).unwrap();
+    let profile = hotlap::flamegraph::analysis::parse_flamegraph(&svg).unwrap();
     assert_eq!(profile.total_samples, 2_024_198);
 }
 
@@ -428,8 +428,8 @@ fn system_trace(kind: &str, schema: &str, xml: &'static str) -> Result<serde_jso
         xml: Some(xml),
         ..Default::default()
     };
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         kind,
         "--json",
         "--out",
@@ -437,7 +437,7 @@ fn system_trace(kind: &str, schema: &str, xml: &'static str) -> Result<serde_jso
         "--",
         "workload",
     ]);
-    let output = pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos")
+    let output = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos")
         .map_err(|e| e.to_string())?;
     let manifest: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
     assert_eq!(manifest["measurement"]["template"], "System Trace");
@@ -486,8 +486,8 @@ fn reports_target_thread_waits_without_launch_suspension_or_preemption() {
             switch_xml: Some(cs_xml),
             ..Default::default()
         };
-        let cli = pyroclast::cli::Cli::parse_from([
-            "pyroclast",
+        let cli = hotlap::cli::Cli::parse_from([
+            "hotlap",
             kind,
             "--json",
             "--out",
@@ -495,8 +495,7 @@ fn reports_target_thread_waits_without_launch_suspension_or_preemption() {
             "--",
             "workload",
         ]);
-        let output =
-            pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos").unwrap();
+        let output = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos").unwrap();
         let manifest: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
         assert_eq!(manifest["measurement"]["template"], "System Trace");
         assert_eq!(manifest["measurement"]["weight_unit"], "nanoseconds");
@@ -529,7 +528,7 @@ fn reports_target_thread_waits_without_launch_suspension_or_preemption() {
         assert_eq!(folded, "main;__ulock_wait 100\n");
         let svg = std::fs::read_to_string(root.path().join("flamegraph.svg")).unwrap();
         assert!(svg.contains("nanoseconds"));
-        let parsed = pyroclast::flamegraph::analysis::parse_flamegraph(&svg).unwrap();
+        let parsed = hotlap::flamegraph::analysis::parse_flamegraph(&svg).unwrap();
         assert_eq!(parsed.total_samples, 100);
         assert!(
             manifest["artifacts"]
@@ -558,8 +557,8 @@ fn rejects_missing_target_and_invalid_system_trace_intervals() {
         switch_xml: Some("<table></table>"),
         ..Default::default()
     };
-    let cli = pyroclast::cli::Cli::parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
         "offcpu",
         "--json",
         "--out",
@@ -568,7 +567,7 @@ fn rejects_missing_target_and_invalid_system_trace_intervals() {
         "workload",
     ]);
     assert!(
-        pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos")
+        hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos")
             .unwrap_err()
             .to_string()
             .contains("no xctrace")

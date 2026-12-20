@@ -525,6 +525,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
+name = "hotlap"
+version = "0.1.0"
+dependencies = [
+ "addr2line",
+ "blake3",
+ "cargo_metadata",
+ "clap",
+ "framehop",
+ "gimli 0.34.1",
+ "hashbrown 0.17.2",
+ "inferno",
+ "libc",
+ "memchr",
+ "memmap2",
+ "object",
+ "proptest",
+ "quick-xml 0.42.0",
+ "roxmltree",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "smallvec",
+ "tempfile",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -746,33 +773,6 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
-]
-
-[[package]]
-name = "pyroclast"
-version = "0.1.0"
-dependencies = [
- "addr2line",
- "blake3",
- "cargo_metadata",
- "clap",
- "framehop",
- "gimli 0.34.1",
- "hashbrown 0.17.2",
- "inferno",
- "libc",
- "memchr",
- "memmap2",
- "object",
- "proptest",
- "quick-xml 0.42.0",
- "roxmltree",
- "rustc-hash",
- "serde",
- "serde_json",
- "signal-hook",
- "smallvec",
- "tempfile",
 ]
 
 [[package]]

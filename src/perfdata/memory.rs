@@ -285,8 +285,8 @@ mod tests {
         use std::process::{Child, Command, Stdio};
         use std::time::{Duration, Instant};
 
-        const CASE: &str = "PYROCLAST_DSO_FD_CHILD";
-        const ROOT: &str = "PYROCLAST_DSO_FD_ROOT";
+        const CASE: &str = "HOTLAP_DSO_FD_CHILD";
+        const ROOT: &str = "HOTLAP_DSO_FD_ROOT";
         const SUCCESS: &str = "dso-fd-pressure-ok";
         struct OwnedChild(Option<Child>);
         impl Drop for OwnedChild {

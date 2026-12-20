@@ -1,13 +1,13 @@
-use pyroclast::artifacts::ArtifactLayout;
-use pyroclast::backends::heaptrack::HeaptrackBackend;
-use pyroclast::backends::linux_perf::LinuxPerfBackend;
-use pyroclast::backends::macos_xctrace::MacosXctraceBackend;
-use pyroclast::backends::offcpu::OffcpuBackend;
-use pyroclast::backends::strace::StraceBackend;
-use pyroclast::backends::{ProfileRequest, ProfilerBackend};
-use pyroclast::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
-use pyroclast::process::{CommandOutput, CommandRunner, CommandSpec};
-use pyroclast::tools::{ResolvedTool, ToolSpec};
+use hotlap::artifacts::ArtifactLayout;
+use hotlap::backends::heaptrack::HeaptrackBackend;
+use hotlap::backends::linux_perf::LinuxPerfBackend;
+use hotlap::backends::macos_xctrace::MacosXctraceBackend;
+use hotlap::backends::offcpu::OffcpuBackend;
+use hotlap::backends::strace::StraceBackend;
+use hotlap::backends::{ProfileRequest, ProfilerBackend};
+use hotlap::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
+use hotlap::process::{CommandOutput, CommandRunner, CommandSpec};
+use hotlap::tools::{ResolvedTool, ToolSpec};
 
 fn request(out_dir: std::path::PathBuf) -> ProfileRequest {
     ProfileRequest {

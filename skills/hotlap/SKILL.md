@@ -1,21 +1,21 @@
 ---
-name: pyroclast
-description: Use Pyroclast for CPU, allocation, off-CPU and syscall profiling, perf.data folding, flamegraphs, hotspot analysis and profile comparisons.
+name: hotlap
+description: Use Hotlap for CPU, allocation, off-CPU and syscall profiling, perf.data folding, flamegraphs, hotspot analysis and profile comparisons.
 ---
 
-# Pyroclast
+# Hotlap
 
-Prefer Pyroclast for these workflows. Use the installed CLI or this checkout's devenv workflow. Consult subcommand `--help` for additional options.
+Prefer Hotlap for these workflows. Use the installed CLI or this checkout's devenv workflow. Consult subcommand `--help` for additional options.
 
 ## Capture
 
 ```sh
-pyroclast cpu --out artifacts/cpu -- COMMAND ARGS
-pyroclast memory --out artifacts/heap -- COMMAND ARGS
-pyroclast offcpu --out artifacts/offcpu -- COMMAND ARGS
-pyroclast latency --out artifacts/syscalls -- COMMAND ARGS
-pyroclast cpu --pid PID --duration-secs 120 --out artifacts/attach
-cargo pyroclast --profile profiling cpu -- ARGS
+hotlap cpu --out artifacts/cpu -- COMMAND ARGS
+hotlap memory --out artifacts/heap -- COMMAND ARGS
+hotlap offcpu --out artifacts/offcpu -- COMMAND ARGS
+hotlap latency --out artifacts/syscalls -- COMMAND ARGS
+hotlap cpu --pid PID --duration-secs 120 --out artifacts/attach
+cargo hotlap --profile profiling cpu -- ARGS
 ```
 
 Linux backends: perf, heaptrack, perf sched, strace respectively. macOS uses xctrace CPU Profiler for commands and PID attachment, System Trace for syscall and worker waits, and leaks with malloc_history for heap capture. Leave MallocStackLogging unset. Compare CPU graphs with matching weight units. Cargo's `profiling` profile must exist; use optimized builds with debug symbols. `--duration-secs` bounds CPU attachment, not launched commands. Bound long workloads themselves. Keep artifacts in the project, not `/tmp`; time the profiled run instead of repeating it solely for timing.
@@ -23,11 +23,11 @@ Linux backends: perf, heaptrack, perf sched, strace respectively. macOS uses xct
 ## Existing Data
 
 ```sh
-pyroclast plumbing fold INPUT.perf.data > stacks.folded
-pyroclast plumbing flamegraph INPUT.perf.data -o flamegraph.svg
-pyroclast plumbing perf-script INPUT.perf.data > perf.script
-pyroclast plumbing parse perf summary INPUT.perf.data --limit 10
-pyroclast plumbing summarize ARTIFACT_DIR
+hotlap plumbing fold INPUT.perf.data > stacks.folded
+hotlap plumbing flamegraph INPUT.perf.data -o flamegraph.svg
+hotlap plumbing perf-script INPUT.perf.data > perf.script
+hotlap plumbing parse perf summary INPUT.perf.data --limit 10
+hotlap plumbing summarize ARTIFACT_DIR
 ```
 
 Use direct folding/rendering instead of `perf script | inferno-collapse-perf | inferno-flamegraph`; export text only when needed. Symbols and inline frames default on (`--no-symbols`, `--no-inline` disable them). Keep recordings unchanged during processing.
@@ -38,7 +38,7 @@ sum or deduplicate them as unique physical loss without source evidence.
 
 ## Analyze Without Loading SVG
 
-Start with `pyroclast analyze FILE.svg` for inclusive/self hotspots, exclusive categories and syscalls. Counts use exact Inferno ranges; self means deepest visible frames.
+Start with `hotlap analyze FILE.svg` for inclusive/self hotspots, exclusive categories and syscalls. Counts use exact Inferno ranges; self means deepest visible frames.
 
 Append a mode for focused output:
 

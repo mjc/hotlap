@@ -1,10 +1,10 @@
 use std::sync::Mutex;
 
-use pyroclast::backends::offcpu::{OffcpuBackend, OffcpuMethod};
-use pyroclast::backends::{ProfileRequest, ProfilerBackend};
-use pyroclast::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
-use pyroclast::perfdata::samples::{PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_IP, PERF_SAMPLE_TID};
-use pyroclast::process::{CommandOutput, CommandRunner, CommandSpec};
+use hotlap::backends::offcpu::{OffcpuBackend, OffcpuMethod};
+use hotlap::backends::{ProfileRequest, ProfilerBackend};
+use hotlap::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
+use hotlap::perfdata::samples::{PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_IP, PERF_SAMPLE_TID};
+use hotlap::process::{CommandOutput, CommandRunner, CommandSpec};
 
 #[test]
 fn offcpu_backend_defaults_to_perf_sched_summary_artifacts() {
@@ -249,7 +249,7 @@ fn run_fixture_bpftrace(command: &CommandSpec, data: &[u8]) -> std::io::Result<C
     let mut launcher = command.clone();
     launcher.program = argv[0].into();
     launcher.args = argv[1..].iter().map(|arg| (*arg).into()).collect();
-    let mut output = pyroclast::process::RealCommandRunner::default().run(&launcher)?;
+    let mut output = hotlap::process::RealCommandRunner::default().run(&launcher)?;
     assert_eq!(
         output.status_code,
         Some(0),
@@ -403,7 +403,7 @@ impl CommandRunner for RecordingOffcpuRunner {
                 b"@offcpu[\n    55 tokio::runtime::park+12 (/bin/app)\n    44 app::serve+7 (/bin/app)\n]: 1500\n");
         }
         for (key, value) in &command.env {
-            if key == "PYROCLAST_OFFCPU_TARGET_PID" {
+            if key == "HOTLAP_OFFCPU_TARGET_PID" {
                 std::fs::write(value, "42\n")?;
             }
         }

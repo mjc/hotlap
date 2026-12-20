@@ -1,8 +1,8 @@
-use proptest::prelude::*;
-use proptest::string::string_regex;
-use pyroclast::flamegraph::analysis::{
+use hotlap::flamegraph::analysis::{
     FlamegraphEntry, categorize_flamegraph_frame, diff_flamegraphs, parse_flamegraph, top_entries,
 };
+use proptest::prelude::*;
+use proptest::string::string_regex;
 
 #[test]
 fn parses_inferno_sample_ranges() {
@@ -289,8 +289,8 @@ fn analyze_shortcut_reports_inclusive_self_categories_and_syscalls() {
         ),
     )
     .expect("SVG");
-    let cli = pyroclast::cli::Cli::try_parse_from([
-        "pyroclast",
+    let cli = hotlap::cli::Cli::try_parse_from([
+        "hotlap",
         "analyze",
         path.to_str().expect("path"),
         "--json",
@@ -298,7 +298,7 @@ fn analyze_shortcut_reports_inclusive_self_categories_and_syscalls() {
         "1",
     ])
     .expect("analyze shortcut");
-    let output = pyroclast::run_parsed_cli(cli).expect("analysis");
+    let output = hotlap::run_parsed_cli(cli).expect("analysis");
     let report: serde_json::Value = serde_json::from_str(&output.stdout).expect("JSON");
     assert_eq!(report["total_samples"], 100);
     assert_eq!(report["inclusive"].as_array().expect("inclusive").len(), 1);
@@ -459,7 +459,7 @@ fn analyze_binary_prints_compact_text_report_without_running_a_profiler() {
     )
     .expect("SVG");
     std::fs::write(&path, svg).expect("write SVG");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pyroclast"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"))
         .arg("analyze")
         .arg(&path)
         .args(["--limit", "1"])
@@ -529,7 +529,7 @@ fn malformed_title_metadata_never_panics_in_analyzer_modes() {
     )
     .unwrap();
     for mode in ["top", "search", "syscalls", "summary", "diff", "analyze"] {
-        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_pyroclast"));
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"));
         if mode == "analyze" {
             command.arg("analyze");
         } else {
@@ -575,8 +575,8 @@ fn analyze_svg(
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("profile.svg");
     std::fs::write(&path, svg)?;
-    let output = pyroclast::run_cli([
-        "pyroclast",
+    let output = hotlap::run_cli([
+        "hotlap",
         "plumbing",
         "parse",
         "flamegraph",

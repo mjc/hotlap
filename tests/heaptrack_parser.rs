@@ -1,8 +1,8 @@
-use proptest::prelude::*;
-use proptest::string::string_regex;
-use pyroclast::parsers::heaptrack::{
+use hotlap::parsers::heaptrack::{
     HeaptrackSummary, parse_heaptrack_summary, render_heaptrack_summary_text,
 };
+use proptest::prelude::*;
+use proptest::string::string_regex;
 
 #[test]
 fn parses_heaptrack_summary_totals() {

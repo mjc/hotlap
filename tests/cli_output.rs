@@ -1,6 +1,6 @@
 use std::io::{Error, ErrorKind, Write};
 
-use pyroclast::{CliOutput, write_cli_output};
+use hotlap::{CliOutput, write_cli_output};
 
 #[test]
 fn ignores_broken_pipe_when_writing_stdout() {

@@ -1,6 +1,5 @@
-use proptest::prelude::*;
-use pyroclast::perfdata::header::parse_header;
-use pyroclast::perfdata::records::{
+use hotlap::perfdata::header::parse_header;
+use hotlap::perfdata::records::{
     PERF_RECORD_MISC_COMM_EXEC, ParsedRecord, PerfRecord, PerfRecordHeader, iter_records,
     parse_aux_output_hw_id_record, parse_aux_record, parse_bpf_event_record,
     parse_callchain_deferred_record, parse_cgroup_record, parse_comm_record, parse_exit_record,
@@ -11,6 +10,7 @@ use pyroclast::perfdata::records::{
     parse_text_poke_record, parse_throttle_record, parse_unthrottle_record,
     supported_perf_record_types,
 };
+use proptest::prelude::*;
 
 #[test]
 fn parses_perf_record_header() {
@@ -116,7 +116,7 @@ fn dispatches_comm_record_by_perf_record_type() {
 
     assert_eq!(
         parsed,
-        ParsedRecord::Comm(pyroclast::perfdata::records::CommRecord {
+        ParsedRecord::Comm(hotlap::perfdata::records::CommRecord {
             pid: 123,
             tid: 456,
             comm: "sftp-s3".into(),
@@ -127,7 +127,7 @@ fn dispatches_comm_record_by_perf_record_type() {
 
 #[test]
 fn dispatches_comm_exec_misc_flag() {
-    let payload = comm_payload_from(123, 456, "pyroclast");
+    let payload = comm_payload_from(123, 456, "hotlap");
     let record = PerfRecord {
         offset: 104,
         header: PerfRecordHeader {
@@ -142,7 +142,7 @@ fn dispatches_comm_exec_misc_flag() {
 
     assert!(matches!(
         parsed,
-        ParsedRecord::Comm(pyroclast::perfdata::records::CommRecord { is_exec: true, .. })
+        ParsedRecord::Comm(hotlap::perfdata::records::CommRecord { is_exec: true, .. })
     ));
 }
 
@@ -183,7 +183,7 @@ fn dispatches_mmap_record_by_perf_record_type() {
 
     assert_eq!(
         parsed,
-        ParsedRecord::Mmap(pyroclast::perfdata::records::MmapRecord {
+        ParsedRecord::Mmap(hotlap::perfdata::records::MmapRecord {
             pid: 123,
             tid: 456,
             start: 0x7f00,
@@ -1083,7 +1083,7 @@ proptest! {
 
         prop_assert_eq!(
             parse_record(perf_record_with_misc(3, comm_misc, &comm_payload)).expect("comm"),
-            ParsedRecord::Comm(pyroclast::perfdata::records::CommRecord {
+            ParsedRecord::Comm(hotlap::perfdata::records::CommRecord {
                 pid,
                 tid,
                 comm: comm.into(),
@@ -1093,7 +1093,7 @@ proptest! {
 
         prop_assert_eq!(
             parse_record(perf_record_with_misc(9, misc, &sample_payload)).expect("sample"),
-            ParsedRecord::Sample(pyroclast::perfdata::records::SamplePayloadRecord {
+            ParsedRecord::Sample(hotlap::perfdata::records::SamplePayloadRecord {
                 misc,
                 payload: sample_payload,
             })

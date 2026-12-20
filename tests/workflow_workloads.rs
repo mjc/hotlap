@@ -24,7 +24,7 @@ fn heap_workflow_matrix_times_matching_targets_and_keeps_native_analysis_separat
     assert_eq!(
         rows[1]["stages"][0]["argv"],
         serde_json::json!([
-            "{pyroclast}",
+            "{hotlap}",
             "profile",
             "--kind",
             "memory",

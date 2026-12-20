@@ -4,7 +4,7 @@ set -euo pipefail
 helper=$1
 oracle=$2
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/pyroclast-gnu-portable.XXXXXX")
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/hotlap-gnu-portable.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 flags=()
 if [[ -n ${PYRO_FIXTURE_TARGET:-} ]]; then

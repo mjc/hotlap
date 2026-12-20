@@ -1,10 +1,10 @@
 use std::sync::Mutex;
 
-use pyroclast::backends::heaptrack::HeaptrackBackend;
-use pyroclast::backends::{ProfileRequest, ProfilerBackend};
-use pyroclast::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
-use pyroclast::process::{CommandOutput, CommandRunner, CommandSpec};
-use pyroclast::tools::{ResolvedTool, ToolSource, ToolSpec};
+use hotlap::backends::heaptrack::HeaptrackBackend;
+use hotlap::backends::{ProfileRequest, ProfilerBackend};
+use hotlap::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
+use hotlap::process::{CommandOutput, CommandRunner, CommandSpec};
+use hotlap::tools::{ResolvedTool, ToolSource, ToolSpec};
 
 #[test]
 fn heaptrack_backend_writes_heap_summary_artifacts() {
@@ -70,7 +70,7 @@ fn heaptrack_backend_writes_heap_summary_artifacts() {
     );
     assert_eq!(
         result.manifest.actual_backend,
-        pyroclast::manifest::BackendName::Heaptrack
+        hotlap::manifest::BackendName::Heaptrack
     );
 }
 

@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
+use hotlap::artifacts::ArtifactLayout;
+use hotlap::cli::{PerfCallGraph, PerfEvent, ProfileKind};
+use hotlap::manifest::{BackendName, NativeMeasurement, RequestedControls, RunManifest};
+use hotlap::symbols::SymbolizerKind;
+use hotlap::tools::{ToolSource, ToolVersion};
 use proptest::prelude::*;
 use proptest::string::string_regex;
-use pyroclast::artifacts::ArtifactLayout;
-use pyroclast::cli::{PerfCallGraph, PerfEvent, ProfileKind};
-use pyroclast::manifest::{BackendName, NativeMeasurement, RequestedControls, RunManifest};
-use pyroclast::symbols::SymbolizerKind;
-use pyroclast::tools::{ToolSource, ToolVersion};
 
 #[test]
 fn artifact_layout_uses_required_file_names() {
@@ -73,7 +73,7 @@ fn manifest_serializes_core_run_fields() {
     let manifest = RunManifest {
         name: None,
         command: vec!["cargo".to_string(), "check".to_string()],
-        cwd: "/work/pyroclast".into(),
+        cwd: "/work/hotlap".into(),
         profile_kind: ProfileKind::Cpu,
         requested_backend: BackendName::LinuxPerf,
         actual_backend: BackendName::LinuxPerf,

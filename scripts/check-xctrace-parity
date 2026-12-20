@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Record through Pyroclast; independently export and query Apple's trace with XSLT.
+# Record through Hotlap; independently export and query Apple's trace with XSLT.
 set -euo pipefail
 export LC_ALL=C
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 [ "$(uname -s)" = Darwin ] || { echo 'xctrace parity requires a native Darwin host' >&2; exit 1; }
 [ "$#" = 0 ] || { echo 'xctrace parity requires a fresh recording, not an existing trace' >&2; exit 1; }
 target=${CARGO_TARGET_DIR:-$repo/target}
-pyroclast=${PYROCLAST_BIN:-$target/release/pyroclast}
-[ -x "$pyroclast" ] || { echo "missing release binary: $pyroclast" >&2; exit 1; }
+hotlap=${HOTLAP_BIN:-$target/release/hotlap}
+[ -x "$hotlap" ] || { echo "missing release binary: $hotlap" >&2; exit 1; }
 for tool in cc xctrace xsltproc jq; do
     command -v "$tool" >/dev/null || { echo "missing xctrace parity tool: $tool" >&2; exit 1; }
 done
@@ -21,9 +21,9 @@ else
 fi
 echo "native xctrace parity capture: $scratch" >&2
 cc -O2 -g -fno-omit-frame-pointer "$repo/scripts/oracle/xctrace-workload.c" -o "$scratch/workload"
-"$pyroclast" cpu --json --out "$scratch/run" -- "$scratch/workload" "$scratch/workload.pid" > "$scratch/manifest.json"
+"$hotlap" cpu --json --out "$scratch/run" -- "$scratch/workload" "$scratch/workload.pid" > "$scratch/manifest.json"
 trace="$scratch/run/profile.raw.xctrace.trace"
-[ -d "$trace" ] || { echo 'Pyroclast produced no native trace bundle' >&2; exit 1; }
+[ -d "$trace" ] || { echo 'Hotlap produced no native trace bundle' >&2; exit 1; }
 pid=$(cat "$scratch/run/xctrace-target.pid")
 case "$pid" in ''|*[!0-9]*) echo 'invalid recorded target PID' >&2; exit 1 ;; esac
 [ "$pid" -gt 0 ] && [ "$pid" = "$(cat "$scratch/workload.pid")" ] || {
@@ -32,7 +32,7 @@ case "$pid" in ''|*[!0-9]*) echo 'invalid recorded target PID' >&2; exit 1 ;; es
 jq -e '.actual_backend == "macos_xctrace" and .platform == "macos" and
     .exit_status == 0 and .measurement.source == "xctrace" and
     .measurement.template == "CPU Profiler"' "$scratch/run/run.json" >/dev/null
-# Use a second Apple export, not Pyroclast's XML or its XML parser.
+# Use a second Apple export, not Hotlap's XML or its XML parser.
 xctrace export --input "$trace" --output "$scratch/native.xml" \
     --xpath '//table[@schema="cpu-profile" or @schema="time-profile"]'
 if ! xsltproc --nonet --stringparam target-pid "$pid" \
@@ -43,7 +43,7 @@ if ! xsltproc --nonet --stringparam target-pid "$pid" \
         if ($units | length) != 1 then error("mixed native CPU weight units") else . end |
         {rows: map({symbol, weight}), total_weight: (map(.weight) | add), weight_unit: $units[0]} |
         if .total_weight <= 0 then error("zero native CPU weight") else . end |
-        if any(.rows[]; .symbol == "pyroclast_parity_hot_loop" and .weight > 0) then .
+        if any(.rows[]; .symbol == "hotlap_parity_hot_loop" and .weight > 0) then .
         else error("native export did not symbolicate the hot workload leaf") end
     ' > "$scratch/native-summary.json"; then
     echo "independent xctrace XML oracle failed: $scratch" >&2

@@ -54,12 +54,12 @@ fn path_search_matches_native_shell_execute_permissions() {
     }
 }
 
-use proptest::string::string_regex;
-use pyroclast::process::{CommandOutput, CommandRunner, CommandSpec};
-use pyroclast::tools::{
+use hotlap::process::{CommandOutput, CommandRunner, CommandSpec};
+use hotlap::tools::{
     ResolverContext, SystemToolResolver, ToolKind, ToolSource, ToolSpec, collect_tool_versions,
     find_executable_on_path, required_tools, tool_spec_named,
 };
+use proptest::string::string_regex;
 
 #[test]
 fn optional_gnu_backend_never_falls_back_to_system_addr2line_or_ephemeral_nix() {
@@ -83,9 +83,9 @@ fn optional_gnu_backend_never_falls_back_to_system_addr2line_or_ephemeral_nix() 
             false,
         ),
     );
-    let tool = tool_spec_named("pyroclast-addr2line").unwrap();
+    let tool = tool_spec_named("hotlap-addr2line").unwrap();
     let error = resolver.resolve(&tool).unwrap_err().to_string();
-    assert!(error.contains(".#pyroclast-addr2line"));
+    assert!(error.contains(".#hotlap-addr2line"));
     assert!(error.contains("--symbolizer rust-addr2line"));
     assert!(!required_tools("linux").contains(&tool));
 }
@@ -134,7 +134,7 @@ fn xctrace_probe_uses_native_version_subcommand() {
             })
         }
     }
-    let versions = collect_tool_versions(&XctraceVersion, &[pyroclast::tools::XCTRACE]);
+    let versions = collect_tool_versions(&XctraceVersion, &[hotlap::tools::XCTRACE]);
     assert_eq!(versions[0].version.as_deref(), Some("xctrace version 27.0"));
     assert!(versions[0].error.is_none());
 }

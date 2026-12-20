@@ -588,11 +588,11 @@ mod tests {
             assert!(!text.contains("no losses"));
 
             let artifact_dir = request.out_dir.to_str().expect("artifact path");
-            let replay = crate::run_cli(["pyroclast", "plumbing", "summarize", artifact_dir])
+            let replay = crate::run_cli(["hotlap", "plumbing", "summarize", artifact_dir])
                 .expect("summarize artifact text");
             assert_eq!(replay.stdout, text);
             let replay =
-                crate::run_cli(["pyroclast", "plumbing", "summarize", "--json", artifact_dir])
+                crate::run_cli(["hotlap", "plumbing", "summarize", "--json", artifact_dir])
                     .expect("summarize artifact JSON");
             assert_eq!(replay.stdout, json_text);
         }

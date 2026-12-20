@@ -1,7 +1,7 @@
-use pyroclast::process::{CommandRunner, CommandSpec, RealCommandRunner};
+use hotlap::process::{CommandRunner, CommandSpec, RealCommandRunner};
 
 #[cfg(unix)]
-fn command_session(script: &str) -> pyroclast::process::CommandSession {
+fn command_session(script: &str) -> hotlap::process::CommandSession {
     RealCommandRunner::default()
         .start_session(&CommandSpec::new("sh").args(["-c", script]))
         .unwrap()
@@ -157,7 +157,7 @@ fn session_rejects_interactive_and_initial_stdin_commands() {
 #[cfg(unix)]
 #[test]
 fn session_cancellation_interrupts_response_and_reaps_its_child() {
-    use pyroclast::process::CancellationScope;
+    use hotlap::process::CancellationScope;
     use std::time::Duration;
 
     let scope = CancellationScope::enter().unwrap();
@@ -178,7 +178,7 @@ fn session_cancellation_interrupts_response_and_reaps_its_child() {
 #[cfg(unix)]
 #[test]
 fn session_finalization_honors_first_cancellation_but_not_repeated_signals() {
-    use pyroclast::process::{CancellationScope, FinalizationScope};
+    use hotlap::process::{CancellationScope, FinalizationScope};
     use std::time::Duration;
 
     let scope = CancellationScope::enter().unwrap();
@@ -239,7 +239,7 @@ fn inherited_files_do_not_break_exec_failure_reporting() {
     let file = std::sync::Arc::new(tempfile::tempfile().unwrap());
     let error = RealCommandRunner::default()
         .run(
-            &CommandSpec::new("/definitely/missing/pyroclast-test-command")
+            &CommandSpec::new("/definitely/missing/hotlap-test-command")
                 .inherit_file("SELECTED_INPUT", file),
         )
         .unwrap_err();
@@ -363,7 +363,7 @@ fn real_runner_can_inherit_stderr_while_capturing_stdout() {
 #[cfg(unix)]
 #[test]
 fn cli_owned_writer_restores_nonblocking_flags_and_matches_native_write_status() {
-    use pyroclast::process::CliWriter;
+    use hotlap::process::CliWriter;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::fd::AsRawFd;
 
@@ -394,7 +394,7 @@ fn cli_owned_writer_restores_nonblocking_flags_and_matches_native_write_status()
 #[cfg(unix)]
 #[test]
 fn cli_owned_writer_restores_shared_descriptor_flags_after_broken_pipe() {
-    use pyroclast::process::CliWriter;
+    use hotlap::process::CliWriter;
     use std::io::Write;
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;

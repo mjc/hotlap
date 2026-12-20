@@ -1,18 +1,18 @@
 use std::sync::Mutex;
 
-use proptest::prelude::*;
-use proptest::string::string_regex;
-use pyroclast::benchmarks::{
+use hotlap::benchmarks::{
     BenchArgs, DEFAULT_BENCHMARK_INPUT, FoldBenchmarkReport, FoldComparisonReport,
     StreamingComparisonReport, compare_with_inferno_collapse,
     compare_with_inferno_collapse_with_symbols, export_perf_script, format_bench_output,
     format_comparison_report, run_bench_command, run_fold_benchmark,
     run_fold_benchmark_with_runner, run_inferno_collapse_benchmark,
 };
-use pyroclast::perfdata::samples::{
+use hotlap::perfdata::samples::{
     PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD, PERF_SAMPLE_TID,
 };
-use pyroclast::process::{CommandOutput, CommandRunner, CommandSpec};
+use hotlap::process::{CommandOutput, CommandRunner, CommandSpec};
+use proptest::prelude::*;
+use proptest::string::string_regex;
 
 #[test]
 fn fold_benchmark_reports_folded_output_size() {
@@ -130,9 +130,9 @@ fn inferno_collapse_benchmark_reports_folded_output_size() {
 #[cfg(target_os = "linux")]
 #[test]
 fn benchmark_generated_oracle_respects_inline_mode_with_real_dwarf_frames() {
+    use hotlap::benchmarks::run_streaming_comparison_with_symbols;
+    use hotlap::symbols::perf_dwarf_frame_names_from_object_bytes;
     use object::{Object, ObjectSegment, ObjectSymbol};
-    use pyroclast::benchmarks::run_streaming_comparison_with_symbols;
-    use pyroclast::symbols::perf_dwarf_frame_names_from_object_bytes;
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("inline.c");
     let binary = root.path().join("inline.so");
@@ -187,7 +187,7 @@ __attribute__((noinline)) unsigned profile_entry(unsigned x) { return inline_lea
         PERF_SAMPLE_IP
             | PERF_SAMPLE_TID
             | PERF_SAMPLE_CALLCHAIN
-            | pyroclast::perfdata::samples::PERF_SAMPLE_TIME,
+            | hotlap::perfdata::samples::PERF_SAMPLE_TIME,
         0,
         0,
     );
@@ -219,7 +219,7 @@ __attribute__((noinline)) unsigned profile_entry(unsigned x) { return inline_lea
     assert!(plain.comparison.matches, "{:?}", plain.comparison);
     assert!(inline.comparison.matches, "{:?}", inline.comparison);
     assert!(
-        inline.pyroclast_fold.folded_bytes > plain.pyroclast_fold.folded_bytes,
+        inline.hotlap_fold.folded_bytes > plain.hotlap_fold.folded_bytes,
         "real inline frames must change the workload output"
     );
 }
@@ -258,7 +258,7 @@ fn symbolized_fold_benchmark_keeps_module_fallback_without_a_perf_base_symbol() 
 }
 
 #[test]
-fn compares_pyroclast_folded_stacks_with_inferno_collapse() {
+fn compares_hotlap_folded_stacks_with_inferno_collapse() {
     let root = tempfile::tempdir().expect("tempdir");
     let perfdata = root.path().join("perf.data");
     let perf_script = root.path().join("perf-script.txt");
@@ -283,13 +283,13 @@ fn compares_pyroclast_folded_stacks_with_inferno_collapse() {
     let report =
         compare_with_inferno_collapse(&perfdata, &perf_script, &runner).expect("comparison");
 
-    assert_eq!(report.pyroclast_folded_lines, 1);
+    assert_eq!(report.hotlap_folded_lines, 1);
     assert_eq!(report.inferno_folded_lines, 1);
     assert!(report.matches);
     assert!(report.svg_matches);
-    assert_eq!(report.pyroclast_svg_bytes, 24);
+    assert_eq!(report.hotlap_svg_bytes, 24);
     assert_eq!(report.inferno_svg_bytes, 24);
-    assert_eq!(report.only_pyroclast, Vec::<String>::new());
+    assert_eq!(report.only_hotlap, Vec::<String>::new());
     assert_eq!(report.only_inferno, Vec::<String>::new());
 }
 
@@ -328,7 +328,7 @@ fn symbolized_comparison_reports_names_without_a_perf_base_symbol_as_mismatches(
 
     assert!(!report.matches);
     assert!(!report.svg_matches);
-    assert_eq!(report.only_pyroclast, [":12;[app] 1"]);
+    assert_eq!(report.only_hotlap, [":12;[app] 1"]);
     assert_eq!(report.only_inferno, [":12;app::main 1"]);
     assert_eq!(
         runner.programs(),
@@ -379,14 +379,14 @@ fn exports_perf_script_for_old_pipeline_benchmarks() {
 
 #[test]
 fn formats_fold_and_svg_comparison_report() {
-    let report = pyroclast::benchmarks::FoldComparisonReport {
-        pyroclast_folded_lines: 3,
+    let report = hotlap::benchmarks::FoldComparisonReport {
+        hotlap_folded_lines: 3,
         inferno_folded_lines: 3,
         matches: true,
         svg_matches: true,
-        pyroclast_svg_bytes: 123,
+        hotlap_svg_bytes: 123,
         inferno_svg_bytes: 123,
-        only_pyroclast: Vec::new(),
+        only_hotlap: Vec::new(),
         only_inferno: Vec::new(),
     };
 
@@ -395,11 +395,11 @@ fn formats_fold_and_svg_comparison_report() {
         concat!(
             "inferno_compare.matches=true\n",
             "inferno_compare.svg_matches=true\n",
-            "inferno_compare.pyroclast_folded_lines=3\n",
+            "inferno_compare.hotlap_folded_lines=3\n",
             "inferno_compare.inferno_folded_lines=3\n",
-            "inferno_compare.pyroclast_svg_bytes=123\n",
+            "inferno_compare.hotlap_svg_bytes=123\n",
             "inferno_compare.inferno_svg_bytes=123\n",
-            "inferno_compare.only_pyroclast=0\n",
+            "inferno_compare.only_hotlap=0\n",
             "inferno_compare.only_inferno=0\n",
         )
     );
@@ -516,7 +516,7 @@ fn bench_command_exports_perf_script_and_compares_without_perf_runner() {
         ":2       2          1 cpu/cycles/P: \n\t            2000 [unknown] ([unknown])\n\n"
     );
     assert!(output.contains("inferno_compare.matches=true"));
-    assert!(output.contains("pyroclast_fold.input="));
+    assert!(output.contains("hotlap_fold.input="));
     assert!(output.contains("inferno_collapse_perf.input="));
 }
 
@@ -577,41 +577,41 @@ fn benchmark_identifies_generated_script_as_self_consistency() {
     };
     let output = run_bench_command(&args, &BenchCommandRunner::default()).unwrap();
     assert!(
-        output.contains("comparison.source=pyroclast-self-consistency"),
+        output.contains("comparison.source=hotlap-self-consistency"),
         "{output}"
     );
 }
 
 #[test]
 fn formats_streaming_benchmark_output() {
-    let report = pyroclast::benchmarks::StreamingComparisonReport {
-        pyroclast_fold: pyroclast::benchmarks::FoldBenchmarkReport {
+    let report = hotlap::benchmarks::StreamingComparisonReport {
+        hotlap_fold: hotlap::benchmarks::FoldBenchmarkReport {
             input: "profile.perf.data".into(),
             elapsed: std::time::Duration::from_millis(10),
             folded_bytes: 100,
             folded_lines: 4,
         },
-        inferno_fold: pyroclast::benchmarks::FoldBenchmarkReport {
+        inferno_fold: hotlap::benchmarks::FoldBenchmarkReport {
             input: "profile.perf.script".into(),
             elapsed: std::time::Duration::from_millis(20),
             folded_bytes: 120,
             folded_lines: 5,
         },
-        comparison: pyroclast::benchmarks::FoldComparisonReport {
-            pyroclast_folded_lines: 4,
+        comparison: hotlap::benchmarks::FoldComparisonReport {
+            hotlap_folded_lines: 4,
             inferno_folded_lines: 5,
             matches: false,
             svg_matches: false,
-            pyroclast_svg_bytes: 40,
+            hotlap_svg_bytes: 40,
             inferno_svg_bytes: 41,
-            only_pyroclast: vec!["a".to_string()],
+            only_hotlap: vec!["a".to_string()],
             only_inferno: vec!["b".to_string()],
         },
     };
 
     let output = format_bench_output(&report);
 
-    assert!(output.contains("pyroclast_fold.input=profile.perf.data"));
+    assert!(output.contains("hotlap_fold.input=profile.perf.data"));
     assert!(output.contains("inferno_collapse_perf.input=profile.perf.script"));
     assert!(output.contains("inferno_compare.matches=false"));
 }
@@ -677,51 +677,51 @@ proptest! {
     #[test]
     fn property_formats_comparison_report_using_difference_counts(
         name in string_regex("[a-z][a-z0-9_]{0,15}").expect("valid comparison-name regex"),
-        pyroclast_folded_lines in 0_usize..10_000,
+        hotlap_folded_lines in 0_usize..10_000,
         inferno_folded_lines in 0_usize..10_000,
-        pyroclast_svg_bytes in 0_usize..10_000,
+        hotlap_svg_bytes in 0_usize..10_000,
         inferno_svg_bytes in 0_usize..10_000,
         matches in any::<bool>(),
         svg_matches in any::<bool>(),
-        only_pyroclast in prop::collection::vec(string_regex("[a-z]{1,8}").expect("valid only-pyroclast entry regex"), 0..8),
+        only_hotlap in prop::collection::vec(string_regex("[a-z]{1,8}").expect("valid only-hotlap entry regex"), 0..8),
         only_inferno in prop::collection::vec(string_regex("[a-z]{1,8}").expect("valid only-inferno entry regex"), 0..8),
     ) {
         let report = FoldComparisonReport {
-            pyroclast_folded_lines,
+            hotlap_folded_lines,
             inferno_folded_lines,
             matches,
             svg_matches,
-            pyroclast_svg_bytes,
+            hotlap_svg_bytes,
             inferno_svg_bytes,
-            only_pyroclast,
+            only_hotlap,
             only_inferno,
         };
 
         let output = format_comparison_report(&name, &report);
         let expected_matches = format!("{name}.matches={matches}\n");
         let expected_svg_matches = format!("{name}.svg_matches={svg_matches}\n");
-        let expected_pyroclast_lines =
-            format!("{name}.pyroclast_folded_lines={pyroclast_folded_lines}\n");
+        let expected_hotlap_lines =
+            format!("{name}.hotlap_folded_lines={hotlap_folded_lines}\n");
         let expected_inferno_lines =
             format!("{name}.inferno_folded_lines={inferno_folded_lines}\n");
-        let expected_pyroclast_svg_bytes =
-            format!("{name}.pyroclast_svg_bytes={pyroclast_svg_bytes}\n");
+        let expected_hotlap_svg_bytes =
+            format!("{name}.hotlap_svg_bytes={hotlap_svg_bytes}\n");
         let expected_inferno_svg_bytes =
             format!("{name}.inferno_svg_bytes={inferno_svg_bytes}\n");
-        let only_pyroclast_len = report.only_pyroclast.len();
+        let only_hotlap_len = report.only_hotlap.len();
         let only_inferno_len = report.only_inferno.len();
-        let expected_only_pyroclast =
-            format!("{name}.only_pyroclast={only_pyroclast_len}\n");
+        let expected_only_hotlap =
+            format!("{name}.only_hotlap={only_hotlap_len}\n");
         let expected_only_inferno =
             format!("{name}.only_inferno={only_inferno_len}\n");
 
         prop_assert!(output.contains(&expected_matches));
         prop_assert!(output.contains(&expected_svg_matches));
-        prop_assert!(output.contains(&expected_pyroclast_lines));
+        prop_assert!(output.contains(&expected_hotlap_lines));
         prop_assert!(output.contains(&expected_inferno_lines));
-        prop_assert!(output.contains(&expected_pyroclast_svg_bytes));
+        prop_assert!(output.contains(&expected_hotlap_svg_bytes));
         prop_assert!(output.contains(&expected_inferno_svg_bytes));
-        prop_assert!(output.contains(&expected_only_pyroclast));
+        prop_assert!(output.contains(&expected_only_hotlap));
         prop_assert!(output.contains(&expected_only_inferno));
     }
 
@@ -739,11 +739,11 @@ proptest! {
         svg_matches in any::<bool>(),
         pyro_svg_bytes in 0_usize..10_000,
         inferno_svg_bytes in 0_usize..10_000,
-        only_pyroclast in prop::collection::vec(string_regex("[a-z]{1,8}").expect("valid streaming only-pyroclast entry regex"), 0..8),
+        only_hotlap in prop::collection::vec(string_regex("[a-z]{1,8}").expect("valid streaming only-hotlap entry regex"), 0..8),
         only_inferno in prop::collection::vec(string_regex("[a-z]{1,8}").expect("valid streaming only-inferno entry regex"), 0..8),
     ) {
         let report = StreamingComparisonReport {
-            pyroclast_fold: FoldBenchmarkReport {
+            hotlap_fold: FoldBenchmarkReport {
                 input: pyro_input.clone().into(),
                 elapsed: std::time::Duration::from_millis(pyro_elapsed_ms),
                 folded_bytes: pyro_folded_bytes,
@@ -756,22 +756,22 @@ proptest! {
                 folded_lines: inferno_folded_lines,
             },
             comparison: FoldComparisonReport {
-                pyroclast_folded_lines: pyro_folded_lines,
+                hotlap_folded_lines: pyro_folded_lines,
                 inferno_folded_lines,
                 matches,
                 svg_matches,
-                pyroclast_svg_bytes: pyro_svg_bytes,
+                hotlap_svg_bytes: pyro_svg_bytes,
                 inferno_svg_bytes,
-                only_pyroclast,
+                only_hotlap,
                 only_inferno,
             },
         };
 
         let output = format_bench_output(&report);
-        let expected_pyro_input = format!("pyroclast_fold.input={pyro_input}\n");
-        let expected_pyro_elapsed = format!("pyroclast_fold.elapsed_ms={pyro_elapsed_ms}\n");
-        let expected_pyro_bytes = format!("pyroclast_fold.folded_bytes={pyro_folded_bytes}\n");
-        let expected_pyro_lines = format!("pyroclast_fold.folded_lines={pyro_folded_lines}\n");
+        let expected_pyro_input = format!("hotlap_fold.input={pyro_input}\n");
+        let expected_pyro_elapsed = format!("hotlap_fold.elapsed_ms={pyro_elapsed_ms}\n");
+        let expected_pyro_bytes = format!("hotlap_fold.folded_bytes={pyro_folded_bytes}\n");
+        let expected_pyro_lines = format!("hotlap_fold.folded_lines={pyro_folded_lines}\n");
         let expected_inferno_input = format!("inferno_collapse_perf.input={inferno_input}\n");
         let expected_inferno_elapsed =
             format!("inferno_collapse_perf.elapsed_ms={inferno_elapsed_ms}\n");
@@ -782,7 +782,7 @@ proptest! {
         let expected_matches = format!("inferno_compare.matches={matches}\n");
         let expected_svg_matches = format!("inferno_compare.svg_matches={svg_matches}\n");
         let expected_pyro_svg_bytes =
-            format!("inferno_compare.pyroclast_svg_bytes={pyro_svg_bytes}\n");
+            format!("inferno_compare.hotlap_svg_bytes={pyro_svg_bytes}\n");
         let expected_inferno_svg_bytes =
             format!("inferno_compare.inferno_svg_bytes={inferno_svg_bytes}\n");
 

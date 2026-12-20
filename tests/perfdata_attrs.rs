@@ -1,7 +1,7 @@
+use hotlap::perfdata::attrs::{PerfFileAttr, parse_file_attr_ids, parse_file_attrs};
+use hotlap::perfdata::header::PerfHeader;
+use hotlap::perfdata::samples::{PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_IP, PERF_SAMPLE_TID};
 use proptest::prelude::*;
-use pyroclast::perfdata::attrs::{PerfFileAttr, parse_file_attr_ids, parse_file_attrs};
-use pyroclast::perfdata::header::PerfHeader;
-use pyroclast::perfdata::samples::{PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_IP, PERF_SAMPLE_TID};
 
 #[test]
 fn parses_sample_type_from_file_attr_section() {

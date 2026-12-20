@@ -1,7 +1,7 @@
-use proptest::prelude::*;
-use pyroclast::folded::{
+use hotlap::folded::{
     escape_frame, render_address_stack, render_folded_stack, render_inferno_perf_folded_stack,
 };
+use proptest::prelude::*;
 
 #[test]
 fn escapes_frame_delimiters_and_newlines() {

@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use pyroclast::benchmarks::{BenchArgs, run_bench_command};
-use pyroclast::process::RealCommandRunner;
+use hotlap::benchmarks::{BenchArgs, run_bench_command};
+use hotlap::process::RealCommandRunner;
 
 fn main() -> ExitCode {
     let args = BenchArgs::parse(std::env::args_os().skip(1).map(PathBuf::from).collect());

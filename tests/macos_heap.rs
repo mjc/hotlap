@@ -1,5 +1,5 @@
-use pyroclast::cli::Cli;
-use pyroclast::process::{CommandOutput, CommandRunner, CommandSpec};
+use hotlap::cli::Cli;
+use hotlap::process::{CommandOutput, CommandRunner, CommandSpec};
 use std::sync::Mutex;
 
 struct Recorder {
@@ -67,7 +67,7 @@ fn profile_with_stderr(
         record_stderr,
     };
     let cli = Cli::parse_from([
-        "pyroclast",
+        "hotlap",
         "heap",
         "--json",
         "--out",
@@ -76,7 +76,7 @@ fn profile_with_stderr(
         "work load",
         "--flag",
     ]);
-    let result = pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos");
+    let result = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos");
     let calls = runner.calls.into_inner().unwrap();
     assert!(calls.starts_with(&["leaks".into()]));
     let output = result.map_err(|e| e.to_string())?;

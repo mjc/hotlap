@@ -1,8 +1,8 @@
 use std::fmt::Write as _;
 
+use hotlap::parsers::bpftrace::collapse_offcpu;
 use proptest::prelude::*;
 use proptest::string::string_regex;
-use pyroclast::parsers::bpftrace::collapse_offcpu;
 
 #[test]
 fn collapses_bpftrace_offcpu_stacks() {
@@ -95,5 +95,5 @@ fn expected_folded_line(block: &OffcpuBlock) -> Option<String> {
         .rev()
         .collect::<Vec<_>>();
 
-    (!frames.is_empty()).then(|| pyroclast::folded::render_folded_stack(frames, block.count))
+    (!frames.is_empty()).then(|| hotlap::folded::render_folded_stack(frames, block.count))
 }

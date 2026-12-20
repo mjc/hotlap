@@ -8,7 +8,7 @@
 
 static volatile uint64_t result;
 
-__attribute__((noinline)) void pyroclast_parity_hot_loop(void) {
+__attribute__((noinline)) void hotlap_parity_hot_loop(void) {
     uint64_t value = 1;
     struct timespec start, now;
     if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) exit(1);
@@ -19,7 +19,7 @@ __attribute__((noinline)) void pyroclast_parity_hot_loop(void) {
     } while (now.tv_sec - start.tv_sec < 5);
 }
 
-__attribute__((noinline)) void pyroclast_parity_other_process(void) {
+__attribute__((noinline)) void hotlap_parity_other_process(void) {
     uint64_t value = 7;
     struct timespec start, now;
     if (clock_gettime(CLOCK_MONOTONIC, &start) != 0) exit(1);
@@ -38,10 +38,10 @@ int main(int argc, char **argv) {
     pid_t child = fork();
     if (child < 0) return 1;
     if (child == 0) {
-        pyroclast_parity_other_process();
+        hotlap_parity_other_process();
         _exit(0);
     }
-    pyroclast_parity_hot_loop();
+    hotlap_parity_hot_loop();
     int status;
     while (waitpid(child, &status, 0) < 0) if (errno != EINTR) return 1;
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 1;

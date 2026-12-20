@@ -10,7 +10,7 @@
     {
       "name": "shipping",
       "required_artifacts": ["shipping/profile.raw.perf.data", "shipping/stacks.folded", "shipping/flamegraph.svg", "shipping/run.json", "shipping/summary.json"],
-      "stages": [{"name": "profile_total", "argv": ["{pyroclast}", "cpu", "--json", "--event", "cpu-clock", "--frequency", "997", "--call-graph", "dwarf", "--out", "{run_dir}/shipping", "--", "WORKLOAD"]}]
+      "stages": [{"name": "profile_total", "argv": ["{hotlap}", "cpu", "--json", "--event", "cpu-clock", "--frequency", "997", "--call-graph", "dwarf", "--out", "{run_dir}/shipping", "--", "WORKLOAD"]}]
     },
     {
       "name": "native",

@@ -10,7 +10,7 @@
     {
       "name": "shipping",
       "required_artifacts": ["shipping/profile.raw.heaptrack.zst", "shipping/run.json", "shipping/summary.json", "shipping/summary.txt", "shipping/stdout.log"],
-      "stages": [{"name": "profile_total", "argv": ["{pyroclast}", "profile", "--kind", "memory", "--json", "--out", "{run_dir}/shipping", "--", "WORKLOAD", "alloc", "1000000"]}]
+      "stages": [{"name": "profile_total", "argv": ["{hotlap}", "profile", "--kind", "memory", "--json", "--out", "{run_dir}/shipping", "--", "WORKLOAD", "alloc", "1000000"]}]
     },
     {
       "name": "native",

@@ -19,14 +19,14 @@ LEAKS_RE = re.compile(
 )
 
 WORKLOAD_EXPECTED = {
-    "pyroclast_heap_alloc_retained": {"allocs": 8, "frees": 0, "temporary": 0},
-    "pyroclast_heap_free_retained": {"allocs": 0, "frees": 8, "temporary": 0},
-    "pyroclast_heap_reachable": {"allocs": 1, "frees": 0, "temporary": 0},
-    "pyroclast_heap_transient": {"allocs": 64, "frees": 64, "temporary": 64},
-    "pyroclast_heap_nested": {"allocs": 2, "frees": 2, "temporary": 1},
-    "pyroclast_heap_interleaved": {"allocs": 2, "frees": 2, "temporary": 0},
-    "pyroclast_heap_reuse": {"allocs": 2, "frees": 2, "temporary": 2},
-    "pyroclast_heap_leaked": {"allocs": 1, "frees": 0, "temporary": 0},
+    "hotlap_heap_alloc_retained": {"allocs": 8, "frees": 0, "temporary": 0},
+    "hotlap_heap_free_retained": {"allocs": 0, "frees": 8, "temporary": 0},
+    "hotlap_heap_reachable": {"allocs": 1, "frees": 0, "temporary": 0},
+    "hotlap_heap_transient": {"allocs": 64, "frees": 64, "temporary": 64},
+    "hotlap_heap_nested": {"allocs": 2, "frees": 2, "temporary": 1},
+    "hotlap_heap_interleaved": {"allocs": 2, "frees": 2, "temporary": 0},
+    "hotlap_heap_reuse": {"allocs": 2, "frees": 2, "temporary": 2},
+    "hotlap_heap_leaked": {"allocs": 1, "frees": 0, "temporary": 0},
 }
 # 8*65536 retained + 2048 reachable + 4096 + 5120 interleaved held live together.
 WORKLOAD_MIN_PEAK_BYTES = 8 * 65536 + 2048 + 4096 + 5120
@@ -241,10 +241,10 @@ def main() -> None:
             fail(
                 f"leaked_bytes {leaked_bytes} below known leak floor {WORKLOAD_MIN_LEAKED_BYTES}"
             )
-        if "pyroclast_heap_leaked" not in leaks_text:
-            fail("leaks report did not attribute intentional leak to pyroclast_heap_leaked")
-        if "pyroclast_heap_reachable" in leaks_text:
-            fail("leaks report falsely flagged reachable block pyroclast_heap_reachable")
+        if "hotlap_heap_leaked" not in leaks_text:
+            fail("leaks report did not attribute intentional leak to hotlap_heap_leaked")
+        if "hotlap_heap_reachable" in leaks_text:
+            fail("leaks report falsely flagged reachable block hotlap_heap_reachable")
 
     if args.summary is not None:
         if not args.summary.is_file():

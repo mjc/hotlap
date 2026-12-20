@@ -7,13 +7,13 @@ export LC_ALL=C
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 target=${CARGO_TARGET_DIR:-$repo/target}
 recording=${1:-${PERF_PARITY_DATA:-}}
-pyroclast=${PYROCLAST_BIN:-$target/release/pyroclast}
+hotlap=${HOTLAP_BIN:-$target/release/hotlap}
 perf=${PERF_BIN:-perf}
 if [ -n "$recording" ] && [ ! -f "$recording" ]; then
     echo "missing native parity recording: $recording" >&2
     exit 1
 fi
-[ -x "$pyroclast" ] || { echo "missing release binary: $pyroclast (run cargo build --release --bin pyroclast)" >&2; exit 1; }
+[ -x "$hotlap" ] || { echo "missing release binary: $hotlap (run cargo build --release --bin hotlap)" >&2; exit 1; }
 for tool in "$perf" inferno-collapse-perf inferno-flamegraph diff sort; do
     command -v "$tool" >/dev/null || { echo "missing parity tool: $tool" >&2; exit 1; }
 done
@@ -42,9 +42,9 @@ check_recording() {
         [ -s "$scratch/$mode/native.folded" ] || { echo "native perf oracle produced no stacks ($mode)" >&2; exit 1; }
         inferno-flamegraph --title 'Native perf parity' - < "$scratch/$mode/native.folded" > "$scratch/$mode/native.svg"
         for symbolizer in rust-addr2line addr2line; do
-            "$pyroclast" plumbing perf-script "--$mode" --symbolizer "$symbolizer" "$recording" > "$scratch/$mode/$symbolizer.script"
+            "$hotlap" plumbing perf-script "--$mode" --symbolizer "$symbolizer" "$recording" > "$scratch/$mode/$symbolizer.script"
             compare "$scratch/$mode/native.script" "$scratch/$mode/$symbolizer.script"
-            "$pyroclast" plumbing fold --count-periods "--$mode" --symbolizer "$symbolizer" "$recording" | sort > "$scratch/$mode/$symbolizer.folded"
+            "$hotlap" plumbing fold --count-periods "--$mode" --symbolizer "$symbolizer" "$recording" | sort > "$scratch/$mode/$symbolizer.folded"
             compare "$scratch/$mode/native.folded" "$scratch/$mode/$symbolizer.folded"
             inferno-flamegraph --title 'Native perf parity' - < "$scratch/$mode/$symbolizer.folded" > "$scratch/$mode/$symbolizer.svg"
             compare "$scratch/$mode/native.svg" "$scratch/$mode/$symbolizer.svg"

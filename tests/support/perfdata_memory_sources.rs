@@ -1,8 +1,8 @@
 use super::*;
 use object::ObjectSection as _;
 
-const DATA: &str = "PYROCLAST_MEMORY_SOURCE_DATA";
-const EXPECTED: &str = "PYROCLAST_MEMORY_SOURCE_FOLDED";
+const DATA: &str = "HOTLAP_MEMORY_SOURCE_DATA";
+const EXPECTED: &str = "HOTLAP_MEMORY_SOURCE_FOLDED";
 
 fn memory_fixture(form: UnwindReplacementMmap, changed: bool) -> UnwindReplacementFixture {
     let mut fixture = unwind_replacement_fixture(false, false, true, form);
@@ -62,7 +62,7 @@ return_word:
 "#,
     )
     .unwrap();
-    let cached = pyroclast::symbols::perf_build_id_elf_path_for_dso(
+    let cached = hotlap::symbols::perf_build_id_elf_path_for_dso(
         &fixture.home.join(".debug"),
         &root.join("old-missing.elf"),
         "2222222222222222222222222222222222222222",
@@ -114,7 +114,7 @@ fn check_fold_route(name: &str, file_route: bool) {
     if let Some(data) = std::env::var_os(DATA) {
         let data = std::path::PathBuf::from(data);
         let folded = if file_route {
-            pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+            hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                 &data,
                 FoldOptions::default(),
                 &CfiAddressResolver,
@@ -184,7 +184,7 @@ fn perf_script_reads_current_mapping_words_with_retained_old_cfi() {
         for changed in [false, true] {
             let fixture = memory_fixture(form, changed);
             for symbolizer in ["addr2line", "rust-addr2line"] {
-                let output = Command::new(env!("CARGO_BIN_EXE_pyroclast"))
+                let output = Command::new(env!("CARGO_BIN_EXE_hotlap"))
                     .args([
                         "plumbing",
                         "perf-script",

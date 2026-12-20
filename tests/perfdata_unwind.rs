@@ -1,12 +1,12 @@
 use framehop::x86_64::Reg;
+use hotlap::perfdata::unwind::{
+    FramehopUnwinder, PerfStackReader, PerfUserMemoryReader, PerfUserRegs, PerfX86_64Regs,
+    UserStackUnwindResult, UserStackUnwinder, unwind_x86_64_stack,
+};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use object::ObjectSymbol;
 use object::{Object, ObjectSection, ObjectSegment};
 use proptest::prelude::*;
-use pyroclast::perfdata::unwind::{
-    FramehopUnwinder, PerfStackReader, PerfUserMemoryReader, PerfUserRegs, PerfX86_64Regs,
-    UserStackUnwindResult, UserStackUnwinder, unwind_x86_64_stack,
-};
 
 #[test]
 fn maps_perf_x86_64_register_mask_values_by_perf_register_number() {

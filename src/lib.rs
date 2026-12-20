@@ -65,7 +65,7 @@ pub fn cli_parse_output(error: &clap::Error) -> CliOutput {
     }
 }
 
-/// Parses command-line arguments and runs the requested Pyroclast command.
+/// Parses command-line arguments and runs the requested Hotlap command.
 ///
 /// # Errors
 ///
@@ -187,7 +187,7 @@ where
     result
 }
 
-/// Parses cargo-subcommand arguments and runs the requested Pyroclast profile.
+/// Parses cargo-subcommand arguments and runs the requested Hotlap profile.
 ///
 /// # Errors
 ///
@@ -398,7 +398,7 @@ where
 {
     let invocation = cli
         .command
-        .pyroclast_command()
+        .hotlap_command()
         .into_profile_invocation(runner)?;
     run_profile_invocation(invocation, runner, flamegraph_renderer, platform)
 }
@@ -416,7 +416,7 @@ where
     let out_dir = invocation
         .out
         .clone()
-        .unwrap_or_else(|| std::path::PathBuf::from("pyroclast-runs/latest"));
+        .unwrap_or_else(|| std::path::PathBuf::from("hotlap-runs/latest"));
     ArtifactLayout::new(out_dir.clone()).prepare()?;
     validate_profile_target(&invocation, platform)?;
     let offcpu_method = if matches!(

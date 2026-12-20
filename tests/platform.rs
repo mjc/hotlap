@@ -1,8 +1,8 @@
+use hotlap::platform::{ThreadLister, UnsupportedThreadLister, linux_thread_ids_from_proc};
 #[cfg(target_os = "linux")]
 use proptest::prelude::*;
 #[cfg(target_os = "linux")]
 use proptest::string::string_regex;
-use pyroclast::platform::{ThreadLister, UnsupportedThreadLister, linux_thread_ids_from_proc};
 
 #[test]
 fn unsupported_thread_lister_reports_clear_error() {

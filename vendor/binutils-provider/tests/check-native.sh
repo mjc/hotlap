@@ -24,7 +24,7 @@ fi
 for tool in "${CC:-cc}" objcopy nm python3 timeout mktemp; do
     command -v "$tool" >/dev/null
 done
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/pyroclast-gnu-provider.XXXXXX")
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/hotlap-gnu-provider.XXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 timeout --kill-after=1 15 "${CC:-cc}" -g -O0 -no-pie "$here/selected.c" -o "$scratch/selected"
 timeout --kill-after=1 15 "${CC:-cc}" -g -O0 -no-pie "$here/replacement.c" -o "$scratch/replacement"

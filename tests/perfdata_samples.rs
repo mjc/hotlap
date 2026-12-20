@@ -1,5 +1,4 @@
-use proptest::prelude::*;
-use pyroclast::perfdata::samples::{
+use hotlap::perfdata::samples::{
     PERF_FORMAT_GROUP, PERF_FORMAT_ID, PERF_FORMAT_LOST, PERF_FORMAT_TOTAL_TIME_ENABLED,
     PERF_FORMAT_TOTAL_TIME_RUNNING, PERF_SAMPLE_ADDR, PERF_SAMPLE_AUX, PERF_SAMPLE_BRANCH_COUNTERS,
     PERF_SAMPLE_BRANCH_HW_INDEX, PERF_SAMPLE_BRANCH_STACK, PERF_SAMPLE_CALLCHAIN,
@@ -11,6 +10,7 @@ use pyroclast::perfdata::samples::{
     PERF_SAMPLE_WEIGHT_STRUCT, SampleLayout, is_kernel_space_frame, is_perf_context_marker,
     parse_sample_record, parse_sample_record_callchain, supported_perf_sample_flags,
 };
+use proptest::prelude::*;
 
 #[test]
 fn supports_every_known_linux_perf_sample_flag() {

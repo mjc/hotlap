@@ -36,7 +36,7 @@ while [ "$#" -gt 0 ]; do
 done
 exit 90
 SH
-cat > "$tools/pyroclast" <<'SH'
+cat > "$tools/hotlap" <<'SH'
 #!/bin/sh
 echo record >> "$PARITY_LOG"
 [ "${FAIL_RECORD:-no}" != yes ] || exit 24
@@ -54,7 +54,7 @@ first=11 weight=13 total=24
 [ "${BAD_SUMMARY:-no}" != yes ] || { weight=14; total=25; }
 [ "${FRACTIONAL_MISMATCH:-no}" != yes ] || { weight=13.0000001; total=24.0000001; }
 [ "${REORDER_ROWS:-no}" != yes ] || { first=13; weight=11; }
-printf '{"rows":[{"symbol":"pyroclast_parity_hot_loop","weight":%s},{"symbol":"pyroclast_parity_hot_loop","weight":%s}],"total_weight":%s,"weight_unit":"cycles"}\n' "$first" "$weight" "$total" > "$out/summary.json"
+printf '{"rows":[{"symbol":"hotlap_parity_hot_loop","weight":%s},{"symbol":"hotlap_parity_hot_loop","weight":%s}],"total_weight":%s,"weight_unit":"cycles"}\n' "$first" "$weight" "$total" > "$out/summary.json"
 if [ "${MISSING_ROW:-no}" = yes ]; then
     jq '.rows |= .[0:1]' "$out/summary.json" > "$out/short.json"
     mv "$out/short.json" "$out/summary.json"
@@ -76,12 +76,12 @@ SH
 chmod +x "$tools/"* "$fixture/scripts/"*
 cat > "$FAKE_EXPORT" <<'XML'
 <trace-query-result><node><schema name="cpu-profile"/>
-<row><process id="p"><pid>7</pid></process><cycle-weight>11</cycle-weight><tagged-backtrace id="b"><frame name="pyroclast_parity_hot_loop"/><frame name="main"/></tagged-backtrace></row>
-<row><process pid="8"/><cycle-weight>99</cycle-weight><tagged-backtrace><frame name="pyroclast_parity_other_process"/></tagged-backtrace></row>
+<row><process id="p"><pid>7</pid></process><cycle-weight>11</cycle-weight><tagged-backtrace id="b"><frame name="hotlap_parity_hot_loop"/><frame name="main"/></tagged-backtrace></row>
+<row><process pid="8"/><cycle-weight>99</cycle-weight><tagged-backtrace><frame name="hotlap_parity_other_process"/></tagged-backtrace></row>
 <row><process ref="p"/><cycle-weight>13</cycle-weight><tagged-backtrace ref="b"/></row>
 </node></trace-query-result>
 XML
-export PATH="$tools:$PATH" PYROCLAST_BIN="$tools/pyroclast" XCTRACE_PARITY_OUT="$root/output"
+export PATH="$tools:$PATH" HOTLAP_BIN="$tools/hotlap" XCTRACE_PARITY_OUT="$root/output"
 unset PERF_PARITY_DATA
 : > "$PARITY_LOG"
 TEST_PLATFORM=Linux bash "$fixture/scripts/check-native-parity" 'explicit recording' > "$root/report"
@@ -112,7 +112,7 @@ check_failure EMPTY_EXPORT 1
 [ "$(grep -Fxc heap "$PARITY_LOG")" = 2 ] || { echo 'heap gate ran after CPU failure' >&2; exit 1; }
 check_failure FAIL_HEAP 27
 if TEST_PLATFORM=Darwin bash "$fixture/scripts/check-native-parity" "$root/existing.trace" > "$root/report" 2>&1; then
-    echo 'Darwin gate must require a fresh Pyroclast recording' >&2; exit 1
+    echo 'Darwin gate must require a fresh Hotlap recording' >&2; exit 1
 fi
 if TEST_PLATFORM=Unsupported bash "$fixture/scripts/check-native-parity" > "$root/report" 2>&1; then
     echo 'unsupported platforms must fail rather than skip' >&2; exit 1

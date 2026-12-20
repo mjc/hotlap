@@ -2464,7 +2464,7 @@ const HEADER_ARCH_FEATURE: u16 = 6;
 
 /// Maps a `HEADER_ARCH` string to the unwinder architecture, defaulting to
 /// `x86_64` when the feature is absent or unrecognized. perf records the
-/// recording machine's `uname -m`, so an unknown value (an arch pyroclast does
+/// recording machine's `uname -m`, so an unknown value (an arch hotlap does
 /// not unwind) falls back to the `x86_64` path rather than failing the fold.
 fn perf_arch_from_header(arch: Option<&str>) -> PerfArch {
     arch.and_then(PerfArch::from_header_arch)
@@ -6835,9 +6835,7 @@ mod tests {
         ) -> Result<Vec<ResolvedSymbolFrames>, String> {
             Ok(vec![
                 ResolvedSymbolFrames {
-                    frames: vec![
-                        "pyroclast::parsers::strace::parse_strace_summary+0xaa0".to_string(),
-                    ],
+                    frames: vec!["hotlap::parsers::strace::parse_strace_summary+0xaa0".to_string(),],
                     source_state: crate::symbols::SymbolSourceState::AddressDependent,
                     kernel_dso: crate::symbols::SymbolDsoName::Mapping,
                     has_base_symbol: true,
@@ -7524,7 +7522,7 @@ mod tests {
             start: 0x5555_5567_0000,
             len: 0x10_0000,
             pgoff: 0,
-            path: "/bin/pyroclast".to_string(),
+            path: "/bin/hotlap".to_string(),
         });
         let resolver = StaticFrameResolver {
             frames: vec!["core::num::flt2dec::strategy::dragon::mul_pow10".to_string()],
@@ -7539,14 +7537,14 @@ mod tests {
         super::FoldFrameResolver::new(&mut mmap_table, false)
             .render_folded_stack_for_stack(
                 Some(11),
-                Some(super::SampleComm::Name("pyroclast")),
+                Some(super::SampleComm::Name("hotlap")),
                 [super::FoldFrame::InlineCurrentIp(0x5555_5567_6876)],
                 Some(&mut symbol_cache),
                 &mut buffers,
             )
             .expect("render folded stack");
 
-        assert_eq!(buffers.rendered(), "pyroclast;[pyroclast]");
+        assert_eq!(buffers.rendered(), "hotlap;[hotlap]");
     }
 
     #[test]
@@ -7619,7 +7617,7 @@ mod tests {
             start: 0x5555_5578_0000,
             len: 0x10_0000,
             pgoff: 0,
-            path: "/bin/pyroclast".to_string(),
+            path: "/bin/hotlap".to_string(),
         });
         let resolver = SplitFrameResolver;
         let mut symbol_cache = SymbolFrameCache::new(&resolver);
@@ -7639,7 +7637,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(written).expect("utf-8"),
-            "    55555578a940 pyroclast::parsers::strace::parse_strace_summary+0xaa0 (/bin/pyroclast)"
+            "    55555578a940 hotlap::parsers::strace::parse_strace_summary+0xaa0 (/bin/hotlap)"
         );
     }
 
@@ -7657,7 +7655,7 @@ mod tests {
             start: 0x5555_5578_0000,
             len: 0x10_0000,
             pgoff: 0,
-            path: "/home/mjc/projects/pyroclast/target/profiling/pyroclast".to_string(),
+            path: "/home/mjc/projects/hotlap/target/profiling/hotlap".to_string(),
         });
         let resolver = StaticFrameResolver {
             frames: vec!["wrong_dwarf_leaf".to_string()],
@@ -7683,7 +7681,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(written).expect("utf-8"),
-            "    55555578b9b9 [unknown] (/home/mjc/projects/pyroclast/target/profiling/pyroclast)"
+            "    55555578b9b9 [unknown] (/home/mjc/projects/hotlap/target/profiling/hotlap)"
         );
     }
 
@@ -7698,7 +7696,7 @@ mod tests {
             start: 0x5555_5567_0000,
             len: 0x10_0000,
             pgoff: 0,
-            path: "/bin/pyroclast".to_string(),
+            path: "/bin/hotlap".to_string(),
         });
         let resolver = StaticFrameResolver {
             frames: vec!["core::num::flt2dec::strategy::dragon::format_shortest".to_string()],
@@ -7713,7 +7711,7 @@ mod tests {
         super::FoldFrameResolver::new(&mut mmap_table, false)
             .render_folded_stack_for_stack(
                 Some(11),
-                Some(super::SampleComm::Name("pyroclast")),
+                Some(super::SampleComm::Name("hotlap")),
                 [super::FoldFrame::InlineCurrentIp(0x5555_5567_a0be)],
                 Some(&mut symbol_cache),
                 &mut buffers,
@@ -7722,7 +7720,7 @@ mod tests {
 
         assert_eq!(
             buffers.rendered(),
-            "pyroclast;core::num::flt2dec::strategy::dragon::format_shortest"
+            "hotlap;core::num::flt2dec::strategy::dragon::format_shortest"
         );
     }
 
@@ -7739,7 +7737,7 @@ mod tests {
             start: 0x5555_5570_0000,
             len: 0x10_0000,
             pgoff: 0,
-            path: "/bin/pyroclast".to_string(),
+            path: "/bin/hotlap".to_string(),
         });
         let resolver = StaticFrameResolver {
             frames: vec![
@@ -7758,14 +7756,14 @@ mod tests {
         super::FoldFrameResolver::new(&mut mmap_table, false)
             .render_folded_stack_for_stack(
                 Some(11),
-                Some(super::SampleComm::Name("pyroclast")),
+                Some(super::SampleComm::Name("hotlap")),
                 [super::FoldFrame::InlineCurrentIp(0x5555_557a_e068)],
                 Some(&mut symbol_cache),
                 &mut buffers,
             )
             .expect("render folded stack");
 
-        assert_eq!(buffers.rendered(), "pyroclast;[pyroclast]");
+        assert_eq!(buffers.rendered(), "hotlap;[hotlap]");
     }
 
     #[test]
@@ -7780,7 +7778,7 @@ mod tests {
             start: 0x5555_5560_0000,
             len: 0x20_0000,
             pgoff: 0,
-            path: "/bin/pyroclast".to_string(),
+            path: "/bin/hotlap".to_string(),
         });
         let resolver = StaticFrameResolver {
             frames: vec![
@@ -7799,7 +7797,7 @@ mod tests {
         super::FoldFrameResolver::new(&mut mmap_table, false)
             .render_folded_stack_for_stack(
                 Some(11),
-                Some(super::SampleComm::Name("pyroclast")),
+                Some(super::SampleComm::Name("hotlap")),
                 [super::FoldFrame::InlineCurrentIp(0x5555_556f_bbbb)],
                 Some(&mut symbol_cache),
                 &mut buffers,
@@ -7808,7 +7806,7 @@ mod tests {
 
         assert_eq!(
             buffers.rendered(),
-            "pyroclast;add<&str>;sort8_stable<&str>;quicksort<&str>"
+            "hotlap;add<&str>;sort8_stable<&str>;quicksort<&str>"
         );
     }
 
@@ -11118,7 +11116,7 @@ mod tests {
     fn delivered_user_unwind_frames_resolve_before_mapping_replacement() {
         use super::SampleOutput as _;
         let mut state = super::SessionState::new(std::collections::BTreeMap::new());
-        state.thread_comms.insert(7, "pyroclast".into());
+        state.thread_comms.insert(7, "hotlap".into());
         let mut output = super::FoldedOutput::<super::NoopSymbolResolver>::new(
             None,
             super::FoldOptions {
@@ -11149,7 +11147,7 @@ mod tests {
         super::write_fold_counts(output.buffers.counts, &mut written).unwrap();
         assert_eq!(
             String::from_utf8(written).unwrap(),
-            "pyroclast;[demo] 1\npyroclast;[perf.data] 1\n"
+            "hotlap;[demo] 1\nhotlap;[perf.data] 1\n"
         );
     }
 
@@ -11771,7 +11769,7 @@ mod tests {
             11,
             0x5555_5555_4000,
             0x0040_0000,
-            "/home/mjc/projects/pyroclast/target/profiling/pyroclast",
+            "/home/mjc/projects/hotlap/target/profiling/hotlap",
         );
 
         let frames = super::truncate_syscall_return_unwind_after_first_executable_frame(
@@ -11823,7 +11821,7 @@ mod tests {
             11,
             0x5555_5555_4000,
             0x0040_0000,
-            "/home/mjc/projects/pyroclast/target/profiling/pyroclast",
+            "/home/mjc/projects/hotlap/target/profiling/hotlap",
         );
         let frames = vec![0x7fff_f7e1_c03e, 0x5555_557d_c17e, 0x5555_557f_587a];
 
@@ -11896,7 +11894,7 @@ mod tests {
     #[test]
     fn object_unwind_acceptance_keeps_user_mode_executable_frames_like_libdw_entry() {
         // Real period 4633851 sample from target/profiling-runs/octo-latest-fold/profile.raw.perf.data:
-        // perf script prints no frames for add_fold_stack in the Pyroclast
+        // perf script prints no frames for add_fold_stack in the Hotlap
         // executable because the full unwind path rejects that synthesized
         // stack before this acceptance step. tools/perf/util/unwind-libdw.c's
         // entry callback does not drop already-accepted executable frames.

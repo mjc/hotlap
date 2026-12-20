@@ -1,6 +1,6 @@
 use super::super::*;
+use hotlap::symbols::{KernelModuleObjectMetadata, SelectedObjectResolver, SymbolizerKind};
 use object::read::elf::ProgramHeader as _;
-use pyroclast::symbols::{KernelModuleObjectMetadata, SelectedObjectResolver, SymbolizerKind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -45,12 +45,12 @@ impl<R: SymbolResolver> SymbolResolver for ObservedModuleObjects<R> {
 }
 
 fn core_first_recording(original: &[u8]) -> Vec<u8> {
-    let header = pyroclast::perfdata::header::parse_header(original).unwrap();
+    let header = hotlap::perfdata::header::parse_header(original).unwrap();
     let offset = usize::try_from(header.data_offset).unwrap();
     let mut bytes = original[..offset].to_vec();
     let queries = [0xffff_ffff_8100_0010, 0xffff_ffff_c100_0010, LABEL_SAMPLE];
     let mut index = 0;
-    for record in pyroclast::perfdata::records::iter_records(original, header).unwrap() {
+    for record in hotlap::perfdata::records::iter_records(original, header).unwrap() {
         let replacement;
         let payload = if record.header.record_type == PERF_RECORD_SAMPLE {
             let ip = queries[index];
@@ -146,7 +146,7 @@ fn native_active_kcore_does_not_publish_retired_module_children() {
         native, b"worker;[unknown] 1\nworker;_stext 1\nworker;first 1\n",
         "{script}\n{stderr}"
     );
-    let runner = pyroclast::process::RealCommandRunner::default();
+    let runner = hotlap::process::RealCommandRunner::default();
     for symbolizer in [SymbolizerKind::RustAddr2line, SymbolizerKind::Addr2line] {
         for inline in [false, true] {
             for file_route in [false, true] {
@@ -168,7 +168,7 @@ fn native_active_kcore_does_not_publish_retired_module_children() {
                     count_periods: true,
                 };
                 let actual = if file_route {
-                    pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+                    hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                         &input, options, &resolver,
                     )
                 } else {

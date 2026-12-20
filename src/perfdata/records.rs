@@ -403,7 +403,7 @@ pub fn iter_records(bytes: &[u8], header: PerfHeader) -> Result<Vec<PerfRecord<'
     Ok(records)
 }
 
-/// Parses a perf record into a typed payload when Pyroclast supports it.
+/// Parses a perf record into a typed payload when Hotlap supports it.
 ///
 /// # Errors
 ///

@@ -230,7 +230,7 @@ fn native_split_debug_zero_size_tail_lookup_matches_perf() {
 
     let runtime = std::fs::read(&module).unwrap();
 
-    let cache = pyroclast::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &hex);
+    let cache = hotlap::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &hex);
     let copy = Command::new("objcopy")
         .arg("--only-keep-debug")
         .arg(&module)

@@ -7,8 +7,8 @@
       "name": "shipping",
       "required_artifacts": ["shipping.folded", "shipping.svg"],
       "stages": [
-        {"name": "fold", "argv": ["{pyroclast}", "plumbing", "fold", "--inline", "--count-periods", "PERF_DATA"], "stdout": "shipping.folded"},
-        {"name": "analysis_render", "argv": ["{pyroclast}", "plumbing", "flamegraph", "--inline", "--title", "CPU profile", "-o", "{run_dir}/shipping.svg", "PERF_DATA"]}
+        {"name": "fold", "argv": ["{hotlap}", "plumbing", "fold", "--inline", "--count-periods", "PERF_DATA"], "stdout": "shipping.folded"},
+        {"name": "analysis_render", "argv": ["{hotlap}", "plumbing", "flamegraph", "--inline", "--title", "CPU profile", "-o", "{run_dir}/shipping.svg", "PERF_DATA"]}
       ]
     },
     {

@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
+use hotlap::parsers::strace::parse_strace_summary;
 use proptest::prelude::*;
 use proptest::string::string_regex;
-use pyroclast::parsers::strace::parse_strace_summary;
 
 #[test]
 fn parses_total_syscall_time_and_count() {

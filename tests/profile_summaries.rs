@@ -1,5 +1,5 @@
-use pyroclast::perfdata::fold::{PerfSampleStack, PerfSummary};
-use pyroclast::summary::{
+use hotlap::perfdata::fold::{PerfSampleStack, PerfSummary};
+use hotlap::summary::{
     heap::summarize_heaptrack, summarize_perf_summary, syscalls::summarize_syscalls,
 };
 

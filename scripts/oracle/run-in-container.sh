@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs inside the oracle container: records the oracle inputs and then runs the
-# pyroclast comparison. This is the full path (record + compare); for fast
+# hotlap comparison. This is the full path (record + compare); for fast
 # iteration that skips re-recording use compare-in-container.sh (driven from
 # the host by scripts/oracle-compare).
 set -euo pipefail

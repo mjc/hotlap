@@ -1,14 +1,14 @@
 use std::sync::Mutex;
 
-use pyroclast::backends::linux_perf::LinuxPerfBackend;
-use pyroclast::backends::{BackendResult, ProfileRequest, ProfilerBackend};
-use pyroclast::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
-use pyroclast::flamegraph::{FlamegraphRenderResult, FlamegraphRenderer, FlamegraphRequest};
-use pyroclast::manifest::BackendName;
-use pyroclast::perfdata::samples::{PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_IP, PERF_SAMPLE_TID};
-use pyroclast::platform::ThreadLister;
-use pyroclast::process::{CommandOutput, CommandRunner, CommandSpec};
-use pyroclast::tools::{ResolvedTool, ToolSource, ToolSpec};
+use hotlap::backends::linux_perf::LinuxPerfBackend;
+use hotlap::backends::{BackendResult, ProfileRequest, ProfilerBackend};
+use hotlap::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
+use hotlap::flamegraph::{FlamegraphRenderResult, FlamegraphRenderer, FlamegraphRequest};
+use hotlap::manifest::BackendName;
+use hotlap::perfdata::samples::{PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_IP, PERF_SAMPLE_TID};
+use hotlap::platform::ThreadLister;
+use hotlap::process::{CommandOutput, CommandRunner, CommandSpec};
+use hotlap::tools::{ResolvedTool, ToolSource, ToolSpec};
 
 #[cfg(unix)]
 use signal_hook::consts::SIGINT;
@@ -47,7 +47,7 @@ fn linux_perf_backend_records_with_perf_and_writes_artifacts() {
     assert!(!result.manifest.requested_controls.symbols);
     assert_eq!(
         result.manifest.measurement,
-        Some(pyroclast::manifest::NativeMeasurement::Perf {
+        Some(hotlap::manifest::NativeMeasurement::Perf {
             frequency: 199,
             event: PerfEvent::CpuClock,
             call_graph: PerfCallGraph::Dwarf,
@@ -286,7 +286,7 @@ fn linux_perf_backend_preflights_flamegraph_tool_before_perf_record() {
     let runner = MissingInfernoRunner::default();
     let backend = LinuxPerfBackend::with_renderer(
         &runner,
-        pyroclast::flamegraph::InfernoFlamegraphRenderer::new(&runner),
+        hotlap::flamegraph::InfernoFlamegraphRenderer::new(&runner),
     );
     let request = ProfileRequest {
         kind: ProfileKind::Cpu,

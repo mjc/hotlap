@@ -3,7 +3,7 @@ use super::{
     perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources,
     query_native_module_kallsyms, summarize_perfdata, write_native_ordered_module_kallsyms_fixture,
 };
-use pyroclast::symbols::{
+use hotlap::symbols::{
     SelectedObjectResolver, SymbolDsoName, SymbolLookup, SymbolRequest, SymbolResolver as _,
     SymbolizerKind,
 };
@@ -32,7 +32,7 @@ fn assert_native_live_type_row(
             .is_none()
     );
 
-    // Establish the installed native parser's result before querying Pyroclast.
+    // Establish the installed native parser's result before querying Hotlap.
     let (script, stderr, native) =
         query_native_module_kallsyms(root.path(), &[("_stext", expected_first_end)]);
     let selected_source = format!("Using {} for symbols", kallsyms.display());
@@ -60,7 +60,7 @@ fn assert_native_live_type_row(
     assert_eq!(native, expected_folded.as_bytes(), "{script}\n{stderr}");
 
     let summary = summarize_perfdata(&bytes).expect("fixture summary");
-    let runner = pyroclast::process::RealCommandRunner::default();
+    let runner = hotlap::process::RealCommandRunner::default();
     for metadata in [false, true] {
         let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
             SelectedObjectResolver::new(&runner, SymbolizerKind::RustAddr2line),
@@ -381,7 +381,7 @@ fn assert_public_core_frames(
     stderr: &str,
 ) {
     let summary = summarize_perfdata(bytes).unwrap();
-    let runner = pyroclast::process::RealCommandRunner::default();
+    let runner = hotlap::process::RealCommandRunner::default();
     for metadata in [false, true] {
         let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
             SelectedObjectResolver::new(&runner, SymbolizerKind::RustAddr2line),
@@ -521,7 +521,7 @@ fn selected_cache_rows(rows: &str, expected: &str, check_public: bool) {
     assert!(!root.path().join("kcore").exists());
     assert!(!root.path().join("System.map").exists());
     assert!(
-        !pyroclast::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &"a5".repeat(20))
+        !hotlap::symbols::perf_build_id_elf_path(&root.path().join(".debug"), &"a5".repeat(20))
             .exists()
     );
     let perf = std::process::Command::new("perf")
@@ -553,7 +553,7 @@ fn selected_cache_rows(rows: &str, expected: &str, check_public: bool) {
         .collapse(std::io::Cursor::new(script.as_bytes()), &mut native)
         .unwrap();
     if check_public {
-        let runner = pyroclast::process::RealCommandRunner::default();
+        let runner = hotlap::process::RealCommandRunner::default();
         let missing = root.path().join("missing-system-source");
         for symbolizer in [SymbolizerKind::RustAddr2line, SymbolizerKind::Addr2line] {
             for inline in [false, true] {
@@ -572,7 +572,7 @@ fn selected_cache_rows(rows: &str, expected: &str, check_public: bool) {
                         count_periods: true,
                     };
                     let actual = if file {
-                        pyroclast::perfdata::fold::fold_perfdata_file_with_symbols(
+                        hotlap::perfdata::fold::fold_perfdata_file_with_symbols(
                             &root.path().join("perf.data"),
                             options,
                             &resolver,

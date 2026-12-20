@@ -1,8 +1,8 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use framehop::x86_64::Reg;
+use hotlap::perfdata::unwind::{FramehopUnwinder, PerfUserRegs, PerfX86_64Regs};
 use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol};
-use pyroclast::perfdata::unwind::{FramehopUnwinder, PerfUserRegs, PerfX86_64Regs};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
@@ -12,8 +12,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const CHILD_CASE: &str = "PYROCLAST_LOADER_UNWIND_CHILD";
-const CHILD_ROOT: &str = "PYROCLAST_LOADER_UNWIND_ROOT";
+const CHILD_CASE: &str = "HOTLAP_LOADER_UNWIND_CHILD";
+const CHILD_ROOT: &str = "HOTLAP_LOADER_UNWIND_ROOT";
 const SUCCESS: &str = "loader-unwind-input-ok";
 const DEADLINE: Duration = Duration::from_secs(15);
 const WORD: u64 = 0x1234_5678_9abc_def0;

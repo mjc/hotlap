@@ -1,5 +1,5 @@
 # Ubuntu so the oracle perf is modern (>= 6.16 demangles Rust v0 symbols the
-# same way pyroclast does); Debian trixie's perf 6.12 leaves _R symbols raw.
+# same way hotlap does); Debian trixie's perf 6.12 leaves _R symbols raw.
 FROM ubuntu:25.10
 
 RUN apt-get update \

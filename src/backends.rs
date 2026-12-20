@@ -144,7 +144,7 @@ impl ProfileCompletion {
 }
 
 pub trait ProfilerBackend {
-    /// Profiles a command and writes Pyroclast artifacts.
+    /// Profiles a command and writes Hotlap artifacts.
     ///
     /// # Errors
     ///

@@ -1917,7 +1917,7 @@ fn copy_live_vdso_elf_linux() -> Option<LiveVdsoElf> {
     let architecture = object.architecture();
     let build_id = object.build_id().ok()?.map(<[u8]>::to_vec);
     let path = std::env::temp_dir().join(format!(
-        "pyroclast-vdso-{}-{}.so",
+        "hotlap-vdso-{}-{}.so",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -10645,8 +10645,8 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::fs::OpenOptionsExt;
 
-        const WORKER: &str = "PYROCLAST_PYROC48_LOADER_WORKER";
-        const ROOT: &str = "PYROCLAST_PYROC48_LOADER_ROOT";
+        const WORKER: &str = "HOTLAP_PYROC48_LOADER_WORKER";
+        const ROOT: &str = "HOTLAP_PYROC48_LOADER_ROOT";
         if std::env::var(WORKER).as_deref() == Ok(test) {
             pyroc48_loader_child(std::path::PathBuf::from(std::env::var_os(ROOT).unwrap()));
             return;
@@ -12503,7 +12503,7 @@ mod tests {
             &[SymbolRequest {
                 addr2line_address: None,
                 kernel_module_address: None,
-                path: PathBuf::from("/tmp/pyroclast-generic-symbol"),
+                path: PathBuf::from("/tmp/hotlap-generic-symbol"),
                 symbol_lookup: SymbolLookup::VirtualAddress,
                 relative_address: 0x1180,
                 kernel_mapping_range: None,
@@ -16538,7 +16538,7 @@ mod tests {
     }
 
     fn pyroc50_nested_dwarf_subprocess(test: &str, depth: usize, unnamed_inline: bool) {
-        const WORKER: &str = "PYROCLAST_PYROC50_WORKER";
+        const WORKER: &str = "HOTLAP_PYROC50_WORKER";
         if std::env::var(WORKER).as_deref() == Ok(test) {
             #[cfg(unix)]
             {
@@ -20532,7 +20532,7 @@ mod tests {
     fn unavailable_object_source_caches_all_addresses_and_both_inline_modes_without_ip_entries() {
         // perf util/symbol.c:dso__load exits via dso__set_loaded even after
         // object loading fails. A missing DSO is not a per-address symbol gap.
-        let path = format!("/tmp/pyroclast-unavailable-source-{}", std::process::id());
+        let path = format!("/tmp/hotlap-unavailable-source-{}", std::process::id());
         assert!(!std::path::Path::new(&path).exists());
         let resolver = super::RustAddr2lineResolver::new();
         let mut cache = SymbolFrameCache::new(&resolver);

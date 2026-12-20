@@ -1,9 +1,9 @@
 use std::sync::Mutex;
 
-use pyroclast::backends::strace::StraceBackend;
-use pyroclast::backends::{ProfileRequest, ProfilerBackend};
-use pyroclast::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
-use pyroclast::process::{CommandOutput, CommandRunner, CommandSpec};
+use hotlap::backends::strace::StraceBackend;
+use hotlap::backends::{ProfileRequest, ProfilerBackend};
+use hotlap::cli::{PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
+use hotlap::process::{CommandOutput, CommandRunner, CommandSpec};
 
 #[test]
 fn strace_backend_writes_syscall_summary_artifacts() {
@@ -57,7 +57,7 @@ fn strace_backend_writes_syscall_summary_artifacts() {
     assert_eq!(runner.programs(), vec!["strace"]);
     assert_eq!(
         result.manifest.actual_backend,
-        pyroclast::manifest::BackendName::Strace
+        hotlap::manifest::BackendName::Strace
     );
 }
 

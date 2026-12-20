@@ -5,18 +5,18 @@ use clap::Parser;
 #[test]
 fn version_flags_report_package_version() {
     for flag in ["--version", "-V"] {
-        let error = Cli::try_parse_from(["pyroclast", flag]).unwrap_err();
+        let error = Cli::try_parse_from(["hotlap", flag]).unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
         assert_eq!(
             error.to_string(),
-            concat!("pyroclast ", env!("CARGO_PKG_VERSION"), "\n")
+            concat!("hotlap ", env!("CARGO_PKG_VERSION"), "\n")
         );
         for args in [
-            vec!["cargo-pyroclast", flag],
-            vec!["cargo-pyroclast", "pyroclast", flag],
+            vec!["cargo-hotlap", flag],
+            vec!["cargo-hotlap", "hotlap", flag],
         ] {
-            let error = pyroclast::cargo_cli::CargoCli::try_parse_from(
-                pyroclast::cargo_cli::normalize_cargo_args(args),
+            let error = hotlap::cargo_cli::CargoCli::try_parse_from(
+                hotlap::cargo_cli::normalize_cargo_args(args),
             )
             .unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
@@ -29,9 +29,9 @@ fn version_flags_report_package_version() {
 fn installed_binary_version_flags_report_package_version() {
     for flag in ["--version", "-V"] {
         for (binary, prefix) in [
-            (env!("CARGO_BIN_EXE_pyroclast"), vec![]),
-            (env!("CARGO_BIN_EXE_cargo-pyroclast"), vec![]),
-            (env!("CARGO_BIN_EXE_cargo-pyroclast"), vec!["pyroclast"]),
+            (env!("CARGO_BIN_EXE_hotlap"), vec![]),
+            (env!("CARGO_BIN_EXE_cargo-hotlap"), vec![]),
+            (env!("CARGO_BIN_EXE_cargo-hotlap"), vec!["hotlap"]),
         ] {
             let output = std::process::Command::new(binary)
                 .args(prefix)
@@ -45,10 +45,10 @@ fn installed_binary_version_flags_report_package_version() {
             );
             assert!(output.stderr.is_empty());
             let stdout = String::from_utf8(output.stdout).unwrap();
-            assert!(stdout.contains("pyroclast"));
+            assert!(stdout.contains("hotlap"));
             assert!(stdout.contains(env!("CARGO_PKG_VERSION")));
         }
-        let binary_dir = std::path::Path::new(env!("CARGO_BIN_EXE_cargo-pyroclast"))
+        let binary_dir = std::path::Path::new(env!("CARGO_BIN_EXE_cargo-hotlap"))
             .parent()
             .unwrap();
         let path = std::env::join_paths(
@@ -58,12 +58,12 @@ fn installed_binary_version_flags_report_package_version() {
         .unwrap();
         let output = std::process::Command::new(env!("CARGO"))
             .env("PATH", path)
-            .args(["pyroclast", flag])
+            .args(["hotlap", flag])
             .output()
             .unwrap();
         assert!(
             output.status.success(),
-            "cargo pyroclast {flag}: {}",
+            "cargo hotlap {flag}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(output.stderr.is_empty());
@@ -74,13 +74,13 @@ fn installed_binary_version_flags_report_package_version() {
         );
     }
 }
-use proptest::prelude::*;
-use proptest::string::string_regex;
-use pyroclast::cli::{
+use hotlap::cli::{
     Cli, CliCommand, FlamegraphAnalysisMode, ParseCommand, ParseFlamegraphCommand,
     ParsePerfCommand, PerfCallGraph, PerfEvent, PlumbingCommand, ProfileArgs, ProfileKind, RunArgs,
     SymbolizerKind,
 };
+use proptest::prelude::*;
+use proptest::string::string_regex;
 
 fn profile_kind_from_case(case: u8) -> ProfileKind {
     match case % 5 {
@@ -136,7 +136,7 @@ fn run_args_for_property(
 
 #[test]
 fn parses_profile_defaults() {
-    let cli = Cli::parse_from(["pyroclast", "profile", "--", "true"]);
+    let cli = Cli::parse_from(["hotlap", "profile", "--", "true"]);
 
     match cli.command {
         CliCommand::Profile(profile) => {
@@ -157,7 +157,7 @@ fn parses_profile_defaults() {
 
 #[test]
 fn profile_invocation_defaults_cpu_symbols_on() {
-    let cli = Cli::parse_from(["pyroclast", "profile", "--", "true"]);
+    let cli = Cli::parse_from(["hotlap", "profile", "--", "true"]);
 
     let profile = cli
         .command
@@ -171,7 +171,7 @@ fn profile_invocation_defaults_cpu_symbols_on() {
 
 #[test]
 fn profile_invocation_defaults_offcpu_symbols_on() {
-    let cli = Cli::parse_from(["pyroclast", "profile", "--kind", "offcpu", "--", "true"]);
+    let cli = Cli::parse_from(["hotlap", "profile", "--kind", "offcpu", "--", "true"]);
 
     let profile = cli
         .command
@@ -185,7 +185,7 @@ fn profile_invocation_defaults_offcpu_symbols_on() {
 
 #[test]
 fn profile_invocation_keeps_memory_symbols_off_by_default() {
-    let cli = Cli::parse_from(["pyroclast", "profile", "--kind", "memory", "--", "true"]);
+    let cli = Cli::parse_from(["hotlap", "profile", "--kind", "memory", "--", "true"]);
 
     let profile = cli
         .command
@@ -205,7 +205,7 @@ fn dwarf_call_graph_matches_cargo_flamegraph_record_argument() {
 #[test]
 fn parses_profile_options() {
     let cli = Cli::parse_from([
-        "pyroclast",
+        "hotlap",
         "profile",
         "--kind",
         "memory",
@@ -246,8 +246,8 @@ fn parses_profile_options() {
 
 #[test]
 fn parses_profile_kind_aliases_from_plan() {
-    let heap = Cli::parse_from(["pyroclast", "profile", "--kind", "heap", "--", "true"]);
-    let syscalls = Cli::parse_from(["pyroclast", "profile", "--kind", "syscalls", "--", "true"]);
+    let heap = Cli::parse_from(["hotlap", "profile", "--kind", "heap", "--", "true"]);
+    let syscalls = Cli::parse_from(["hotlap", "profile", "--kind", "syscalls", "--", "true"]);
 
     assert_eq!(
         heap.command
@@ -268,14 +268,7 @@ fn parses_profile_kind_aliases_from_plan() {
 
 #[test]
 fn parses_profile_process_attach_options() {
-    let cli = Cli::parse_from([
-        "pyroclast",
-        "profile",
-        "--pid",
-        "99",
-        "--duration-secs",
-        "15",
-    ]);
+    let cli = Cli::parse_from(["hotlap", "profile", "--pid", "99", "--duration-secs", "15"]);
 
     match cli.command {
         CliCommand::Profile(profile) => {
@@ -291,7 +284,7 @@ fn parses_profile_process_attach_options() {
 #[test]
 fn parses_profile_thread_attach_options() {
     let cli = Cli::parse_from([
-        "pyroclast",
+        "hotlap",
         "profile",
         "--tid",
         "101,102",
@@ -315,7 +308,7 @@ fn parses_profile_thread_attach_options() {
 #[test]
 fn parses_profile_threads_of_pid_option() {
     let cli = Cli::parse_from([
-        "pyroclast",
+        "hotlap",
         "profile",
         "--threads-of-pid",
         "99",
@@ -337,21 +330,15 @@ fn parses_profile_threads_of_pid_option() {
 
 #[test]
 fn rejects_conflicting_attach_targets() {
-    let pid_and_tid = Cli::try_parse_from(["pyroclast", "profile", "--pid", "99", "--tid", "101"]);
+    let pid_and_tid = Cli::try_parse_from(["hotlap", "profile", "--pid", "99", "--tid", "101"]);
     assert!(pid_and_tid.is_err());
 
-    let pid_and_threads = Cli::try_parse_from([
-        "pyroclast",
-        "profile",
-        "--pid",
-        "99",
-        "--threads-of-pid",
-        "99",
-    ]);
+    let pid_and_threads =
+        Cli::try_parse_from(["hotlap", "profile", "--pid", "99", "--threads-of-pid", "99"]);
     assert!(pid_and_threads.is_err());
 
     let tid_and_threads = Cli::try_parse_from([
-        "pyroclast",
+        "hotlap",
         "profile",
         "--tid",
         "101",
@@ -364,7 +351,7 @@ fn rejects_conflicting_attach_targets() {
 #[test]
 fn top_level_cpu_accepts_threads_of_pid() {
     let cli = Cli::parse_from([
-        "pyroclast",
+        "hotlap",
         "cpu",
         "--threads-of-pid",
         "99",
@@ -395,7 +382,7 @@ fn parses_top_level_profiler_commands() {
     ];
 
     for (verb, kind) in cases {
-        let cli = Cli::parse_from(["pyroclast", verb, "--", "cargo", "check"]);
+        let cli = Cli::parse_from(["hotlap", verb, "--", "cargo", "check"]);
 
         let command = cli.command;
         let profile = command
@@ -419,7 +406,7 @@ fn parses_top_level_profiler_commands() {
     }
 
     let cpu = Cli::parse_from([
-        "pyroclast",
+        "hotlap",
         "cpu",
         "--no-symbols",
         "--symbolizer",
@@ -447,29 +434,24 @@ fn parses_top_level_profiler_commands() {
 
 #[test]
 fn parses_plumbing_fold_and_summarize_commands() {
-    let fold = Cli::parse_from(["pyroclast", "plumbing", "fold", "perf.data"]);
+    let fold = Cli::parse_from(["hotlap", "plumbing", "fold", "perf.data"]);
     assert!(
         matches!(fold.command, CliCommand::Plumbing { command: PlumbingCommand::Fold(command) } if command.input == std::path::Path::new("perf.data") && command.count_periods)
     );
 
-    let weighted_fold = Cli::parse_from([
-        "pyroclast",
-        "plumbing",
-        "fold",
-        "--count-periods",
-        "perf.data",
-    ]);
+    let weighted_fold =
+        Cli::parse_from(["hotlap", "plumbing", "fold", "--count-periods", "perf.data"]);
     assert!(
         matches!(weighted_fold.command, CliCommand::Plumbing { command: PlumbingCommand::Fold(command) } if command.input == std::path::Path::new("perf.data") && command.count_periods && command.symbols)
     );
 
-    let symbolized_fold = Cli::parse_from(["pyroclast", "plumbing", "fold", "perf.data"]);
+    let symbolized_fold = Cli::parse_from(["hotlap", "plumbing", "fold", "perf.data"]);
     assert!(
         matches!(symbolized_fold.command, CliCommand::Plumbing { command: PlumbingCommand::Fold(command) } if command.input == std::path::Path::new("perf.data") && command.symbols && command.symbolizer == SymbolizerKind::RustAddr2line)
     );
 
     let rust_symbolized_fold = Cli::parse_from([
-        "pyroclast",
+        "hotlap",
         "plumbing",
         "fold",
         "--no-symbols",
@@ -482,7 +464,7 @@ fn parses_plumbing_fold_and_summarize_commands() {
     );
 
     let perf_script = Cli::parse_from([
-        "pyroclast",
+        "hotlap",
         "plumbing",
         "perf-script",
         "--no-symbols",
@@ -492,7 +474,7 @@ fn parses_plumbing_fold_and_summarize_commands() {
         matches!(perf_script.command, CliCommand::Plumbing { command: PlumbingCommand::PerfScript(command) } if command.input == std::path::Path::new("perf.data") && !command.symbols && command.symbolizer == SymbolizerKind::RustAddr2line)
     );
 
-    let summarize = Cli::parse_from(["pyroclast", "plumbing", "summarize", "--json", "run-dir"]);
+    let summarize = Cli::parse_from(["hotlap", "plumbing", "summarize", "--json", "run-dir"]);
     assert!(
         matches!(summarize.command, CliCommand::Plumbing { command: PlumbingCommand::Summarize(command) } if command.json && command.artifact_dir == std::path::Path::new("run-dir"))
     );
@@ -500,8 +482,8 @@ fn parses_plumbing_fold_and_summarize_commands() {
 
 #[test]
 fn rejects_removed_dev_helper_plumbing_commands() {
-    let bench = Cli::try_parse_from(["pyroclast", "plumbing", "bench"]);
-    let precommit = Cli::try_parse_from(["pyroclast", "plumbing", "precommit"]);
+    let bench = Cli::try_parse_from(["hotlap", "plumbing", "bench"]);
+    let precommit = Cli::try_parse_from(["hotlap", "plumbing", "precommit"]);
 
     assert!(bench.is_err());
     assert!(precommit.is_err());
@@ -510,7 +492,7 @@ fn rejects_removed_dev_helper_plumbing_commands() {
 #[test]
 fn parses_plumbing_flamegraph_commands() {
     let flamegraph = Cli::parse_from([
-        "pyroclast",
+        "hotlap",
         "plumbing",
         "flamegraph",
         "perf.data",
@@ -521,14 +503,13 @@ fn parses_plumbing_flamegraph_commands() {
         matches!(flamegraph.command, CliCommand::Plumbing { command: PlumbingCommand::Flamegraph(command) } if command.input == std::path::Path::new("perf.data") && command.output.as_deref() == Some(std::path::Path::new("out.svg")) && command.symbols)
     );
 
-    let symbolized_flamegraph =
-        Cli::parse_from(["pyroclast", "plumbing", "flamegraph", "perf.data"]);
+    let symbolized_flamegraph = Cli::parse_from(["hotlap", "plumbing", "flamegraph", "perf.data"]);
     assert!(
         matches!(symbolized_flamegraph.command, CliCommand::Plumbing { command: PlumbingCommand::Flamegraph(command) } if command.input == std::path::Path::new("perf.data") && command.symbols && command.symbolizer == SymbolizerKind::RustAddr2line)
     );
 
     let rust_symbolized_flamegraph = Cli::parse_from([
-        "pyroclast",
+        "hotlap",
         "plumbing",
         "flamegraph",
         "--no-symbols",
@@ -544,7 +525,7 @@ fn parses_plumbing_flamegraph_commands() {
 #[test]
 fn parses_plumbing_parse_commands() {
     let flamegraph_analysis = Cli::parse_from([
-        "pyroclast",
+        "hotlap",
         "plumbing",
         "parse",
         "flamegraph",
@@ -577,7 +558,7 @@ fn parses_plumbing_parse_commands() {
     }
 
     let flamegraph_diff = Cli::parse_from([
-        "pyroclast",
+        "hotlap",
         "plumbing",
         "parse",
         "flamegraph",
@@ -590,7 +571,7 @@ fn parses_plumbing_parse_commands() {
     );
 
     let perfdata_analysis = Cli::parse_from([
-        "pyroclast",
+        "hotlap",
         "plumbing",
         "parse",
         "perf",
@@ -607,11 +588,11 @@ fn parses_plumbing_parse_commands() {
 
 #[test]
 fn rejects_removed_top_level_plumbing_commands() {
-    assert!(Cli::try_parse_from(["pyroclast", "fold", "perf.data"]).is_err());
-    assert!(Cli::try_parse_from(["pyroclast", "flamegraph", "perf.data"]).is_err());
-    assert!(Cli::try_parse_from(["pyroclast", "summarize", "run-dir"]).is_err());
-    assert!(Cli::try_parse_from(["pyroclast", "analyze-flamegraph", "graph.svg"]).is_err());
-    assert!(Cli::try_parse_from(["pyroclast", "analyze-perfdata", "perf.data"]).is_err());
+    assert!(Cli::try_parse_from(["hotlap", "fold", "perf.data"]).is_err());
+    assert!(Cli::try_parse_from(["hotlap", "flamegraph", "perf.data"]).is_err());
+    assert!(Cli::try_parse_from(["hotlap", "summarize", "run-dir"]).is_err());
+    assert!(Cli::try_parse_from(["hotlap", "analyze-flamegraph", "graph.svg"]).is_err());
+    assert!(Cli::try_parse_from(["hotlap", "analyze-perfdata", "perf.data"]).is_err());
 }
 
 proptest! {

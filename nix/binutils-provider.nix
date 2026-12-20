@@ -36,7 +36,7 @@ assert
 assert sourcePatches == provenance.nixPatches;
 assert builtins.hashFile "sha256" (vendor + "/provider.patch") == provenance.providerPatchSha256;
 base.overrideAttrs (old: {
-  pname = "pyroclast-addr2line";
+  pname = "hotlap-addr2line";
   outputs = [ "out" ];
   patches = old.patches ++ [ (vendor + "/provider.patch") ];
   # Keep GNU's original configured global discovery root, not the private libdir.
@@ -108,33 +108,33 @@ base.overrideAttrs (old: {
     fi
     make -C bfd install-bfdlibLTLIBRARIES
     make -C binutils install-binPROGRAMS bin_PROGRAMS=addr2line
-    mv "$out/bin/addr2line" "$out/bin/pyroclast-addr2line"
-    mkdir -p "$out/share/doc/pyroclast-addr2line"
-    cp -r ${vendor}/licenses "$out/share/doc/pyroclast-addr2line/"
+    mv "$out/bin/addr2line" "$out/bin/hotlap-addr2line"
+    mkdir -p "$out/share/doc/hotlap-addr2line"
+    cp -r ${vendor}/licenses "$out/share/doc/hotlap-addr2line/"
     cp ${vendor}/provenance.json ${vendor}/provider.patch \
-      "$out/share/doc/pyroclast-addr2line/"
+      "$out/share/doc/hotlap-addr2line/"
     runHook postInstall
   '';
   postInstall = "";
   doInstallCheck = true;
   installCheckPhase = ''
-    test -x "$out/bin/pyroclast-addr2line"
+    test -x "$out/bin/hotlap-addr2line"
     test ! -e "$out/bin/addr2line"
-    "$out/bin/pyroclast-addr2line" --version
+    "$out/bin/hotlap-addr2line" --version
     if test ${
       lib.boolToString (stdenv.hostPlatform.isLinux && stdenv.hostPlatform.isx86_64)
     } = true; then
       env -u LD_LIBRARY_PATH bash ${vendor}/tests/check-native.sh \
-        "$out/bin/pyroclast-addr2line" ${base}/bin/addr2line
+        "$out/bin/hotlap-addr2line" ${base}/bin/addr2line
     fi
     env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH bash ${vendor}/tests/check-portable.sh \
-      "$out/bin/pyroclast-addr2line" ${base}/bin/addr2line
+      "$out/bin/hotlap-addr2line" ${base}/bin/addr2line
     ${lib.optionalString stdenv.hostPlatform.isDarwin ''
       for target in x86_64-linux-gnu aarch64-linux-gnu; do
         env -u LD_LIBRARY_PATH -u DYLD_LIBRARY_PATH \
           PYRO_FIXTURE_CC=${stdenv.cc.cc}/bin/clang PYRO_FIXTURE_TARGET="$target" \
           bash ${vendor}/tests/check-portable.sh \
-            "$out/bin/pyroclast-addr2line" ${base}/bin/addr2line
+            "$out/bin/hotlap-addr2line" ${base}/bin/addr2line
       done
     ''}
   '';
@@ -149,7 +149,7 @@ base.overrideAttrs (old: {
       auxiliary snapshots. Linux and Darwin adapters for explicit GNU batches;
       default application symbolization remains in-process Rust.
     '';
-    mainProgram = "pyroclast-addr2line";
+    mainProgram = "hotlap-addr2line";
     platforms = lib.platforms.linux ++ lib.platforms.darwin;
   };
 })

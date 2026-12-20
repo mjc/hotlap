@@ -1,10 +1,10 @@
-use proptest::prelude::*;
-use proptest::string::string_regex;
-use pyroclast::perfdata::build_id::{
+use hotlap::perfdata::build_id::{
     BuildIdEvent, build_id_events_from_perfdata, kernel_build_id_from_perfdata,
     kernel_build_id_from_perfdata_file, parse_build_id_events,
 };
-use pyroclast::perfdata::records::{PERF_RECORD_MISC_MMAP_BUILD_ID, PERF_RECORD_MMAP2};
+use hotlap::perfdata::records::{PERF_RECORD_MISC_MMAP_BUILD_ID, PERF_RECORD_MMAP2};
+use proptest::prelude::*;
+use proptest::string::string_regex;
 
 #[test]
 fn empty_and_zero_kernel_build_ids_are_absent_in_feature_stream_and_mmap2() {
@@ -70,7 +70,7 @@ fn parses_build_id_events_written_by_perf_write_buildid() {
     // records into the HEADER_BUILD_ID feature section WITHOUT setting
     // header.type (so it stays 0), sets PERF_RECORD_MISC_BUILD_ID_SIZE in misc,
     // and stores the real build-id length in the size byte at the end of the
-    // 24-byte build_id field (offset 32). pyroclast must accept type 0 and honor
+    // 24-byte build_id field (offset 32). hotlap must accept type 0 and honor
     // that size byte.
     let payload = build_id_event_payload_like_perf(
         u32::MAX,
@@ -190,7 +190,7 @@ fn extracts_kernel_build_id_from_perfdata_file() {
     let payload = build_id_event_payload(u32::MAX, &build_id, "[kernel.kallsyms]");
     let bytes = perfdata_with_build_id_feature(&payload);
     let path = std::env::temp_dir().join(format!(
-        "pyroclast-build-id-{}-{}.perf.data",
+        "hotlap-build-id-{}-{}.perf.data",
         std::process::id(),
         unique_suffix()
     ));

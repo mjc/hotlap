@@ -4511,18 +4511,15 @@ mod tests {
             start: 0x1000,
             len: 0x1000,
             pgoff: 0,
-            path: "/pyroclast".to_string(),
+            path: "/hotlap".to_string(),
         });
 
         let paths = table
             .user_mappings()
             .map(|mapping| mapping.path)
             .collect::<Vec<_>>();
-        assert_eq!(paths, ["/pyroclast"]);
-        assert_eq!(
-            table.resolve(7, 0x1000).expect("mapping").path,
-            "/pyroclast"
-        );
+        assert_eq!(paths, ["/hotlap"]);
+        assert_eq!(table.resolve(7, 0x1000).expect("mapping").path, "/hotlap");
     }
 
     #[test]

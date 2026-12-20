@@ -60,8 +60,8 @@ fn diff_supports_inclusive_and_self_metrics_with_shared_row_limits() {
 fn analysis_rejects_nonfinite_negative_and_out_of_range_percentages() {
     for threshold in ["NaN", "inf", "-1", "101"] {
         assert!(
-            pyroclast::cli::Cli::try_parse_from([
-                "pyroclast",
+            hotlap::cli::Cli::try_parse_from([
+                "hotlap",
                 "analyze",
                 "profile.svg",
                 "--min-percent",
@@ -200,15 +200,15 @@ fn rejects_invalid_category_files_instead_of_silently_using_defaults() {
         r#"[{"name":"Work","contains":["work"],"regex":true}]"#,
     ] {
         std::fs::write(&rules, json).expect("rules");
-        let cli = pyroclast::cli::Cli::try_parse_from([
-            "pyroclast",
+        let cli = hotlap::cli::Cli::try_parse_from([
+            "hotlap",
             "analyze",
             path.to_str().expect("path"),
             "--categories",
             rules.to_str().expect("path"),
         ])
         .expect("arguments");
-        assert!(pyroclast::run_parsed_cli(cli).is_err(), "accepted {json}");
+        assert!(hotlap::run_parsed_cli(cli).is_err(), "accepted {json}");
     }
 }
 
@@ -222,13 +222,13 @@ fn write_svg(path: &Path, stacks: &[&str]) {
 
 fn analyze(path: &Path, arguments: &[&str]) -> Value {
     let args = [
-        OsString::from("pyroclast"),
+        OsString::from("hotlap"),
         OsString::from("analyze"),
         path.as_os_str().to_owned(),
     ]
     .into_iter()
     .chain(arguments.iter().map(OsString::from));
-    let cli = pyroclast::cli::Cli::try_parse_from(args).expect("analyze arguments");
-    let output = pyroclast::run_parsed_cli(cli).expect("analysis");
+    let cli = hotlap::cli::Cli::try_parse_from(args).expect("analyze arguments");
+    let output = hotlap::run_parsed_cli(cli).expect("analysis");
     serde_json::from_str(&output.stdout).expect("JSON")
 }

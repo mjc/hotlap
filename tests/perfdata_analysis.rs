@@ -1,24 +1,24 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use proptest::prelude::*;
-use pyroclast::perfdata::analysis::{
+use hotlap::perfdata::analysis::{
     PerfdataEdgeCount, PerfdataIpCount, PerfdataSampleMode, PerfdataThread, analyze_perfdata,
     analyze_perfdata_file,
 };
-use pyroclast::perfdata::fold::summarize_perfdata;
-use pyroclast::perfdata::fold::summarize_perfdata_file;
-use pyroclast::perfdata::records::{
+use hotlap::perfdata::fold::summarize_perfdata;
+use hotlap::perfdata::fold::summarize_perfdata_file;
+use hotlap::perfdata::records::{
     PERF_RECORD_COMM, PERF_RECORD_FORK, PERF_RECORD_LOST, PERF_RECORD_MISC_COMM_EXEC,
     PERF_RECORD_MISC_CPUMODE_KERNEL, PERF_RECORD_MISC_CPUMODE_USER, PERF_RECORD_MMAP,
     PERF_RECORD_SAMPLE,
 };
-use pyroclast::perfdata::samples::{
+use hotlap::perfdata::samples::{
     PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_IP, PERF_SAMPLE_PERIOD, PERF_SAMPLE_REGS_USER,
     PERF_SAMPLE_STACK_USER, PERF_SAMPLE_TID, PERF_SAMPLE_TIME,
 };
-use pyroclast::summary::{
+use hotlap::summary::{
     PerfProfileSummary, summarize_perfdata_profile, summarize_perfdata_profile_file,
 };
+use proptest::prelude::*;
 
 #[test]
 fn analyzes_threads_leaf_ips_and_edges() {
@@ -164,13 +164,13 @@ fn lost_record_counter_excludes_lost_samples_for_retained_file_and_stream_paths(
         [
             record_bytes_with_misc(
                 PERF_RECORD_LOST,
-                pyroclast::perfdata::records::PERF_RECORD_MISC_LOST_SAMPLES_BPF,
+                hotlap::perfdata::records::PERF_RECORD_MISC_LOST_SAMPLES_BPF,
                 &lost_payload,
             ),
             record_bytes(13, &7_u64.to_le_bytes()),
             record_bytes_with_misc(
                 13,
-                pyroclast::perfdata::records::PERF_RECORD_MISC_LOST_SAMPLES_BPF,
+                hotlap::perfdata::records::PERF_RECORD_MISC_LOST_SAMPLES_BPF,
                 &11_u64.to_le_bytes(),
             ),
         ],
@@ -224,12 +224,12 @@ fn loss_counters_wrap_independently_in_retained_and_stream_paths() {
             record_bytes(13, &1_u64.to_le_bytes()),
             record_bytes_with_misc(
                 13,
-                pyroclast::perfdata::records::PERF_RECORD_MISC_LOST_SAMPLES_BPF,
+                hotlap::perfdata::records::PERF_RECORD_MISC_LOST_SAMPLES_BPF,
                 &u64::MAX.to_le_bytes(),
             ),
             record_bytes_with_misc(
                 13,
-                pyroclast::perfdata::records::PERF_RECORD_MISC_LOST_SAMPLES_BPF,
+                hotlap::perfdata::records::PERF_RECORD_MISC_LOST_SAMPLES_BPF,
                 &1_u64.to_le_bytes(),
             ),
         ],

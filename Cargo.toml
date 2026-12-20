@@ -1,17 +1,17 @@
 [package]
-name = "pyroclast"
+name = "hotlap"
 version = "0.1.0"
 edition = "2024"
-default-run = "pyroclast"
+default-run = "hotlap"
 license = "Apache-2.0 OR MIT"
 
 [[bin]]
-name = "pyroclast"
+name = "hotlap"
 path = "src/main.rs"
 
 [[bin]]
-name = "cargo-pyroclast"
-path = "src/bin/cargo_pyroclast.rs"
+name = "cargo-hotlap"
+path = "src/bin/cargo_hotlap.rs"
 
 [[example]]
 name = "measure-workflows"
