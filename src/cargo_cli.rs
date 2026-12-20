@@ -12,7 +12,7 @@ use crate::cli::{
 use crate::process::{CommandRunner, CommandSpec};
 
 #[derive(Debug, Clone, Parser)]
-#[command(bin_name = "cargo", version, propagate_version = true)]
+#[command(name = "cargo", bin_name = "cargo", version, propagate_version = true)]
 pub struct CargoCli {
     #[command(subcommand)]
     pub command: CargoCommand,
@@ -220,6 +220,8 @@ where
     let mut normalized: Vec<OsString> = args.into_iter().map(Into::into).collect();
     if normalized.is_empty() {
         normalized.push(OsString::from("cargo"));
+    } else {
+        normalized[0] = OsString::from("cargo");
     }
     if normalized
         .get(1)

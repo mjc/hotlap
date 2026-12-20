@@ -20,7 +20,10 @@ fn version_flags_report_package_version() {
             )
             .unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
-            assert!(error.to_string().contains(env!("CARGO_PKG_VERSION")));
+            assert_eq!(
+                error.to_string(),
+                concat!("cargo-hotlap ", env!("CARGO_PKG_VERSION"), "\n")
+            );
         }
     }
 }
@@ -33,6 +36,11 @@ fn installed_binary_version_flags_report_package_version() {
             (env!("CARGO_BIN_EXE_cargo-hotlap"), vec![]),
             (env!("CARGO_BIN_EXE_cargo-hotlap"), vec!["hotlap"]),
         ] {
+            let expected_name = if binary == env!("CARGO_BIN_EXE_hotlap") {
+                "hotlap"
+            } else {
+                "cargo-hotlap"
+            };
             let output = std::process::Command::new(binary)
                 .args(prefix)
                 .arg(flag)
@@ -45,8 +53,10 @@ fn installed_binary_version_flags_report_package_version() {
             );
             assert!(output.stderr.is_empty());
             let stdout = String::from_utf8(output.stdout).unwrap();
-            assert!(stdout.contains("hotlap"));
-            assert!(stdout.contains(env!("CARGO_PKG_VERSION")));
+            assert_eq!(
+                stdout,
+                format!("{expected_name} {}\n", env!("CARGO_PKG_VERSION"))
+            );
         }
         let binary_dir = std::path::Path::new(env!("CARGO_BIN_EXE_cargo-hotlap"))
             .parent()
@@ -67,11 +77,23 @@ fn installed_binary_version_flags_report_package_version() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(output.stderr.is_empty());
-        assert!(
-            String::from_utf8(output.stdout)
-                .unwrap()
-                .contains(env!("CARGO_PKG_VERSION"))
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("cargo-hotlap {}\n", env!("CARGO_PKG_VERSION"))
         );
+    }
+}
+
+#[test]
+fn cargo_subcommand_help_uses_cargo_invocation_name() {
+    for args in [vec!["--help"], vec!["hotlap", "cpu", "--help"]] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-hotlap"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("Usage: cargo hotlap"), "{stdout}");
     }
 }
 use hotlap::cli::{

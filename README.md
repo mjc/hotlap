@@ -1,5 +1,63 @@
 # Hotlap
 
+Hotlap is distributed as one Rust crate with two executables: `hotlap` for direct
+profiling and `cargo-hotlap`, which Cargo exposes as `cargo hotlap`. Once the
+crate is published, install both with:
+
+```sh
+cargo install hotlap --locked
+```
+
+This command will install the published crate version from crates.io. The first
+crates.io release is not available yet, so use the repository source install
+below until publication. Check the [Hotlap release page](https://github.com/mjc/hotlap/releases)
+for project releases.
+
+## First profile
+
+Record a CPU profile of a short-lived command and inspect its flamegraph:
+
+```sh
+hotlap cpu -- ./your-program --some-argument
+hotlap analyze hotlap-runs/latest/flamegraph.svg top --self
+```
+
+Hotlap creates `hotlap-runs/latest` in the current directory by default. On
+Linux, CPU profiling requires `perf` and kernel permissions for performance
+counters (often configured through `perf_event_paranoid`; do not assume `sudo`
+will fix a restricted host). On macOS, it requires Xcode's `xctrace` and
+permission to record the target. Stack quality depends on debug information and
+the target's unwind behavior. Profiles are sampled and may omit short or
+inlined work; process-level stacks do not provide managed-runtime method
+attribution. See the recorder table below for requirements and coverage of
+other profile types. Hotlap does not install or configure those OS tools for
+you.
+
+To profile a Rust Cargo target, install the same crate and run from the project
+directory. Cargo builds the selected target before profiling it:
+
+```sh
+cargo hotlap cpu --bin my-app -- --some-argument
+```
+
+Select a binary, example, test, or other supported Cargo target with the usual
+Cargo target flags. For useful Rust symbols, build with debug information (for
+example, use a profiling Cargo profile with `debug = true`). The Cargo wrapper
+is a convenience for Rust workloads; the standalone `hotlap` command works
+with programs in any language supported by the host recorder.
+
+Before the first crates.io release, install from the renamed repository with:
+
+```sh
+cargo install --git https://github.com/mjc/hotlap --locked
+```
+
+This source install requires a Rust toolchain and builds the current default
+branch. The public default branch has not yet adopted the Hotlap crate name, so
+this command is a temporary pre-publication path and may install the old
+`pyroclast` package. For the renamed crate and both executables, use
+`cargo install hotlap --locked` after the release is published.
+
 Profile applications in any language with the appropriate tools already available on the OS.
 Hotlap chooses the recorder for the requested question, collects its output, and produces
 summaries and flamegraphs. Its aim is the fastest correct end-to-end profiling path with as
