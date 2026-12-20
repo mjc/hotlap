@@ -2,7 +2,7 @@
 name = "hotlap"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.91"
 default-run = "hotlap"
 license = "Apache-2.0 OR MIT"
 description = "Profile applications with native tools and inspect the results with flamegraphs and summaries."
