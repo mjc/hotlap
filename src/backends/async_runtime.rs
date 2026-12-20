@@ -495,13 +495,39 @@ fn config_build_target(crate_root: &Path) -> Option<String> {
                 continue;
             };
             let mut section = String::new();
+            let mut in_target_array = false;
+            let mut target_array_buf = String::new();
+            let parse_single_target = |raw: &str| -> Option<String> {
+                let inner = raw
+                    .trim()
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))?;
+                let items: Vec<&str> = inner
+                    .split(',')
+                    .map(|s| s.trim().trim_matches(['"', '\'']))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                (items.len() == 1).then(|| items[0].to_owned())
+            };
             for raw_line in contents.lines() {
                 let line = raw_line.split('#').next().unwrap_or("").trim();
                 if line.is_empty() {
                     continue;
                 }
-                if line.starts_with('[') && line.ends_with(']') {
+                if !in_target_array && line.starts_with('[') && line.ends_with(']') {
                     line.clone_into(&mut section);
+                    continue;
+                }
+                if in_target_array {
+                    target_array_buf.push(' ');
+                    target_array_buf.push_str(line);
+                    if line.contains(']') {
+                        in_target_array = false;
+                        if let Some(target) = parse_single_target(&target_array_buf) {
+                            return Some(target);
+                        }
+                        target_array_buf.clear();
+                    }
                     continue;
                 }
                 if section == "[build]"
@@ -510,17 +536,13 @@ fn config_build_target(crate_root: &Path) -> Option<String> {
                 {
                     let trimmed = value.trim();
                     if trimmed.starts_with('[') {
-                        if let Some(inner) =
-                            trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
-                        {
-                            let items: Vec<&str> = inner
-                                .split(',')
-                                .map(|s| s.trim().trim_matches(['"', '\'']))
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            if items.len() == 1 {
-                                return Some(items[0].to_owned());
+                        if trimmed.contains(']') {
+                            if let Some(target) = parse_single_target(trimmed) {
+                                return Some(target);
                             }
+                        } else {
+                            in_target_array = true;
+                            trimmed.clone_into(&mut target_array_buf);
                         }
                     } else {
                         let scalar = trimmed.trim_matches(['"', '\'']);

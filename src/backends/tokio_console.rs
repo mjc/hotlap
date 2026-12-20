@@ -297,7 +297,26 @@ impl TokioConsoleBackend {
             &mut stderr_handle,
         )
         .await;
-        let mut stream = abort_child_on_err(&mut child, stream_res).await?;
+        let mut stream = match abort_child_on_err(&mut child, stream_res).await? {
+            StreamOpenResult::Opened(stream) => stream,
+            StreamOpenResult::Interrupted(sig) => {
+                return finish_interrupted_startup(
+                    request,
+                    layout,
+                    &endpoint,
+                    &raw_path,
+                    launching,
+                    started_at_unix_ms,
+                    start,
+                    aggregator,
+                    sig,
+                    &mut child,
+                    &mut stdout_handle,
+                    &mut stderr_handle,
+                )
+                .await;
+            }
+        };
 
         let outcome = stream_updates(
             &mut stream,
@@ -514,63 +533,40 @@ async fn wait_for_client(
     stderr_handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
 ) -> BackendResult<ConnectResult> {
     let connect_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+    let launch_pgid = child.as_ref().and_then(OwnedChild::pgid);
     loop {
         if let Some(sig) = crate::process::cancellation_signal() {
-            if let Some(mut c) = child.take() {
-                c.terminate_and_wait().await;
-            }
-            let stdout = take_output(stdout_handle).await;
-            let stderr = take_output(stderr_handle).await;
-            let message = format!("tokio-console capture cancelled by signal {sig}");
-            write_failure_logs(layout, &stdout, &stderr, &message)?;
-            return Err(message.into());
+            return Ok(ConnectResult::Interrupted(sig));
         }
         let connect_err = match run_cancellable(
             connect_deadline,
-            Box::pin(connect_client(endpoint)),
+            Box::pin(connect_client(endpoint, launch_pgid)),
         )
         .await
         {
-            Ok((Ok((client, tuple)), _)) => {
-                // Reject a connection answered by another process after the child exited or
-                // whose established server-side TCP 4-tuple is outside the child's process group.
-                if let Some(c) = child.as_mut() {
-                    if c.try_wait()? {
-                        if let Some(sig) = c.terminal_interrupt_signal() {
-                            return Ok(ConnectResult::Interrupted(sig));
-                        }
-                        let stdout = take_output(stdout_handle).await;
-                        let stderr = take_output(stderr_handle).await;
-                        let message = format!(
-                            "launched workload exited before owning console-subscriber endpoint {}",
-                            endpoint.uri()
-                        );
-                        write_failure_logs(layout, &stdout, &stderr, &message)?;
-                        return Err(message.into());
+            Ok((Ok(client), _)) => {
+                // Reject a connection if the launched child already exited (its listener
+                // ownership is verified inside the connector on every connect/reconnect).
+                if let Some(c) = child.as_mut()
+                    && c.try_wait()?
+                {
+                    if let Some(sig) = c.terminal_interrupt_signal() {
+                        return Ok(ConnectResult::Interrupted(sig));
                     }
-                    if let Some(pgid) = c.pgid()
-                        && matches!(endpoint, AsyncEndpoint::Tcp(_))
-                        && let Err(message) =
-                            verify_tcp_connection_owned_by_group(endpoint, tuple, pgid)
-                    {
-                        let stdout = take_output(stdout_handle).await;
-                        let stderr = take_output(stderr_handle).await;
-                        write_failure_logs(layout, &stdout, &stderr, &message)?;
-                        return Err(message.into());
-                    }
+                    let stdout = take_output(stdout_handle).await;
+                    let stderr = take_output(stderr_handle).await;
+                    let message = format!(
+                        "launched workload exited before owning console-subscriber endpoint {}",
+                        endpoint.uri()
+                    );
+                    write_failure_logs(layout, &stdout, &stderr, &message)?;
+                    return Err(message.into());
                 }
                 return Ok(ConnectResult::Connected(client));
             }
             Ok((Err(error), _)) => error.to_string(),
             Err(CancelOrTimeout::Cancelled(sig)) => {
-                if let Some(mut c) = child.take() {
-                    c.terminate_and_wait().await;
-                }
-                let stdout = take_output(stdout_handle).await;
-                let stderr = take_output(stderr_handle).await;
-                let message = format!("tokio-console capture cancelled by signal {sig}");
-                write_failure_logs(layout, &stdout, &stderr, &message)?;
-                return Err(message.into());
+                return Ok(ConnectResult::Interrupted(sig));
             }
             Err(CancelOrTimeout::TimedOut) => "connect timed out".to_owned(),
         };
@@ -607,6 +603,11 @@ async fn wait_for_client(
     }
 }
 
+enum StreamOpenResult {
+    Opened(tonic::Streaming<Update>),
+    Interrupted(i32),
+}
+
 async fn open_update_stream(
     client: &mut InstrumentClient<Channel>,
     endpoint: &AsyncEndpoint,
@@ -615,10 +616,10 @@ async fn open_update_stream(
     child: &mut Option<OwnedChild>,
     stdout_handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
     stderr_handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
-) -> BackendResult<tonic::Streaming<Update>> {
+) -> BackendResult<StreamOpenResult> {
     let call = Box::pin(client.watch_updates(InstrumentRequest {}));
     match run_cancellable(deadline, call).await {
-        Ok((Ok(response), _)) => Ok(response.into_inner()),
+        Ok((Ok(response), _)) => Ok(StreamOpenResult::Opened(response.into_inner())),
         Ok((Err(status), _)) => {
             if let Some(mut c) = child.take() {
                 c.terminate_and_wait().await;
@@ -629,16 +630,7 @@ async fn open_update_stream(
             write_failure_logs(layout, &stdout, &stderr, &message)?;
             Err(message.into())
         }
-        Err(CancelOrTimeout::Cancelled(sig)) => {
-            if let Some(mut c) = child.take() {
-                c.terminate_and_wait().await;
-            }
-            let stdout = take_output(stdout_handle).await;
-            let stderr = take_output(stderr_handle).await;
-            let message = format!("tokio-console capture cancelled by signal {sig}");
-            write_failure_logs(layout, &stdout, &stderr, &message)?;
-            Err(message.into())
-        }
+        Err(CancelOrTimeout::Cancelled(sig)) => Ok(StreamOpenResult::Interrupted(sig)),
         Err(CancelOrTimeout::TimedOut) => {
             if let Some(mut c) = child.take() {
                 c.terminate_and_wait().await;
@@ -1247,11 +1239,10 @@ fn bind_env_value(endpoint: &AsyncEndpoint) -> String {
     }
 }
 
-type TcpTuple = (std::net::SocketAddr, std::net::SocketAddr);
-
 async fn connect_client(
     endpoint: &AsyncEndpoint,
-) -> BackendResult<(InstrumentClient<Channel>, Option<TcpTuple>)> {
+    launch_pgid: Option<i32>,
+) -> BackendResult<InstrumentClient<Channel>> {
     match endpoint {
         AsyncEndpoint::Tcp(url) => {
             let uri = url.parse::<Uri>()?;
@@ -1260,26 +1251,31 @@ async fn connect_client(
                 .map(tonic::codegen::http::uri::Authority::as_str)
                 .ok_or_else(|| format!("endpoint '{url}' is missing host:port"))?
                 .to_owned();
-            let tuple_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let tuple_capture = std::sync::Arc::clone(&tuple_slot);
+            let endpoint_for_conn = endpoint.clone();
             let channel = Endpoint::from_shared(url.clone())?
                 .connect_timeout(Duration::from_secs(2))
                 .connect_with_connector(service_fn(move |_: Uri| {
                     let host_port = host_port.clone();
-                    let tuple_capture = std::sync::Arc::clone(&tuple_capture);
+                    let endpoint_for_conn = endpoint_for_conn.clone();
                     async move {
                         let stream = tokio::net::TcpStream::connect(&host_port).await?;
-                        if let (Ok(local), Ok(peer)) = (stream.local_addr(), stream.peer_addr())
-                            && let Ok(mut guard) = tuple_capture.lock()
-                        {
-                            *guard = Some((local, peer));
+                        // Verify every initial and reconnected socket inside the connector
+                        // before Tonic can send WatchUpdates over it.
+                        if let Some(pgid) = launch_pgid {
+                            let tuple = match (stream.local_addr(), stream.peer_addr()) {
+                                (Ok(local), Ok(peer)) => Some((local, peer)),
+                                _ => None,
+                            };
+                            verify_tcp_connection_owned_by_group(&endpoint_for_conn, tuple, pgid)
+                                .map_err(|msg| {
+                                std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg)
+                            })?;
                         }
                         Ok::<_, std::io::Error>(TokioIo::new(stream))
                     }
                 }))
                 .await?;
-            let tuple = tuple_slot.lock().ok().and_then(|guard| *guard);
-            Ok((InstrumentClient::new(channel), tuple))
+            Ok(InstrumentClient::new(channel))
         }
         AsyncEndpoint::UnixSocket(path) => {
             let path = path.clone();
@@ -1292,7 +1288,7 @@ async fn connect_client(
                     }
                 }))
                 .await?;
-            Ok((InstrumentClient::new(channel), None))
+            Ok(InstrumentClient::new(channel))
         }
     }
 }
