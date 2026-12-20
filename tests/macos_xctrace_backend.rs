@@ -265,6 +265,7 @@ struct RecordingXctraceRunner {
     commands: Mutex<Vec<CommandSpec>>,
     native_export: bool,
     xml: Option<&'static str>,
+    switch_xml: Option<&'static str>,
 }
 
 impl RecordingXctraceRunner {
@@ -314,16 +315,28 @@ impl CommandRunner for RecordingXctraceRunner {
                     .find(|window| window[0] == "--output")
                     .map(|window| window[1].as_str())
                     .expect("xml output");
-                std::fs::write(
-                    xml_path,
-                    if let Some(xml) = self.xml {
-                        xml
-                    } else if self.native_export {
-                        include_str!("fixtures/xctrace/cpu-profile-xcode27.xml")
+                let is_switch_sample = command
+                    .args
+                    .windows(2)
+                    .any(|w| w[0] == "--xpath" && w[1].contains("context-switch-sample"));
+                let content = if is_switch_sample {
+                    if let Some(switch_xml) = self.switch_xml {
+                        switch_xml
                     } else {
-                        r#"<table><row><process pid="42"/><symbol>app::main</symbol><weight>12.5</weight></row><row><process pid="42"/><symbol>tokio::park</symbol><weight>3</weight></row><row><process pid="99"/><symbol>unrelated</symbol><weight>500</weight></row></table>"#
-                    },
-                )?;
+                        return Ok(CommandOutput {
+                            status_code: Some(1),
+                            stdout: Vec::new(),
+                            stderr: b"missing context-switch-sample".to_vec(),
+                        });
+                    }
+                } else if let Some(xml) = self.xml {
+                    xml
+                } else if self.native_export {
+                    include_str!("fixtures/xctrace/cpu-profile-xcode27.xml")
+                } else {
+                    r#"<table><row><process pid="42"/><symbol>app::main</symbol><weight>12.5</weight></row><row><process pid="42"/><symbol>tokio::park</symbol><weight>3</weight></row><row><process pid="99"/><symbol>unrelated</symbol><weight>500</weight></row></table>"#
+                };
+                std::fs::write(xml_path, content)?;
                 Ok(CommandOutput {
                     status_code: Some(0),
                     stdout: Vec::new(),
@@ -458,15 +471,73 @@ fn reports_referenced_target_syscalls_in_seconds() {
 
 #[test]
 fn reports_target_thread_waits_without_launch_suspension_or_preemption() {
-    for kind in ["async", "offcpu"] {
-        let summary=system_trace(kind,"thread-state",r#"<table>
+    let ts_xml = r#"<table>
         <row><start-time>0</start-time><thread id="t"><tid>11</tid><process id="p"><pid>42</pid></process></thread><thread-state id="b">Blocked</thread-state><duration>9000000</duration><process ref="p"/></row>
         <row><start-time>9000000</start-time><thread ref="t"/><thread-state>Preempted</thread-state><duration>25</duration><process ref="p"/></row>
         <row><start-time>9000025</start-time><thread ref="t"/><thread-state ref="b"/><duration>100</duration><process ref="p"/><thread><tid>66</tid></thread></row>
-        <row><start-time>100</start-time><thread-state ref="b"/><duration>200</duration><process pid="88"/></row></table>"#).unwrap();
+        <row><start-time>100</start-time><thread-state ref="b"/><duration>200</duration><process pid="88"/></row></table>"#;
+    let cs_xml = r#"<table>
+        <row><event-time>9000025</event-time><thread id="t"><tid>11</tid><process id="p"><pid>42</pid></process></thread><process ref="p"/><thread-state>Blocked</thread-state><tagged-backtrace><frame name="__ulock_wait"/><frame name="main"/></tagged-backtrace></row>
+        </table>"#;
+    for kind in ["async", "offcpu"] {
+        let root = tempfile::tempdir().unwrap();
+        let runner = RecordingXctraceRunner {
+            xml: Some(ts_xml),
+            switch_xml: Some(cs_xml),
+            ..Default::default()
+        };
+        let cli = pyroclast::cli::Cli::parse_from([
+            "pyroclast",
+            kind,
+            "--json",
+            "--out",
+            root.path().to_str().unwrap(),
+            "--",
+            "workload",
+        ]);
+        let output =
+            pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos").unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(manifest["measurement"]["template"], "System Trace");
+        assert_eq!(manifest["measurement"]["weight_unit"], "nanoseconds");
+        let commands = runner.commands.lock().unwrap();
+        assert_eq!(commands.len(), 4);
+        assert_eq!(
+            commands[1].args.last().unwrap(),
+            r#"//table[@schema="thread-state"]"#
+        );
+        assert_eq!(
+            commands[2].args.last().unwrap(),
+            r#"//table[@schema="context-switch-sample"]"#
+        );
+        let summary: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path().join("summary.json")).unwrap())
+                .unwrap();
         assert_eq!(summary["total_blocked_ns"], 100);
+        assert_eq!(summary["boundaries"]["raw_blocked"]["ns"], 9_000_100);
+        assert_eq!(
+            summary["boundaries"]["excluded_zero_origin_blocked"]["ns"],
+            9_000_000
+        );
+        assert_eq!(summary["blocked_stacks"]["attributed_ns"], 100);
+        assert_eq!(summary["blocked_stacks"]["unattributed_ns"], 0);
+        assert_eq!(summary["blocked_stacks"]["frame_scope"], "user");
         assert_eq!(summary["threads"][0]["tid"], 11);
         assert_eq!(summary["threads"][0]["preempted_ns"], 25);
+
+        let folded = std::fs::read_to_string(root.path().join("stacks.folded")).unwrap();
+        assert_eq!(folded, "main;__ulock_wait 100\n");
+        let svg = std::fs::read_to_string(root.path().join("flamegraph.svg")).unwrap();
+        assert!(svg.contains("nanoseconds"));
+        let parsed = pyroclast::flamegraph::analysis::parse_flamegraph(&svg).unwrap();
+        assert_eq!(parsed.total_samples, 100);
+        assert!(
+            manifest["artifacts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().unwrap().ends_with("flamegraph.svg"))
+        );
     }
 }
 
@@ -481,13 +552,25 @@ fn rejects_missing_target_and_invalid_system_trace_intervals() {
         .unwrap_err()
         .contains("reference")
     );
+    let root = tempfile::tempdir().unwrap();
+    let runner = RecordingXctraceRunner {
+        xml: Some(r#"<table><row><process pid="88"/></row></table>"#),
+        switch_xml: Some("<table></table>"),
+        ..Default::default()
+    };
+    let cli = pyroclast::cli::Cli::parse_from([
+        "pyroclast",
+        "offcpu",
+        "--json",
+        "--out",
+        root.path().to_str().unwrap(),
+        "--",
+        "workload",
+    ]);
     assert!(
-        system_trace(
-            "offcpu",
-            "thread-state",
-            r#"<table><row><process pid="88"/></row></table>"#
-        )
-        .unwrap_err()
-        .contains("no xctrace")
+        pyroclast::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos")
+            .unwrap_err()
+            .to_string()
+            .contains("no xctrace")
     );
 }

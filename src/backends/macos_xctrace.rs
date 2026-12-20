@@ -145,6 +145,8 @@ where
         };
         let record_output =
             record_and_export(self.runner, request, &layout, &record_command, &export)?;
+        let switch_xml_path =
+            export_switch_samples(self.runner, &layout, &trace_path, request.kind)?;
         let (target_pid, status) = if let Some(pid) = request.pid {
             (pid, None)
         } else {
@@ -159,9 +161,14 @@ where
         if let Some(code) = status {
             completion.workload = super::WorkloadOutcome::Completed(code);
         }
-        let weight_unit = summarize(
+        let switch_xml = switch_xml_path
+            .as_deref()
+            .map(std::fs::read_to_string)
+            .transpose()?;
+        let (weight_unit, wrote_flamegraph) = summarize(
             request.kind,
             &std::fs::read_to_string(&xml_path)?,
+            switch_xml.as_deref(),
             target_pid,
             &layout,
         )?;
@@ -192,19 +199,15 @@ where
             .into(),
             duration_secs: request.pid.map(|_| request.duration_secs),
             tool_versions,
-            artifacts: {
-                let mut artifacts = layout.standard_manifest_artifacts();
-                artifacts.push(trace_path);
-                artifacts.push(xml_path);
-                if request.pid.is_none() {
-                    artifacts.push(target_pid_path);
-                }
-                if request.kind == ProfileKind::Cpu {
-                    artifacts.push(layout.stacks_folded());
-                    artifacts.push(layout.flamegraph_svg());
-                }
-                artifacts
-            },
+            artifacts: collect_manifest_artifacts(
+                &layout,
+                request,
+                trace_path,
+                xml_path,
+                target_pid_path,
+                switch_xml_path,
+                wrote_flamegraph,
+            ),
             diagnostics: vec!["xctrace record/export executed".to_string()],
         };
         std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
@@ -215,6 +218,64 @@ where
             completion,
         })
     }
+}
+
+fn collect_manifest_artifacts(
+    layout: &ArtifactLayout,
+    request: &ProfileRequest,
+    trace_path: std::path::PathBuf,
+    xml_path: std::path::PathBuf,
+    target_pid_path: std::path::PathBuf,
+    switch_xml_path: Option<std::path::PathBuf>,
+    wrote_flamegraph: bool,
+) -> Vec<std::path::PathBuf> {
+    let mut artifacts = layout.standard_manifest_artifacts();
+    artifacts.push(trace_path);
+    artifacts.push(xml_path);
+    if request.pid.is_none() {
+        artifacts.push(target_pid_path);
+    }
+    if let Some(path) = switch_xml_path {
+        artifacts.push(path);
+    }
+    if matches!(
+        request.kind,
+        ProfileKind::Cpu | ProfileKind::Offcpu | ProfileKind::Async
+    ) {
+        artifacts.push(layout.stacks_folded());
+        if wrote_flamegraph {
+            artifacts.push(layout.flamegraph_svg());
+        }
+    }
+    artifacts
+}
+
+fn export_switch_samples(
+    runner: &impl CommandRunner,
+    layout: &ArtifactLayout,
+    trace_path: &Path,
+    kind: ProfileKind,
+) -> BackendResult<Option<std::path::PathBuf>> {
+    if !matches!(kind, ProfileKind::Offcpu | ProfileKind::Async) {
+        return Ok(None);
+    }
+    let path = layout.raw_profile("xctrace-context-switch-sample.xml");
+    let switch_export = export_command(
+        trace_path,
+        &path,
+        r#"//table[@schema="context-switch-sample"]"#,
+    );
+    let switch_output = runner.run(&switch_export)?;
+    if switch_output.status_code != Some(0) {
+        let error = format!(
+            "xctrace export exited with {:?}: {}",
+            switch_output.status_code,
+            String::from_utf8_lossy(&switch_output.stderr)
+        );
+        std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
+        return Err(error.into());
+    }
+    Ok(Some(path))
 }
 
 fn record_and_export(
@@ -289,10 +350,13 @@ fn target_command(request: &ProfileRequest, trace_path: &Path, template: &str) -
 fn summarize(
     kind: ProfileKind,
     xml: &str,
+    switch_xml: Option<&str>,
     pid: u32,
     layout: &ArtifactLayout,
-) -> BackendResult<crate::parsers::xctrace::XctraceWeightUnit> {
-    use crate::parsers::xctrace::{XctraceWeightUnit, parse_syscalls, parse_thread_states};
+) -> BackendResult<(crate::parsers::xctrace::XctraceWeightUnit, bool)> {
+    use crate::parsers::xctrace::{
+        XctraceWeightUnit, parse_syscalls, parse_thread_states, parse_thread_states_with_stacks,
+    };
     match kind {
         ProfileKind::Cpu => {
             let cpu = fold_cpu(xml, pid)?;
@@ -314,23 +378,54 @@ fn summarize(
                 layout.summary_json(),
                 format!("{}\n", serde_json::to_string_pretty(&profile)?),
             )?;
-            Ok(cpu.profile.weight_unit)
+            Ok((cpu.profile.weight_unit, true))
         }
         ProfileKind::Latency => {
             super::strace::write_syscalls(layout, &parse_syscalls(xml, pid)?)?;
-            Ok(XctraceWeightUnit::Nanoseconds)
+            Ok((XctraceWeightUnit::Nanoseconds, false))
         }
         ProfileKind::Offcpu | ProfileKind::Async => {
-            let profile = parse_thread_states(xml, pid)?;
+            let profile = match switch_xml {
+                Some(switch_xml) => parse_thread_states_with_stacks(xml, switch_xml, pid)?,
+                None => parse_thread_states(xml, pid)?,
+            };
+            let mut wrote_flamegraph = false;
+            if let Some(report) = &profile.blocked_stacks {
+                std::fs::write(layout.stacks_folded(), &report.folded)?;
+                if !report.folded.is_empty() {
+                    write_flamegraph_svg(
+                        &report.folded,
+                        report.unit,
+                        crate::flamegraph::INFERNO_DEFAULT_TITLE,
+                        &layout.flamegraph_svg(),
+                    )?;
+                    wrote_flamegraph = true;
+                }
+            }
             std::fs::write(layout.summary_txt(), profile.text())?;
             std::fs::write(
                 layout.summary_json(),
                 serde_json::to_string_pretty(&profile)?,
             )?;
-            Ok(XctraceWeightUnit::Nanoseconds)
+            Ok((XctraceWeightUnit::Nanoseconds, wrote_flamegraph))
         }
         ProfileKind::Memory => Err("unexpected xctrace heap profile".into()),
     }
+}
+
+fn write_flamegraph_svg(
+    folded: &str,
+    count_name: &str,
+    title: &str,
+    output: &Path,
+) -> BackendResult<()> {
+    let mut options = inferno::flamegraph::Options::default();
+    count_name.clone_into(&mut options.count_name);
+    title.clone_into(&mut options.title);
+    let mut svg = Vec::new();
+    inferno::flamegraph::from_reader(&mut options, folded.as_bytes(), &mut svg)?;
+    std::fs::write(output, svg)?;
+    Ok(())
 }
 
 pub(crate) struct FoldedCpu {
@@ -343,13 +438,7 @@ pub(crate) struct FoldedCpu {
 
 impl FoldedCpu {
     pub(crate) fn render(&self, output: &Path, title: &str) -> BackendResult<()> {
-        let mut options = inferno::flamegraph::Options::default();
-        self.count_name.clone_into(&mut options.count_name);
-        title.clone_into(&mut options.title);
-        let mut svg = Vec::new();
-        inferno::flamegraph::from_reader(&mut options, self.folded.as_bytes(), &mut svg)?;
-        std::fs::write(output, svg)?;
-        Ok(())
+        write_flamegraph_svg(&self.folded, self.count_name, title, output)
     }
 }
 
