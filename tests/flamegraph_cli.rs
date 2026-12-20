@@ -212,6 +212,93 @@ fn rejects_invalid_category_files_instead_of_silently_using_defaults() {
     }
 }
 
+#[test]
+fn analyze_accepts_run_directories_and_diffs_directories() {
+    let directory = tempfile::tempdir().expect("directory");
+    let before_dir = directory.path().join("before-run");
+    let after_dir = directory.path().join("after-run");
+    std::fs::create_dir(&before_dir).expect("before dir");
+    std::fs::create_dir(&after_dir).expect("after dir");
+    write_svg(
+        &before_dir.join("flamegraph.svg"),
+        &["app;work 80", "app;read 20"],
+    );
+    write_svg(
+        &after_dir.join("flamegraph.svg"),
+        &["app;work 40", "app;read 60"],
+    );
+
+    let report = analyze(&before_dir, &["--json"]);
+    assert_eq!(report["total_samples"], 100);
+    assert_eq!(report["inclusive"][0]["name"], "app");
+
+    let diff = analyze(
+        &before_dir,
+        &["diff", after_dir.to_str().expect("after dir"), "--json"],
+    );
+    assert_eq!(diff[0]["name"], "read");
+    assert_eq!(diff[0]["delta_percent"], 40.0);
+}
+
+#[test]
+fn analyze_rejects_run_directory_without_flamegraph_with_summarize_hint() {
+    let directory = tempfile::tempdir().expect("directory");
+    let run_dir = directory.path().join("latency-run");
+    std::fs::create_dir(&run_dir).expect("run dir");
+    std::fs::write(run_dir.join("summary.json"), "{}\n").expect("summary json");
+
+    let cli =
+        hotlap::cli::Cli::try_parse_from(["hotlap", "analyze", run_dir.to_str().expect("run dir")])
+            .expect("analyze args");
+    let error = hotlap::run_parsed_cli(cli).expect_err("missing flamegraph.svg should fail");
+    let message = error.to_string();
+    assert!(message.contains("flamegraph.svg"), "{message}");
+    assert!(message.contains("hotlap plumbing summarize"), "{message}");
+    assert!(
+        message.contains(&run_dir.display().to_string()),
+        "{message}"
+    );
+}
+
+#[test]
+fn plumbing_parse_flamegraph_search_and_syscalls_return_unbounded_small_entries() {
+    let directory = tempfile::tempdir().expect("directory");
+    let path = directory.path().join("profile.svg");
+    let mut stacks = vec!["app;main_work 10000".to_string()];
+    for index in 0..35 {
+        stacks.push(format!("app;__x64_sys_op{index} 1"));
+    }
+    let refs: Vec<&str> = stacks.iter().map(String::as_str).collect();
+    write_svg(&path, &refs);
+
+    let search = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "flamegraph",
+        "search",
+        "--json",
+        path.to_str().expect("path"),
+        "op",
+    ])
+    .expect("plumbing search");
+    let search_json: Value = serde_json::from_str(&search.stdout).expect("search json");
+    assert_eq!(search_json.as_array().expect("search array").len(), 35);
+
+    let syscalls = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "flamegraph",
+        "syscalls",
+        "--json",
+        path.to_str().expect("path"),
+    ])
+    .expect("plumbing syscalls");
+    let syscalls_json: Value = serde_json::from_str(&syscalls.stdout).expect("syscalls json");
+    assert_eq!(syscalls_json.as_array().expect("syscalls array").len(), 35);
+}
+
 fn write_svg(path: &Path, stacks: &[&str]) {
     let mut svg = Vec::new();
     let mut options = inferno::flamegraph::Options::default();

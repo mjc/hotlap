@@ -229,6 +229,37 @@ impl CliCommand {
             Self::Plumbing { .. } | Self::Analyze(_) => None,
         }
     }
+
+    #[must_use]
+    pub fn requests_json(&self) -> bool {
+        match self {
+            Self::Memory(args)
+            | Self::Cpu(args)
+            | Self::Offcpu(args)
+            | Self::Latency(args)
+            | Self::Async(args) => args.json,
+            Self::Profile(args) => args.json,
+            Self::Analyze(args) => args.json,
+            Self::Plumbing { command } => match command {
+                PlumbingCommand::Summarize(args) => args.json,
+                PlumbingCommand::Parse { command } => match command {
+                    ParseCommand::Perf {
+                        command: ParsePerfCommand::Summary(args),
+                    } => args.json,
+                    ParseCommand::Flamegraph { command } => match command {
+                        ParseFlamegraphCommand::Top(args) => args.json,
+                        ParseFlamegraphCommand::Search(args) => args.json,
+                        ParseFlamegraphCommand::Syscalls(args) => args.json,
+                        ParseFlamegraphCommand::Summary(args) => args.json,
+                        ParseFlamegraphCommand::Diff(args) => args.json,
+                    },
+                },
+                PlumbingCommand::Fold(_)
+                | PlumbingCommand::PerfScript(_)
+                | PlumbingCommand::Flamegraph(_) => false,
+            },
+        }
+    }
 }
 
 impl ProfileInvocation {
@@ -326,11 +357,26 @@ impl InlineFrameArgs {
 #[derive(Debug, Args)]
 pub struct FoldArgs {
     /// Read an exported xctrace CPU XML file and include only this process.
-    #[arg(long, conflicts_with_all = ["symbols", "symbolizer", "inline", "no_inline"])]
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "symbols",
+            "symbolizer",
+            "inline",
+            "no_inline",
+            "count_periods",
+            "no_count_periods",
+        ]
+    )]
     pub xctrace_pid: Option<u32>,
 
-    #[arg(long, default_value_t = true)]
+    /// Weight folded samples by perf sample period (default).
+    #[arg(long, action = ArgAction::SetTrue, default_value_t = true)]
     pub count_periods: bool,
+
+    /// Count each sample as 1 instead of weighting by sample period.
+    #[arg(long = "no-count-periods", action = ArgAction::SetTrue)]
+    pub no_count_periods: bool,
 
     #[arg(long = "no-symbols", action = ArgAction::SetFalse, default_value_t = true)]
     pub symbols: bool,
@@ -342,6 +388,13 @@ pub struct FoldArgs {
     pub symbolizer: SymbolizerKind,
 
     pub input: PathBuf,
+}
+
+impl FoldArgs {
+    #[must_use]
+    pub fn count_periods_enabled(&self) -> bool {
+        self.count_periods && !self.no_count_periods
+    }
 }
 
 #[derive(Debug, Args)]
@@ -558,8 +611,8 @@ impl ParseFlamegraphSearchArgs {
         AnalyzeFlamegraphArgs {
             json: self.json,
             mode: FlamegraphAnalysisMode::Search,
-            limit: 30,
-            min_percent: 1.0,
+            limit: usize::MAX,
+            min_percent: 0.0,
             search: Some(self.pattern.clone()),
             other: None,
             input: self.input.clone(),
@@ -581,8 +634,8 @@ impl ParseFlamegraphSyscallsArgs {
         AnalyzeFlamegraphArgs {
             json: self.json,
             mode: FlamegraphAnalysisMode::Syscalls,
-            limit: 30,
-            min_percent: 1.0,
+            limit: usize::MAX,
+            min_percent: 0.0,
             search: None,
             other: None,
             input: self.input.clone(),
@@ -631,7 +684,7 @@ impl ParseFlamegraphDiffArgs {
         AnalyzeFlamegraphArgs {
             json: self.json,
             mode: FlamegraphAnalysisMode::Diff,
-            limit: 30,
+            limit: usize::MAX,
             min_percent: self.min_percent,
             search: None,
             other: Some(self.after.clone()),
