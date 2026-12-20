@@ -727,6 +727,8 @@ fn policy_request(out_dir: PathBuf, json: bool) -> ProfileRequest {
 fn heaptrack_policy_permits_only_matching_parent_cancel_status_pairs() {
     let cases = [
         (Some(0), None, true),
+        (Some(5), None, true),
+        (Some(7), None, true),
         (Some(-libc::SIGINT), None, true),
         (Some(-libc::SIGTERM), None, true),
         (Some(130), Some(libc::SIGINT), true),
@@ -749,13 +751,7 @@ fn heaptrack_policy_permits_only_matching_parent_cancel_status_pairs() {
     for json in [false, true] {
         for (recorder_status, parent_signal, succeeds) in cases {
             let root = tempfile::tempdir().unwrap();
-            let raw = if succeeds {
-                RawArtifact::Valid
-            } else {
-                RawArtifact::Missing
-            };
-            let runner =
-                PolicyRunner::new(recorder_status, parent_signal).with_artifact(raw, Some(0));
+            let runner = PolicyRunner::new(recorder_status, parent_signal);
             let result = HeaptrackBackend::new(&runner)
                 .profile(&policy_request(root.path().join("profile"), json));
             assert_eq!(
@@ -788,6 +784,22 @@ fn heaptrack_policy_permits_only_matching_parent_cancel_status_pairs() {
                     [CommandPurpose::Finalization]
                 );
                 assert!(result.layout.summary_json().is_file());
+                if matches!(recorder_status, Some(5 | 7)) {
+                    let error = std::fs::read_to_string(result.layout.tool_errors_log()).unwrap();
+                    assert!(
+                        error.starts_with(&format!("heaptrack exited with {recorder_status:?}:")),
+                        "{error}"
+                    );
+                    assert!(
+                        result
+                            .manifest
+                            .diagnostics
+                            .iter()
+                            .any(|line| line.contains("preserved")),
+                        "{:?}",
+                        result.manifest.diagnostics
+                    );
+                }
             } else {
                 assert!(!root.path().join("profile/summary.json").exists());
                 assert!(!root.path().join("profile/summary.txt").exists());
@@ -867,8 +879,7 @@ fn heaptrack_policy_fails_when_print_cannot_spawn() {
 #[test]
 fn heaptrack_policy_snapshots_cancellation_before_finalization() {
     let root = tempfile::tempdir().unwrap();
-    let mut runner =
-        PolicyRunner::new(Some(130), None).with_artifact(RawArtifact::Missing, Some(0));
+    let mut runner = PolicyRunner::new(Some(130), None);
     runner.signal_after_snapshot = Some(libc::SIGINT);
     assert!(
         HeaptrackBackend::new(&runner)

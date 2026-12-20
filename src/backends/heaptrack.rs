@@ -74,7 +74,13 @@ where
             matching_parent_cancellation(recorder_cancellation_signal, output.status_code);
         let recorder_failed = !output.succeeded_or_interrupted() && !matching_parent_cancellation;
         let raw_output = locate_heaptrack_output(&raw_heaptrack)?;
-        if recorder_failed && !is_non_empty_file(&raw_output) {
+        let preserve_nonzero_recording = recorder_cancellation_signal.is_none()
+            && matches!(output.status_code, Some(1..=255))
+            && output
+                .status_code
+                .is_some_and(|status| !is_cancellation_exit_status(status))
+            && is_non_empty_file(&raw_output);
+        if recorder_failed && !preserve_nonzero_recording {
             let error = format!(
                 "heaptrack exited with {:?}: {}",
                 output.status_code,
@@ -205,6 +211,16 @@ fn heaptrack_diagnostics(status_code: Option<i32>, recorder_failed: bool) -> Vec
 
 fn is_non_empty_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
+#[cfg(unix)]
+fn is_cancellation_exit_status(status: i32) -> bool {
+    status == 128 + libc::SIGINT || status == 128 + libc::SIGTERM
+}
+
+#[cfg(not(unix))]
+const fn is_cancellation_exit_status(_status: i32) -> bool {
+    false
 }
 
 #[cfg(unix)]
