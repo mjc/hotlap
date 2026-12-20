@@ -441,6 +441,31 @@ fn run_with_stop_hook_observes_sigstop_resumes_and_preserves_exit_status() {
 
 #[cfg(unix)]
 #[test]
+fn run_with_stop_hook_resumes_child_across_multiple_sigstops() {
+    let mut stop_calls = 0usize;
+    let output = RealCommandRunner::default()
+        .run_with_stop_hook(
+            &CommandSpec::new("sh")
+                .recording()
+                .args([
+                    "-c",
+                    "printf one; kill -STOP $$; printf two; kill -STOP $$; printf three; exit 5",
+                ])
+                .interactive()
+                .capture_output(),
+            &mut |_pid| {
+                stop_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(stop_calls, 2);
+    assert_eq!(output.status_code, Some(5));
+    assert_eq!(output.stdout, b"onetwothree");
+}
+
+#[cfg(unix)]
+#[test]
 fn run_with_stop_hook_kills_and_reaps_child_when_hook_fails() {
     let mut stopped_pid = None;
     let error = RealCommandRunner::default()

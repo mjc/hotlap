@@ -7,6 +7,10 @@ use crate::backends::{
     BackendResult, ProfileCompletion, ProfileRequest, ProfileResult, ProfilerBackend,
     WorkloadOutcome,
 };
+use crate::cli::{
+    DEFAULT_PROFILE_DURATION_SECS, DEFAULT_SAMPLE_FREQUENCY, PerfCallGraph, PerfEvent,
+    SymbolizerKind,
+};
 use crate::manifest::{BackendName, RunManifest};
 use crate::process::{CommandOutput, CommandRunner, CommandSpec};
 use crate::summary::heap::HeapProfileSummary;
@@ -20,14 +24,15 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
         let started_at_unix_ms = now_ms();
         let layout = ArtifactLayout::new(request.out_dir.clone());
-        layout.prepare()?;
         request.ensure_command_target("macos_malloc_history")?;
+        validate_controls(request)?;
         // Apple's MallocStackLogging takes precedence over NoCompact and
         // can discard immediately freed allocations, even in full mode.
         if std::env::var_os("MallocStackLogging").is_some() {
             return Err("unset MallocStackLogging to record uncompacted allocation history".into());
         }
         let tool_versions = resolve_required_tools(self.0, &[LEAKS, MALLOC_HISTORY])?;
+        layout.prepare()?;
         let graph = layout.raw_profile("memgraph");
         let events = layout.raw_profile("malloc_history");
         let recorded = record_and_capture(self.0, request, &layout, &graph)?;
@@ -121,6 +126,11 @@ fn record_and_capture(
     };
     let mut capture_result: Option<std::io::Result<CommandOutput>> = None;
     let mut on_stop = |pid: u32| {
+        // Capture only on the first SIGSTOP so repeated stops cannot overwrite
+        // the initial memgraph; process.rs still resumes the leader with SIGCONT.
+        if capture_result.is_some() {
+            return Ok(());
+        }
         let capture = CommandSpec::new("leaks")
             .finalization()
             .args(["--noContent", "--fullStackHistory"])
@@ -303,7 +313,7 @@ fn summarize_graph(
     summary.leaked_bytes = Some(leaked);
     std::fs::write(
         layout.summary_json(),
-        serde_json::to_string_pretty(&summary)?,
+        format!("{}\n", serde_json::to_string_pretty(&summary)?),
     )?;
     let totals = crate::parsers::heaptrack::render_heaptrack_summary_text(
         &crate::parsers::heaptrack::HeaptrackSummary {
@@ -341,6 +351,28 @@ fn leaked_bytes(report: &str, status: Option<i32>) -> BackendResult<u64> {
         }
     }
     Err(format!("leaks graph analysis did not produce valid totals (status {status:?})").into())
+}
+
+fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {
+    let unsupported = if request.frequency != DEFAULT_SAMPLE_FREQUENCY {
+        Some("--frequency")
+    } else if request.event != PerfEvent::Default {
+        Some("--event")
+    } else if request.call_graph != PerfCallGraph::Dwarf {
+        Some("--call-graph")
+    } else if request.symbolizer != SymbolizerKind::RustAddr2line {
+        Some("--symbolizer")
+    } else if request.duration_secs != DEFAULT_PROFILE_DURATION_SECS {
+        Some("--duration-secs")
+    } else if request.offcpu_method.is_some() {
+        Some("--offcpu-method")
+    } else {
+        None
+    };
+    if let Some(control) = unsupported {
+        return Err(format!("macos_malloc_history does not support overriding {control}").into());
+    }
+    Ok(())
 }
 
 fn now_ms() -> u128 {
@@ -567,6 +599,98 @@ mod tests {
             assert!(
                 super::parse_history(truncated).is_err(),
                 "expected error for: {truncated:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_requests_before_preparing_layout_or_invoking_tools() {
+        use std::sync::Mutex;
+
+        use crate::artifacts::ArtifactLayout;
+        use crate::backends::{ProfileRequest, ProfilerBackend};
+        use crate::cli::{
+            DEFAULT_PROFILE_DURATION_SECS, DEFAULT_SAMPLE_FREQUENCY, PerfCallGraph, PerfEvent,
+            ProfileKind, SymbolizerKind,
+        };
+        use crate::process::{CommandOutput, CommandRunner, CommandSpec};
+
+        #[derive(Default)]
+        struct NoopRunner(Mutex<Vec<String>>);
+
+        impl CommandRunner for NoopRunner {
+            fn run(&self, command: &CommandSpec) -> std::io::Result<CommandOutput> {
+                self.0.lock().unwrap().push(command.program.clone());
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+
+        type RequestCase = (fn(&mut ProfileRequest), &'static str);
+
+        let base_request = |out_dir| ProfileRequest {
+            kind: ProfileKind::Memory,
+            command: vec!["workload".to_string()],
+            out_dir,
+            name: None,
+            json: false,
+            symbols: false,
+            symbolizer: SymbolizerKind::RustAddr2line,
+            frequency: DEFAULT_SAMPLE_FREQUENCY,
+            event: PerfEvent::Default,
+            call_graph: PerfCallGraph::Dwarf,
+            pid: None,
+            tids: Vec::new(),
+            threads_of_pid: None,
+            duration_secs: DEFAULT_PROFILE_DURATION_SECS,
+            offcpu_method: None,
+        };
+
+        let cases: &[RequestCase] = &[
+            (|r| r.frequency = 100, "--frequency"),
+            (|r| r.event = PerfEvent::Cycles, "--event"),
+            (|r| r.call_graph = PerfCallGraph::Fp, "--call-graph"),
+            (|r| r.symbolizer = SymbolizerKind::Addr2line, "--symbolizer"),
+            (|r| r.duration_secs = 10, "--duration-secs"),
+            (
+                |r| r.offcpu_method = Some(crate::backends::offcpu::OffcpuMethod::PerfSched),
+                "--offcpu-method",
+            ),
+            (
+                |r| {
+                    r.command.clear();
+                    r.pid = Some(1234);
+                },
+                "command-driven",
+            ),
+        ];
+
+        for (mutate, expected) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let mut request = base_request(root.path().join("reused-run"));
+            let layout = ArtifactLayout::new(request.out_dir.clone());
+            std::fs::create_dir_all(layout.root()).unwrap();
+            let stale = [
+                layout.run_json(),
+                layout.summary_json(),
+                layout.raw_profile("memgraph"),
+            ];
+            for path in &stale {
+                std::fs::write(path, "old success").unwrap();
+            }
+            mutate(&mut request);
+            let runner = NoopRunner::default();
+            let error = super::MacosHeapBackend(&runner)
+                .profile(&request)
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(runner.0.into_inner().unwrap().is_empty());
+            assert!(
+                stale.iter().all(|path| path.exists()),
+                "wiped existing output directory for {expected}"
             );
         }
     }

@@ -52,8 +52,8 @@ fn assert_rejected_before_invocation(change: impl FnOnce(&mut ProfileRequest), s
         "invoked tools before validating {setting}"
     );
     assert!(
-        stale.iter().all(|path| !path.exists()),
-        "stale success after rejecting {setting}"
+        stale.iter().all(|path| path.exists()),
+        "wiped existing output directory after rejecting {setting}"
     );
 }
 
@@ -165,9 +165,12 @@ fn macos_xctrace_backend_writes_cpu_summary_artifacts() {
             && text.contains("tokio::park")
     );
     assert!(!text.contains("unrelated"));
-    let summary_json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(result.layout.summary_json()).unwrap())
-            .expect("summary json");
+    let summary_raw = std::fs::read_to_string(result.layout.summary_json()).unwrap();
+    assert!(
+        summary_raw.ends_with('\n'),
+        "cpu summary.json missing trailing newline"
+    );
+    let summary_json: serde_json::Value = serde_json::from_str(&summary_raw).expect("summary json");
     assert_eq!(summary_json["rows"].as_array().expect("rows").len(), 2);
     assert_eq!(summary_json["total_weight"], 15.5);
     assert_eq!(summary_json["weight_unit"], "nanoseconds");
@@ -513,9 +516,12 @@ fn reports_target_thread_waits_without_launch_suspension_or_preemption() {
             commands[2].args.last().unwrap(),
             r#"//table[@schema="context-switch-sample"]"#
         );
-        let summary: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.path().join("summary.json")).unwrap())
-                .unwrap();
+        let summary_bytes = std::fs::read(root.path().join("summary.json")).unwrap();
+        assert!(
+            summary_bytes.ends_with(b"\n"),
+            "{kind} summary.json missing trailing newline"
+        );
+        let summary: serde_json::Value = serde_json::from_slice(&summary_bytes).unwrap();
         assert_eq!(summary["total_blocked_ns"], 100);
         assert_eq!(summary["boundaries"]["raw_blocked"]["ns"], 9_000_100);
         assert_eq!(

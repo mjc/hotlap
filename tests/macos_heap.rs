@@ -9,6 +9,7 @@ struct Recorder {
     workload_stdout: &'static [u8],
     workload_stderr: &'static str,
     trigger_stop: bool,
+    stop_count: usize,
     capture_status: Option<i32>,
     capture_stderr: &'static str,
     write_graph: bool,
@@ -26,6 +27,7 @@ impl Default for Recorder {
             workload_stdout: b"workload stdout\n",
             workload_stderr: "",
             trigger_stop: true,
+            stop_count: 1,
             capture_status: Some(0),
             capture_stderr: "",
             write_graph: true,
@@ -114,7 +116,9 @@ impl CommandRunner for Recorder {
                 .any(|(k, v)| k == "DYLD_INSERT_LIBRARIES" && v.contains("libLeaksAtExit.dylib"))
         );
         if self.trigger_stop {
-            on_stop(4242)?;
+            for _ in 0..self.stop_count {
+                on_stop(4242)?;
+            }
         }
         Ok(CommandOutput {
             status_code: self.workload_status,
@@ -168,8 +172,12 @@ fn run_with_recorder(
     for path in manifest["artifacts"].as_array().unwrap() {
         assert!(std::path::Path::new(path.as_str().unwrap()).exists());
     }
-    let summary_json =
-        serde_json::from_slice(&std::fs::read(root.path().join("summary.json")).unwrap()).unwrap();
+    let summary_bytes = std::fs::read(root.path().join("summary.json")).unwrap();
+    assert!(
+        summary_bytes.ends_with(b"\n"),
+        "heap summary.json missing trailing newline"
+    );
+    let summary_json = serde_json::from_slice(&summary_bytes).unwrap();
     let summary_txt = std::fs::read_to_string(root.path().join("summary.txt")).unwrap();
     Ok((
         ProfileOutcome {
@@ -484,6 +492,72 @@ fn distinguishes_recorder_failure_missing_stop_and_scan_failure() {
     assert!(dir_scan.path().join("profile.raw.memgraph").is_file());
     assert!(!dir_scan.path().join("run.json").exists());
     assert!(!dir_scan.path().join("summary.json").exists());
+}
+
+#[test]
+fn captures_memgraph_only_once_across_repeated_sigstops() {
+    let root = tempfile::tempdir().unwrap();
+    let runner = Recorder {
+        stop_count: 3,
+        ..Recorder::default()
+    };
+    let cli = Cli::parse_from([
+        "hotlap",
+        "heap",
+        "--json",
+        "--out",
+        root.path().to_str().unwrap(),
+        "--",
+        "work load",
+        "--flag",
+    ]);
+    let output = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos").unwrap();
+    assert_eq!(output.exit_code, 0);
+    let calls = runner.calls.into_inner().unwrap();
+    // Expect workload, one capture `leaks`, one `malloc_history`, one scan `leaks`.
+    assert_eq!(calls, vec!["work load", "leaks", "malloc_history", "leaks"]);
+}
+
+#[test]
+fn rejects_unsupported_controls_and_attach_targets_before_invocation() {
+    let cases: Vec<(&[&str], &str)> = vec![
+        (&["--frequency", "100", "--", "work load"], "--frequency"),
+        (&["--event", "cycles", "--", "work load"], "--event"),
+        (&["--call-graph", "fp", "--", "work load"], "--call-graph"),
+        (
+            &["--symbolizer", "addr2line", "--", "work load"],
+            "--symbolizer",
+        ),
+        (
+            &["--duration-secs", "10", "--", "work load"],
+            "--duration-secs",
+        ),
+        (
+            &["--offcpu-method", "perf-sched", "--", "work load"],
+            "--offcpu-method",
+        ),
+        (&["--pid", "1234"], "attach targets"),
+        (&["--tid", "1234"], "attach targets"),
+        (&["--threads-of-pid", "1234"], "attach targets"),
+    ];
+    for (extra, expected) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let out_dir = root.path().join("reused-run");
+        let mut argv = vec!["hotlap", "heap", "--out", out_dir.to_str().unwrap()];
+        argv.extend_from_slice(extra);
+        let cli = Cli::parse_from(argv);
+        let runner = Recorder::default();
+        let error =
+            hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos").unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "args={extra:?} error={error}"
+        );
+        assert!(
+            runner.calls.into_inner().unwrap().is_empty(),
+            "invoked tools before validating {extra:?}"
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]
