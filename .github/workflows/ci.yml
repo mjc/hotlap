@@ -19,11 +19,16 @@ jobs:
           toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: taiki-e/install-action@nextest
-      - name: Install Linux oracle tools
+      - name: Install Linux test tools
         if: matrix.os == 'ubuntu-latest'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends elfutils
+          sudo apt-get install -y --no-install-recommends elfutils xsltproc jq python3 shellcheck
+      - name: Install macOS test tools
+        if: matrix.os == 'macos-15'
+        run: |
+          brew install coreutils jq
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
       - name: Install Inferno CLI for benchmark comparison tests
         run: cargo install --locked inferno --version 0.12.8
       - name: Check formatting
