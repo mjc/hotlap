@@ -1,4 +1,5 @@
 mod metadata;
+mod perf_collapse;
 mod threads;
 pub(crate) use metadata::{
     PerfMetadata, PerfSampleMetadata, perfdata_file_arch, visit_perfdata_file_metadata,
@@ -1363,55 +1364,33 @@ fn collect_stream_fold_counts_inner<R: SymbolResolver>(
     symbol_cache: Option<&mut SymbolFrameCache<'_, R>>,
     collect_origin: bool,
 ) -> Result<(FoldCounts, Option<u64>), String> {
-    use inferno::collapse::Collapse as _;
     // Inferno process_single_stack can stay in_event after an event-line IP
     // (missing TIME/frames or embedded DSO newlines). Subsequent sample headers
     // then become stack rows, so per-sample parser resets are incorrect.
-    // Preserve the complete stream grammar without buffering it all in RAM.
-    // Without TID (builtin-script.c:evsel__check_attr), Inferno can instead
+    // Stream the perf script directly into the line collapser without buffering
+    // the full script in memory or on disk.
+    // Without TID (builtin-script.c:evsel__check_attr), the parser can instead
     // recognize the period as the numeric header word and change the comm.
-    let mut script = tempfile::tempfile().map_err(|error| error.to_string())?;
-    let first_sample_time;
-    {
-        let mut writer = std::io::BufWriter::new(&mut script);
+    let mut counts = FoldCounts::default();
+    let mut collapser = perf_collapse::PerfScriptCollapser::new(None, |stack, count| {
+        counts.add_stack(stack, count);
+    });
+    let first_sample_time = {
         let mut sink = SampleSink::new(
             state,
             PerfScriptOutput {
                 symbol_cache,
-                writer: &mut writer,
+                writer: &mut collapser,
                 event_name_width: layouts.event_name_width,
                 inline: options.inline,
             },
         );
         sink.collect_origin = collect_origin;
         replay_records(source, header, layouts, options, &mut sink)?;
-        first_sample_time = sink.first_sample_time;
-        writer.flush().map_err(|error| error.to_string())?;
-    }
-    script
-        .seek(SeekFrom::Start(0))
-        .map_err(|error| error.to_string())?;
-    let mut settings = inferno::collapse::perf::Options::default();
-    settings.nthreads = 1;
-    let mut folded = Vec::new();
-    inferno::collapse::perf::Folder::from(settings)
-        .collapse(std::io::BufReader::new(script), &mut folded)
-        .map_err(|error| format!("failed to fold perf text: {error}"))?;
-    let mut counts = FoldCounts::default();
-    add_inferno_counts(&mut counts, &folded)?;
+        sink.first_sample_time
+    };
+    collapser.finish();
     Ok((counts, first_sample_time))
-}
-
-fn add_inferno_counts(counts: &mut FoldCounts, folded: &[u8]) -> Result<(), String> {
-    let folded = std::str::from_utf8(folded).map_err(|error| error.to_string())?;
-    for line in folded.lines() {
-        let (stack, count) = line
-            .rsplit_once(' ')
-            .ok_or_else(|| "Inferno output lacks a stack count".to_string())?;
-        let count = count.parse::<u64>().map_err(|error| error.to_string())?;
-        counts.add_stack(stack, count);
-    }
-    Ok(())
 }
 
 fn replay_records<O: SampleOutput>(
@@ -1695,26 +1674,24 @@ impl<'a, 'cache, R: SymbolResolver> FoldedOutput<'a, 'cache, R> {
         accumulator: &mut SessionState,
         sample: &PreparedFoldSample,
     ) -> Result<(), String> {
-        use inferno::collapse::Collapse as _;
         // map.c:map__fprintf_dsoname emits paths verbatim. A DSO can alter
         // stack-row parsing or event boundaries, so parse the whole event
-        // with Inferno rather than rewriting or dropping individual names.
-        let mut script = Vec::new();
+        // through the perf script collapser rather than rewriting names.
+        let mut collapser = perf_collapse::PerfScriptCollapser::new(
+            self.event_filter.as_deref(),
+            |stack, count| {
+                self.buffers.counts.add_stack(stack, count);
+            },
+        );
         PerfScriptOutput {
             symbol_cache: self.symbol_cache.as_deref_mut(),
-            writer: &mut script,
+            writer: &mut collapser,
             event_name_width: self.event_name_width,
             inline: self.inline,
         }
         .write_preprocessed_sample_event(accumulator, sample)?;
-        let mut options = inferno::collapse::perf::Options::default();
-        options.nthreads = 1;
-        options.event_filter = self.event_filter.as_deref().map(str::to_owned);
-        let mut folded = Vec::new();
-        inferno::collapse::perf::Folder::from(options)
-            .collapse(std::io::Cursor::new(script), &mut folded)
-            .map_err(|error| format!("failed to fold perf text: {error}"))?;
-        add_inferno_counts(&mut self.buffers.counts, &folded)
+        collapser.finish();
+        Ok(())
     }
 }
 

@@ -57,7 +57,7 @@ pub(crate) fn render_inferno_perf_raw_stack_into<'a>(
     }
 }
 
-fn raw_function_without_offset(frame: &str) -> &str {
+pub(crate) fn raw_function_without_offset(frame: &str) -> &str {
     if let Some(offset) = memchr::memrchr(b'+', frame.as_bytes())
         && frame[offset..].starts_with("+0x")
         && frame[offset + 3..]
@@ -137,7 +137,7 @@ fn partially_demangled_rust_hash_start(symbol: &str) -> Option<usize> {
     (hash[0] == b'h' && hash[1..].iter().all(u8::is_ascii_hexdigit)).then_some(hash_start)
 }
 
-fn fix_partially_demangled_rust_symbol(symbol: &str) -> Cow<'_, str> {
+pub(crate) fn fix_partially_demangled_rust_symbol(symbol: &str) -> Cow<'_, str> {
     let Some(hash_start) = partially_demangled_rust_hash_start(symbol) else {
         return Cow::Borrowed(symbol);
     };
