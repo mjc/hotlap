@@ -3,6 +3,8 @@ mod gnu;
 pub(crate) mod kcore;
 mod perf_lookup;
 mod perf_tree;
+#[allow(dead_code)]
+mod retained_loader;
 
 use std::borrow::{Borrow, Cow};
 use std::cell::Cell;
@@ -5249,7 +5251,7 @@ impl SymbolResolver for RustAddr2lineResolver {
             };
             let main_path = path.to_path_buf();
             let main_bytes = Arc::clone(&object_metadata.object_bytes);
-            let Ok(loader) = addr2line::Loader::new_with_opener(path, move |requested| {
+            let Ok(loader) = retained_loader::Loader::new_with_opener(path, move |requested| {
                 if requested == main_path {
                     return Ok(Arc::clone(&main_bytes));
                 }
@@ -7002,11 +7004,14 @@ fn symbol_candidate_from_object_symbol(
     }
 }
 
-fn rust_addr2line_frame_name(loader: &addr2line::Loader, address: u64) -> Option<String> {
+fn rust_addr2line_frame_name(loader: &retained_loader::Loader, address: u64) -> Option<String> {
     rust_addr2line_frame_names(loader, address).and_then(|frames| frames.into_iter().last())
 }
 
-fn rust_addr2line_frame_names(loader: &addr2line::Loader, address: u64) -> Option<Vec<String>> {
+fn rust_addr2line_frame_names(
+    loader: &retained_loader::Loader,
+    address: u64,
+) -> Option<Vec<String>> {
     let mut frames = loader.find_frames(address).ok()?;
     let mut names = Vec::new();
     while let Ok(Some(frame)) = frames.next() {
@@ -10104,6 +10109,13 @@ mod tests {
                     .resolve_batch(std::slice::from_ref(&request))
                     .unwrap(),
                 [Some("recorded_function".into())]
+            );
+            assert_eq!(
+                resolver
+                    .resolve_frame_batch(std::slice::from_ref(&request))
+                    .unwrap(),
+                [vec!["recorded_function+0x1".to_owned()]],
+                "DWARF lookup must use the cached object after replacement or unlink"
             );
             assert!(Arc::ptr_eq(
                 &metadata.object_bytes,

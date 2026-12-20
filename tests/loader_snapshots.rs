@@ -1,3 +1,7 @@
+#[allow(dead_code)]
+#[path = "../src/symbols/retained_loader.rs"]
+mod retained_loader;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -208,21 +212,22 @@ fn loader(
     main: &Path,
     supplementary: Option<&Path>,
     files: Vec<(PathBuf, Arc<Vec<u8>>)>,
-) -> (addr2line::Loader, OpenedPaths) {
+) -> (retained_loader::Loader, OpenedPaths) {
     let files = files.into_iter().collect::<BTreeMap<_, _>>();
     let opened = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&opened);
-    let loader = addr2line::Loader::new_with_sup_and_opener(main, supplementary, move |path| {
-        recorded.lock().unwrap().push(path.to_path_buf());
-        files.get(path).cloned().ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, "fixture callback miss").into()
+    let loader =
+        retained_loader::Loader::new_with_sup_and_opener(main, supplementary, move |path| {
+            recorded.lock().unwrap().push(path.to_path_buf());
+            files.get(path).cloned().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "fixture callback miss").into()
+            })
         })
-    })
-    .unwrap();
+        .unwrap();
     (loader, opened)
 }
 
-fn frame_names(loader: &addr2line::Loader, probe: u64) -> Vec<String> {
+fn frame_names(loader: &retained_loader::Loader, probe: u64) -> Vec<String> {
     let mut frames = loader.find_frames(probe).unwrap();
     let mut names = Vec::new();
     while let Some(frame) = frames.next().unwrap() {
@@ -333,16 +338,22 @@ fn pyroc48_loader_dwp_precedes_valid_dwo() {
 #[test]
 fn pyroc48_loader_required_callback_errors_propagate() {
     let error = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "opener rejected");
-    assert!(addr2line::Loader::new_with_opener("main", move |_| Err(error().into())).is_err());
+    assert!(
+        retained_loader::Loader::new_with_opener("main", move |_| Err(error().into())).is_err()
+    );
     let bytes = elf(&[]);
     assert!(
-        addr2line::Loader::new_with_sup_and_opener("main", Some("sup"), move |path| {
-            if path == Path::new("main") {
-                Ok(Arc::clone(&bytes))
-            } else {
-                Err(error().into())
+        retained_loader::Loader::new_with_sup_and_opener(
+            "main",
+            Some(Path::new("sup")),
+            move |path| {
+                if path == Path::new("main") {
+                    Ok(Arc::clone(&bytes))
+                } else {
+                    Err(error().into())
+                }
             }
-        })
+        )
         .is_err()
     );
 }
@@ -670,6 +681,6 @@ fn pyroc48_loader_default_constructor_still_loads_regular_dwarf() {
         dwarf_elf(&dwarf_parts("default_name", BASE, None, false), false).as_slice(),
     )
     .unwrap();
-    let loader = addr2line::Loader::new(&path).unwrap();
+    let loader = retained_loader::Loader::new(&path).unwrap();
     assert_eq!(frame_names(&loader, BASE + 1), ["default_name"]);
 }
