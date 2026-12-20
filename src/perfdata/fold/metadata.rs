@@ -4,11 +4,11 @@ use std::path::Path;
 
 use super::{
     FileSource, ParsedRecord, RecordSource, SampleLayouts, header_arch_from_file,
-    parse_record_with_context, parse_sample_record_metadata, perfdata_header_from_file,
-    sample_layouts_from_file, validate_perfdata_sections, visit_ordered_records,
+    parse_sample_record_metadata, perfdata_header_from_file, sample_layouts_from_file,
+    validate_perfdata_sections, visit_ordered_records,
 };
 use crate::perfdata::records::{
-    PERF_RECORD_MISC_LOST_SAMPLES_BPF, PERF_RECORD_SAMPLE, has_misc_flag,
+    PERF_RECORD_MISC_LOST_SAMPLES_BPF, PERF_RECORD_SAMPLE, has_misc_flag, parse_record,
 };
 
 #[derive(Clone, Copy)]
@@ -55,8 +55,7 @@ pub(crate) fn visit_perfdata_file_metadata(
             let result = if record.header.record_type == PERF_RECORD_SAMPLE {
                 visit_sample(record.payload, &layouts, &mut visit)
             } else {
-                parse_record_with_context(record)
-                    .map(|parsed| metadata.record(parsed, record.header.misc))
+                parse_record(record).map(|parsed| metadata.record(parsed, record.header.misc))
             };
             result.map_err(|error| {
                 format!(

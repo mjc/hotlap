@@ -519,17 +519,26 @@ impl InfernoSampleEventFields {
         // colon field, selecting time's successor or, without time, the
         // event-name suffix. The preceding literal-space word is its period.
         let (start, field) = if timed {
-            (0, event_name.split(':').next().unwrap())
+            (
+                0,
+                event_name
+                    .split_once(':')
+                    .map_or(event_name, |(head, _)| head),
+            )
         } else if let Some((prefix, suffix)) = event_name.split_once(':') {
-            (prefix.len() + 1, suffix.split(':').next().unwrap())
+            (
+                prefix.len() + 1,
+                suffix.split_once(':').map_or(suffix, |(head, _)| head),
+            )
         } else {
             (0, "")
         };
         if let Some((prefix, token)) = field.rsplit_once(' ') {
             let start = start + prefix.len() + 1;
+            let period_word = prefix.rsplit_once(' ').map_or(prefix, |(_, word)| word);
             Self {
                 name: start..start + token.len(),
-                period_override: Some(prefix.rsplit(' ').next().unwrap().parse().unwrap_or(1)),
+                period_override: Some(period_word.parse().unwrap_or(1)),
             }
         } else {
             Self {
@@ -1762,7 +1771,7 @@ fn parse_inferno_fold_header(line: &str) -> Option<InfernoFoldHeader<'_>> {
     let mut count = 1;
     let event = colons.next().map(|field| {
         let mut words = field.rsplit(' ');
-        let event = words.next().unwrap();
+        let event = words.next().unwrap_or(field);
         count = words.next().and_then(|word| word.parse().ok()).unwrap_or(1);
         event
     });
@@ -2192,8 +2201,9 @@ where
         let padding = match comm {
             SampleComm::Name(name) => 16_usize.saturating_sub(name.len()),
             SampleComm::Stored(name) => 16_usize.saturating_sub(name.name.len()),
-            SampleComm::Tid(tid) => 16_usize
-                .saturating_sub(usize::try_from(tid.checked_ilog10().unwrap_or(0) + 2).unwrap()),
+            SampleComm::Tid(tid) => 16_usize.saturating_sub(
+                usize::try_from(tid.checked_ilog10().unwrap_or(0) + 2).unwrap_or(16),
+            ),
         };
         self.writer
             .write_all(&[b' '; 16][..padding])
@@ -2235,8 +2245,8 @@ fn perf_script_comm<'a>(
     thread_comms: &'a BTreeMap<u32, ThreadComm>,
     sample: &PreparedFoldSample,
 ) -> SampleComm<'a> {
-    if let Some(tid) = sample.tid {
-        return comm_for_ids(thread_comms, Some(tid)).unwrap();
+    if let Some(comm) = comm_for_ids(thread_comms, sample.tid) {
+        return comm;
     }
     if sample.pid.is_some() {
         return SampleComm::Name("[unknown]");
@@ -2469,8 +2479,11 @@ fn header_arch_from_file(
     let payload = read_file_range(file, section.offset, size, "arch feature payload")?;
     let length = usize::try_from(read_u32(&payload, 0)?)
         .map_err(|_| "arch feature string length exceeds usize".to_string())?;
+    let string_end = 4_usize
+        .checked_add(length)
+        .ok_or_else(|| "arch feature string length overflows usize".to_string())?;
     let string = payload
-        .get(4..4 + length)
+        .get(4..string_end)
         .ok_or_else(|| "arch feature string is truncated".to_string())?;
     let end = string
         .iter()
@@ -5286,7 +5299,7 @@ fn load_unwind_mapping_for_user_mapping_like_perf(
     let path = mapping.path.to_string();
     let name = Path::new(mapping.path)
         .file_name()
-        .unwrap_or(std::ffi::OsStr::new(mapping.path))
+        .unwrap_or_else(|| std::ffi::OsStr::new(mapping.path))
         .to_string_lossy();
     let build_id = mapping
         .build_id

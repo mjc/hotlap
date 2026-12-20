@@ -13,7 +13,6 @@ use crate::perfdata::records::{
 const HEADER_BUILD_ID: u16 = 2;
 const PERF_RECORD_MISC_BUILD_ID_SIZE: u16 = 1 << 15;
 const BUILD_ID_SIZE: usize = 20;
-const BUILD_ID_STORAGE_SIZE: usize = 24;
 const BUILD_ID_EVENT_MIN_SIZE: usize = 36;
 const BUILD_ID_RECORD_PAYLOAD_MIN_SIZE: usize = 28;
 
@@ -21,10 +20,16 @@ pub(crate) fn hex_build_id_bytes(hex: &str) -> Result<Vec<u8>, String> {
     if !hex.len().is_multiple_of(2) {
         return Err(format!("build-id hex has odd length: {}", hex.len()));
     }
-    (0..hex.len())
-        .step_by(2)
-        .map(|index| {
-            u8::from_str_radix(&hex[index..index + 2], 16)
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(pair_index, pair)| {
+            let index = pair_index * 2;
+            let pair_str = std::str::from_utf8(pair)
+                .map_err(|error| format!("build-id hex is invalid at offset {index}: {error}"))?;
+            u8::from_str_radix(pair_str, 16)
                 .map_err(|error| format!("build-id hex is invalid at offset {index}: {error}"))
         })
         .collect()
@@ -380,9 +385,9 @@ pub(super) fn parse_build_id_record(misc: u16, payload: &[u8]) -> Result<BuildId
     } else {
         BUILD_ID_SIZE
     };
-    if build_id_size > BUILD_ID_STORAGE_SIZE {
+    if build_id_size > BUILD_ID_SIZE {
         return Err(format!(
-            "PERF_RECORD_HEADER_BUILD_ID build-id size {build_id_size} exceeds 24 bytes"
+            "PERF_RECORD_HEADER_BUILD_ID build-id size {build_id_size} exceeds {BUILD_ID_SIZE} bytes"
         ));
     }
 
@@ -614,5 +619,36 @@ mod tests {
             "build-ID fallback read {} bytes of unrelated payloads",
             reader.bytes_read
         );
+    }
+
+    #[test]
+    fn hex_build_id_bytes_rejects_non_ascii_even_byte_strings_without_panicking() {
+        for input in ["éé", "aéa", "€€"] {
+            assert_eq!(input.len() % 2, 0);
+            assert!(super::hex_build_id_bytes(input).is_err(), "{input:?}");
+        }
+        assert_eq!(super::hex_build_id_bytes("0a1b").unwrap(), vec![0x0a, 0x1b]);
+    }
+
+    #[test]
+    fn parse_build_id_record_caps_size_at_20_bytes() {
+        let mut payload = vec![0_u8; super::BUILD_ID_RECORD_PAYLOAD_MIN_SIZE + 4];
+        payload[4..24].fill(0xab);
+        payload[24] = 20;
+        payload[28..32].copy_from_slice(b"app\0");
+        assert_eq!(
+            super::parse_build_id_record(super::PERF_RECORD_MISC_BUILD_ID_SIZE, &payload)
+                .unwrap()
+                .build_id,
+            "ab".repeat(20)
+        );
+        for size in 21..=24 {
+            payload[24] = size;
+            assert!(
+                super::parse_build_id_record(super::PERF_RECORD_MISC_BUILD_ID_SIZE, &payload)
+                    .is_err(),
+                "expected size {size} to be rejected"
+            );
+        }
     }
 }

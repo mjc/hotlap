@@ -93,6 +93,20 @@ fn header_arch_is_none_when_feature_is_absent() {
     assert_eq!(parse_header_arch(&bytes, &header).expect("arch"), None);
 }
 
+#[test]
+fn header_arch_rejects_overflowing_string_length() {
+    let mut bytes = vec![0; 520];
+    bytes[..104].copy_from_slice(&header_bytes("PERFILE2", 104, 128, 64, 256, 128));
+    put_u64(&mut bytes, 72, 1 << 6);
+    put_u64(&mut bytes, 384, 448);
+    put_u64(&mut bytes, 392, 16);
+    bytes[448..452].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    let header = parse_header(&bytes).expect("header");
+
+    assert!(parse_header_arch(&bytes, &header).is_err());
+}
+
 proptest! {
     #[test]
     fn property_parses_arbitrary_valid_headers(

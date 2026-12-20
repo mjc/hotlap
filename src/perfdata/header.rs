@@ -136,8 +136,11 @@ pub fn parse_header_arch(bytes: &[u8], header: &PerfHeader) -> Result<Option<Str
         .ok_or_else(|| "arch feature payload is truncated".to_string())?;
     let length = usize::try_from(crate::perfdata::endian::read_u32(payload, 0)?)
         .map_err(|_| "arch feature string length exceeds usize".to_string())?;
+    let string_end = 4_usize
+        .checked_add(length)
+        .ok_or_else(|| "arch feature string length overflows usize".to_string())?;
     let string = payload
-        .get(4..4 + length)
+        .get(4..string_end)
         .ok_or_else(|| "arch feature string is truncated".to_string())?;
     let end = string
         .iter()
