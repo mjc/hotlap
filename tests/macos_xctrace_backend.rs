@@ -158,17 +158,20 @@ fn macos_xctrace_backend_writes_cpu_summary_artifacts() {
 
     assert!(result.layout.raw_profile("xctrace.trace").is_dir());
     assert!(result.layout.raw_profile("xctrace.xml").is_file());
-    assert_eq!(
-        std::fs::read_to_string(result.layout.summary_txt()).expect("summary txt"),
-        "xctrace rows: 2\nxctrace weight unit: nanoseconds\nxctrace total weight: 15.500000\napp::main: 12.500000\ntokio::park: 3.000000\n"
+    let text = std::fs::read_to_string(result.layout.summary_txt()).unwrap();
+    assert!(
+        text.contains("xctrace rows: 2")
+            && text.contains("app::main")
+            && text.contains("tokio::park")
     );
+    assert!(!text.contains("unrelated"));
     let summary_json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(result.layout.summary_json()).unwrap())
             .expect("summary json");
     assert_eq!(summary_json["rows"].as_array().expect("rows").len(), 2);
     assert_eq!(summary_json["total_weight"], 15.5);
     assert_eq!(summary_json["weight_unit"], "nanoseconds");
-    assert_eq!(runner.programs(), vec!["xctrace", "xctrace"]);
+    assert_eq!(runner.programs(), vec!["xctrace"; 3]);
     assert_eq!(
         result.manifest.actual_backend,
         pyroclast::manifest::BackendName::MacosXctrace
@@ -195,10 +198,25 @@ fn default_cli_request_replays_captured_xcode_cpu_profile() {
     assert!(
         record
             .args
+            .ends_with(&["--launch".into(), "--".into(), "workload".into()])
+    );
+    assert_eq!(summary["total_count"], 2_024_198);
+    assert_eq!(summary["top_stacks"][0]["stack"], "start;main;hot_loop");
+    assert_eq!(summary["profile"]["threads"][0]["tid"], 3_199_470);
+    assert_eq!(
+        summary["profile"]["threads"][0]["cpus"],
+        serde_json::json!([1, 2, 6])
+    );
+    assert_eq!(summary["profile"]["timeline"]["duration_ns"], 3_890_708);
+    assert_eq!(summary["profile"]["timeline"]["buckets"][0]["samples"], 4);
+    assert_eq!(summary["profile"]["weighted_samples"], 2_024_198);
+    assert!(
+        record
+            .args
             .windows(2)
             .any(|args| args == ["--template", "CPU Profiler"])
     );
-    assert_eq!(commands.len(), 2);
+    assert_eq!(commands.len(), 3);
 }
 
 #[test]
@@ -279,19 +297,15 @@ impl CommandRunner for RecordingXctraceRunner {
                     .map(|window| window[1].as_str())
                     .expect("trace output");
                 std::fs::create_dir_all(trace_path)?;
-                if !command.args.contains(&"--attach".to_string()) {
-                    let pid_path = command
-                        .env
-                        .iter()
-                        .find(|(key, _)| key == "PYROCLAST_XCTRACE_TARGET_PID")
-                        .unwrap();
-                    std::fs::write(&pid_path.1, if self.native_export { "7\n" } else { "42\n" })?;
-                }
                 Ok(CommandOutput {
                     status_code: Some(0),
                     stdout: Vec::new(),
                     stderr: Vec::new(),
                 })
+            }
+            Some("export") if command.args.contains(&"--toc".to_owned()) => {
+                let pid = if self.native_export { 7 } else { 42 };
+                Ok(CommandOutput {status_code:Some(0),stdout:format!(r#"<trace-toc><run><info><target><process type="launched" pid="{pid}" return-exit-status="0"/></target></info><processes><process pid="99"/></processes></run></trace-toc>"#).into_bytes(),stderr:vec![]})
             }
             Some("export") => {
                 let xml_path = command
@@ -416,7 +430,7 @@ fn system_trace(kind: &str, schema: &str, xml: &'static str) -> Result<serde_jso
     assert_eq!(manifest["measurement"]["template"], "System Trace");
     assert_eq!(manifest["measurement"]["weight_unit"], "nanoseconds");
     let commands = runner.commands.lock().unwrap();
-    assert_eq!(commands.len(), 2);
+    assert_eq!(commands.len(), 3);
     assert!(
         commands[0]
             .args

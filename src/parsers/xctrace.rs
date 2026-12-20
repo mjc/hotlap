@@ -51,13 +51,13 @@ pub fn parse_cpu_profile_for_pid(
     xml: &str,
     target_pid: Option<u32>,
 ) -> Result<XctraceCpuProfile, String> {
-    visit_cpu_profile(xml, target_pid, |_, _| Ok(()))
+    visit_cpu_profile(xml, target_pid, |_, _, _| Ok(()))
 }
 
 pub(crate) fn visit_cpu_profile(
     xml: &str,
     target_pid: Option<u32>,
-    mut sample: impl FnMut(&[&str], &str) -> Result<(), String>,
+    mut sample: impl FnMut(&[&str], &str, SampleLocation) -> Result<(), String>,
 ) -> Result<XctraceCpuProfile, String> {
     let document =
         roxmltree::Document::parse(xml).map_err(|error| format!("invalid xctrace XML: {error}"))?;
@@ -122,8 +122,8 @@ pub(crate) fn visit_cpu_profile(
         {
             collect_frames(stack, &ids, 0, &mut frames)?;
         }
+        sample(&frames, raw, sample_location(row, &ids)?)?;
         if let Some(&symbol) = frames.first() {
-            sample(&frames, raw)?;
             rows.push(XctraceCpuRow {
                 symbol: symbol.to_owned(),
                 weight,
@@ -370,5 +370,40 @@ pub(crate) fn parse_thread_states(xml: &str, pid: u32) -> Result<ThreadStates, S
         target_pid: pid,
         total_blocked_ns: total,
         threads: threads.into_values().collect(),
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct SampleLocation {
+    pub(crate) tid: Option<u64>,
+    pub(crate) name: Option<String>,
+    pub(crate) core: Option<u64>,
+    pub(crate) time: Option<u64>,
+    pub(crate) weight: u64,
+}
+
+fn sample_location<'a, 'input>(
+    row: roxmltree::Node<'a, 'input>,
+    ids: &CellIds<'a, 'input>,
+) -> Result<SampleLocation, String> {
+    let optional = |node: roxmltree::Node<'a, 'input>, name: &str| {
+        node.children()
+            .find(|n| n.has_tag_name(name))
+            .map(|n| resolve_cell(n, ids))
+            .transpose()
+    };
+    let integer = |node: roxmltree::Node<'a, 'input>| node.text()?.trim().parse().ok();
+    let thread = optional(row, "thread")?;
+    let tid = if let Some(t) = thread {
+        optional(t, "tid")?.and_then(integer)
+    } else {
+        None
+    };
+    Ok(SampleLocation {
+        tid,
+        name: thread.and_then(|t| t.attribute("fmt")).map(str::to_owned),
+        core: optional(row, "core")?.and_then(integer),
+        time: optional(row, "sample-time")?.and_then(integer),
+        weight: 0,
     })
 }

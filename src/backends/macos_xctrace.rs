@@ -10,44 +10,62 @@ use crate::cli::{
     SymbolizerKind,
 };
 use crate::manifest::{BackendName, RunManifest};
-use crate::parsers::xctrace::{
-    XctraceCpuProfile, render_cpu_profile_summary_text, visit_cpu_profile,
-};
+use crate::parsers::xctrace::{SampleLocation, XctraceCpuProfile, visit_cpu_profile};
 use crate::process::CommandRunner;
 use crate::process::CommandSpec;
 use crate::tools::{XCTRACE, resolve_required_tools};
 
-pub const XCTRACE_PID_ENV: &str = "PYROCLAST_XCTRACE_TARGET_PID";
-
 pub fn build_xctrace_record_command(
     trace_path: &Path,
-    target_pid_path: &Path,
     profiled_command: impl IntoIterator<Item = String>,
 ) -> CommandSpec {
-    launch(
-        record_command(trace_path, "CPU Profiler"),
-        target_pid_path,
-        profiled_command,
-    )
+    launch(record_command(trace_path, "CPU Profiler"), profiled_command)
 }
 
-fn launch(
-    command: CommandSpec,
-    target_pid_path: &Path,
-    profiled_command: impl IntoIterator<Item = String>,
-) -> CommandSpec {
+fn launch(command: CommandSpec, profiled_command: impl IntoIterator<Item = String>) -> CommandSpec {
     command
-        .args([
-            "--launch".to_string(),
-            "--".to_string(),
-            "/bin/sh".to_string(),
-            "-c".to_string(),
-            format!("printf '%s\\n' \"$$\" > \"${XCTRACE_PID_ENV}\"; exec \"$@\""),
-            "pyroclast-xctrace-launch".to_string(),
-        ])
-        .env(XCTRACE_PID_ENV, target_pid_path.display().to_string())
+        .args(["--target-stdout", "-", "--launch", "--"])
         .args(profiled_command)
         .interactive()
+}
+
+fn launched_target(runner: &impl CommandRunner, trace: &Path) -> BackendResult<(u32, Option<i32>)> {
+    let output = runner.run(
+        &CommandSpec::new("xctrace")
+            .finalization()
+            .args(["export", "--input"])
+            .arg(trace.display().to_string())
+            .arg("--toc"),
+    )?;
+    if output.status_code != Some(0) {
+        return Err(format!(
+            "xctrace metadata export failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    let document = roxmltree::Document::parse(std::str::from_utf8(&output.stdout)?)?;
+    let mut targets = document.descendants().filter(|n| {
+        n.has_tag_name("process")
+            && n.attribute("type") == Some("launched")
+            && n.parent().is_some_and(|p| p.has_tag_name("target"))
+    });
+    let target = targets
+        .next()
+        .ok_or("xctrace metadata has no launched target")?;
+    if targets.next().is_some() {
+        return Err("ambiguous launched targets in xctrace metadata".into());
+    }
+    let pid = target
+        .attribute("pid")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| *v > 0)
+        .ok_or("invalid launched PID in xctrace metadata")?;
+    let status = target
+        .attribute("return-exit-status")
+        .map(str::parse)
+        .transpose()?;
+    Ok((pid, status))
 }
 
 fn record_command(trace_path: &Path, template: &str) -> CommandSpec {
@@ -119,7 +137,7 @@ where
             }
         };
         let tool_versions = resolve_required_tools(self.runner, &[XCTRACE])?;
-        let record_command = target_command(request, &trace_path, &target_pid_path, template);
+        let record_command = target_command(request, &trace_path, template);
         let xml_path = layout.raw_profile("xctrace.xml");
         let export = match xpath {
             Some(path) => export_command(&trace_path, &xml_path, path),
@@ -127,14 +145,20 @@ where
         };
         let record_output =
             record_and_export(self.runner, request, &layout, &record_command, &export)?;
-        let target_pid = match request.pid {
-            Some(pid) => pid,
-            None => std::fs::read_to_string(&target_pid_path)
-                .map_err(|error| format!("could not read xctrace workload PID: {error}"))?
-                .trim()
-                .parse()
-                .map_err(|error| format!("invalid xctrace workload PID: {error}"))?,
+        let (target_pid, status) = if let Some(pid) = request.pid {
+            (pid, None)
+        } else {
+            let target = launched_target(self.runner, &trace_path)?;
+            std::fs::write(&target_pid_path, format!("{}\n", target.0))?;
+            target
         };
+        let mut completion = super::ProfileCompletion::from_recorder(
+            record_output.status_code,
+            self.runner.cancellation_signal(),
+        );
+        if let Some(code) = status {
+            completion.workload = super::WorkloadOutcome::Completed(code);
+        }
         let weight_unit = summarize(
             request.kind,
             &std::fs::read_to_string(&xml_path)?,
@@ -154,7 +178,7 @@ where
             platform: "macos".to_string(),
             started_at_unix_ms,
             ended_at_unix_ms: Some(unix_ms_now()),
-            exit_status: record_output.status_code,
+            exit_status: status.or(record_output.status_code),
             requested_controls: request.requested_controls(),
             measurement: Some(crate::manifest::NativeMeasurement::Xctrace {
                 template: template.into(),
@@ -172,6 +196,9 @@ where
                 let mut artifacts = layout.standard_manifest_artifacts();
                 artifacts.push(trace_path);
                 artifacts.push(xml_path);
+                if request.pid.is_none() {
+                    artifacts.push(target_pid_path);
+                }
                 if request.kind == ProfileKind::Cpu {
                     artifacts.push(layout.stacks_folded());
                     artifacts.push(layout.flamegraph_svg());
@@ -183,12 +210,9 @@ where
         std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
 
         Ok(ProfileResult {
-            completion: super::ProfileCompletion::from_recorder(
-                record_output.status_code,
-                self.runner.cancellation_signal(),
-            ),
             layout,
             manifest,
+            completion,
         })
     }
 }
@@ -235,12 +259,7 @@ fn record_and_export(
     Ok(record_output)
 }
 
-fn target_command(
-    request: &ProfileRequest,
-    trace_path: &Path,
-    target_pid_path: &Path,
-    template: &str,
-) -> CommandSpec {
+fn target_command(request: &ProfileRequest, trace_path: &Path, template: &str) -> CommandSpec {
     let record = record_command(trace_path, template);
     let record_command = if let Some(pid) = request.pid {
         record.args([
@@ -250,7 +269,15 @@ fn target_command(
             pid.to_string(),
         ])
     } else {
-        launch(record, target_pid_path, request.command.clone())
+        let mut args = request.command.clone();
+        if let Some(program) = args.first_mut()
+            && !program.contains('/')
+            && let Some(path) =
+                crate::tools::find_executable_on_path(program, std::env::var_os("PATH").as_deref())
+        {
+            *program = path.display().to_string();
+        }
+        launch(record, args)
     };
     if request.json {
         record_command.capture_output()
@@ -274,16 +301,20 @@ fn summarize(
                 &layout.flamegraph_svg(),
                 crate::flamegraph::INFERNO_DEFAULT_TITLE,
             )?;
-            let profile = cpu.profile;
-            std::fs::write(
-                layout.summary_txt(),
-                render_cpu_profile_summary_text(&profile),
-            )?;
+            let profile = crate::summary::xctrace::CpuSummary::new(
+                &cpu.profile,
+                &cpu.folded,
+                pid,
+                &cpu.locations,
+                cpu.missing,
+                cpu.count_name,
+            );
+            std::fs::write(layout.summary_txt(), profile.text())?;
             std::fs::write(
                 layout.summary_json(),
                 format!("{}\n", serde_json::to_string_pretty(&profile)?),
             )?;
-            Ok(profile.weight_unit)
+            Ok(cpu.profile.weight_unit)
         }
         ProfileKind::Latency => {
             super::strace::write_syscalls(layout, &parse_syscalls(xml, pid)?)?;
@@ -304,6 +335,8 @@ fn summarize(
 
 pub(crate) struct FoldedCpu {
     profile: XctraceCpuProfile,
+    locations: Vec<SampleLocation>,
+    missing: usize,
     pub(crate) folded: String,
     count_name: &'static str,
 }
@@ -324,7 +357,13 @@ pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
     let mut stacks = BTreeMap::<String, (u64, u64)>::new();
     let mut total = 0_u64;
     let mut fractional = false;
-    let profile = visit_cpu_profile(xml, Some(pid), |frames, raw| {
+    let mut locations = Vec::new();
+    let mut missing = 0;
+    let profile = visit_cpu_profile(xml, Some(pid), |frames, raw, mut location| {
+        if frames.is_empty() {
+            missing += 1;
+            return Ok(());
+        }
         let mut key = String::new();
         for frame in frames.iter().rev() {
             if !key.is_empty() {
@@ -339,9 +378,11 @@ pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
         if let Ok(value) = raw.parse::<u64>() {
             total = total.checked_add(value).ok_or("xctrace weight overflow")?;
             *weight += value;
+            location.weight = value;
         } else {
             fractional = true;
         }
+        locations.push(location);
         Ok(())
     })?;
     let mut folded = String::new();
@@ -361,6 +402,8 @@ pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
     };
     Ok(FoldedCpu {
         profile,
+        locations,
+        missing,
         folded,
         count_name,
     })

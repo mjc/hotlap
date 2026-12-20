@@ -1816,7 +1816,7 @@ fn top_level_cpu_command_uses_xctrace_on_macos() {
     )
     .expect("run cli");
 
-    assert_eq!(runner.programs(), vec!["xctrace", "xctrace"]);
+    assert_eq!(runner.programs(), vec!["xctrace"; 3]);
     let run_json = std::fs::read_to_string(out.join("run.json")).expect("run json");
     assert!(run_json.contains("\"actual_backend\": \"macos_xctrace\""));
     assert!(out.join("profile.raw.xctrace.trace").is_dir());
@@ -1995,10 +1995,7 @@ impl pyroclast::process::CommandRunner for RecordingRunner {
             return Ok(output);
         }
         for (name, path) in &command.env {
-            if matches!(
-                name.as_str(),
-                "PYROCLAST_OFFCPU_TARGET_PID" | "PYROCLAST_XCTRACE_TARGET_PID"
-            ) {
+            if name == "PYROCLAST_OFFCPU_TARGET_PID" {
                 std::fs::write(path, "42\n")?;
             }
         }
@@ -2016,6 +2013,9 @@ impl pyroclast::process::CommandRunner for RecordingRunner {
         }
         if let Some(trace_path) = xctrace_record_output_path(command) {
             std::fs::create_dir_all(trace_path)?;
+        }
+        if command.program == "xctrace" && command.args.contains(&"--toc".to_string()) {
+            return Ok(pyroclast::process::CommandOutput {status_code:Some(0),stdout:br#"<trace-toc><run><info><target><process type="launched" pid="42" return-exit-status="0"/></target></info></run></trace-toc>"#.to_vec(),stderr:Vec::new()});
         }
         if let Some(xml_path) = xctrace_export_output_path(command) {
             std::fs::write(

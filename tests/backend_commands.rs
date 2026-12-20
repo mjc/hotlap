@@ -256,13 +256,12 @@ fn builds_inferno_flamegraph_command() {
 fn builds_macos_xctrace_record_command() {
     let command = build_xctrace_record_command(
         &PathBuf::from("run/profile.raw.xctrace.trace"),
-        &PathBuf::from("run/xctrace-target.pid"),
         ["target/release/app".to_string(), "--serve".to_string()],
     );
 
     assert_eq!(command.program, "xctrace");
     assert_eq!(
-        &command.args[..8],
+        command.args,
         [
             "record",
             "--quiet",
@@ -271,24 +270,15 @@ fn builds_macos_xctrace_record_command() {
             "--output",
             "run/profile.raw.xctrace.trace",
             "--no-prompt",
+            "--target-stdout",
+            "-",
             "--launch",
+            "--",
+            "target/release/app",
+            "--serve"
         ]
     );
-    assert!(command.args.contains(&"/bin/sh".to_string()));
-    assert!(
-        command
-            .args
-            .iter()
-            .any(|arg| arg.contains("PYROCLAST_XCTRACE_TARGET_PID"))
-    );
-    assert!(command.args.contains(&"target/release/app".to_string()));
-    assert_eq!(
-        command.env,
-        vec![(
-            "PYROCLAST_XCTRACE_TARGET_PID".to_string(),
-            "run/xctrace-target.pid".to_string()
-        )]
-    );
+    assert!(command.env.is_empty());
     assert!(command.interactive);
 }
 
@@ -550,7 +540,6 @@ proptest! {
     fn property_builds_offcpu_and_xctrace_commands_with_generated_inputs(
         perf_output in string_regex("[A-Za-z0-9][A-Za-z0-9._/-]{0,31}").expect("valid perf output-path regex"),
         xctrace_trace in string_regex("[A-Za-z0-9][A-Za-z0-9._/-]{0,31}").expect("valid xctrace trace-path regex"),
-        xctrace_pid_file in string_regex("[A-Za-z0-9][A-Za-z0-9._/-]{0,31}").expect("valid xctrace pid-path regex"),
         xctrace_xml in string_regex("[A-Za-z0-9][A-Za-z0-9._/-]{0,31}").expect("valid xctrace xml-path regex"),
         duration_secs in 0_u32..10_000,
         frequency in 1_u32..20_000,
@@ -563,7 +552,6 @@ proptest! {
     ) {
         let perf_output = PathBuf::from(perf_output);
         let trace_path = PathBuf::from(xctrace_trace);
-        let pid_file = PathBuf::from(xctrace_pid_file);
         let xml_path = PathBuf::from(xctrace_xml);
 
         let perf_sched_record = build_perf_sched_record_command(&perf_output, profiled_command.clone());
@@ -639,7 +627,7 @@ proptest! {
         );
         prop_assert!(bpftrace.interactive);
 
-        let xctrace_record = build_xctrace_record_command(&trace_path, &pid_file, profiled_command.clone());
+        let xctrace_record = build_xctrace_record_command(&trace_path, profiled_command.clone());
         prop_assert_eq!(xctrace_record.program, "xctrace");
         let expected_xctrace_prefix = [
             "record".to_string(),
@@ -649,26 +637,13 @@ proptest! {
             "--output".to_string(),
             trace_path.display().to_string(),
             "--no-prompt".to_string(),
+            "--target-stdout".to_string(),
+            "-".to_string(),
             "--launch".to_string(),
             "--".to_string(),
-            "/bin/sh".to_string(),
-            "-c".to_string(),
         ];
-        prop_assert_eq!(
-            &xctrace_record.args[..11],
-            expected_xctrace_prefix.as_slice()
-        );
-        prop_assert!(xctrace_record
-            .args
-            .iter()
-            .any(|arg| arg.contains("PYROCLAST_XCTRACE_TARGET_PID")));
-        prop_assert_eq!(
-            xctrace_record.env,
-            vec![(
-                "PYROCLAST_XCTRACE_TARGET_PID".to_string(),
-                pid_file.display().to_string(),
-            )]
-        );
+        prop_assert_eq!(&xctrace_record.args[..11], expected_xctrace_prefix.as_slice());
+        prop_assert!(xctrace_record.env.is_empty());
         prop_assert!(xctrace_record
             .args
             .ends_with(&profiled_command));

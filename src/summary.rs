@@ -111,3 +111,5 @@ pub(crate) fn summarize_perfdata_profile_file_with_origin(
 ) -> Result<PerfProfileSummary, String> {
     streaming::summarize_file_with_origin(path, bucket_width_ns, limit, first_sample_ns)
 }
+
+pub(crate) mod xctrace;
