@@ -139,6 +139,7 @@ impl CargoHotlapCommand {
             offcpu_method: args.offcpu_method,
             async_backend,
             tokio_console_addr: args.tokio_console_addr,
+            with_os_threads: args.with_os_threads,
             kind,
             out: args.out,
             name: args.name,
@@ -198,6 +199,8 @@ pub struct CargoRunArgs {
     pub async_backend: Option<crate::cli::AsyncBackendChoice>,
     #[arg(long = "async-endpoint", alias = "tokio-console-addr")]
     pub tokio_console_addr: Option<String>,
+    #[arg(long)]
+    pub with_os_threads: bool,
     #[arg(long)]
     pub dev: bool,
 

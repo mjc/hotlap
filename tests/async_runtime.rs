@@ -785,6 +785,27 @@ fn async_endpoint_flag_aliases_tokio_console_addr() {
 }
 
 #[test]
+fn with_os_threads_rejects_non_async_and_missing_command() {
+    let runner = RecordingAsyncRunner::default();
+    let cpu = Cli::parse_from(["hotlap", "cpu", "--with-os-threads", "--", "true"]);
+    let err = hotlap::run_parsed_cli_with_runner_on_platform(cpu, &runner, "linux")
+        .expect_err("cpu --with-os-threads must fail");
+    assert!(err.to_string().contains("--with-os-threads"));
+
+    let attach = Cli::parse_from([
+        "hotlap",
+        "async",
+        "--with-os-threads",
+        "--async-endpoint",
+        "http://127.0.0.1:6669",
+    ]);
+    let err = hotlap::run_parsed_cli_with_runner_on_platform(attach, &runner, "linux")
+        .expect_err("attach --with-os-threads must fail");
+    assert!(err.to_string().contains("requires a workload command"));
+    assert!(runner.programs().is_empty());
+}
+
+#[test]
 fn cargo_async_with_target_and_tokio_console_addr_does_not_skip_build() {
     let cargo_cli = <hotlap::cargo_cli::CargoCli as clap::Parser>::try_parse_from([
         "cargo",

@@ -563,7 +563,11 @@ async fn wait_for_client(
     stdout_handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
     stderr_handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
 ) -> BackendResult<ConnectResult> {
-    let connect_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+    let connect_deadline = if child.is_some() {
+        deadline.min(Instant::now() + CONNECT_TIMEOUT)
+    } else {
+        deadline
+    };
     let launch_pgid = child.as_ref().and_then(OwnedChild::pgid);
     loop {
         if let Some(sig) = crate::process::cancellation_signal() {

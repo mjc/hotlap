@@ -160,6 +160,9 @@ pub struct RunArgs {
         conflicts_with_all = ["pid", "tids", "threads_of_pid"]
     )]
     pub tokio_console_addr: Option<String>,
+    /// Capture OS worker-thread scheduling alongside async task profiling into one multi-lane flamegraph.
+    #[arg(long)]
+    pub with_os_threads: bool,
     #[arg(long)]
     pub out: Option<PathBuf>,
 
@@ -205,6 +208,7 @@ pub struct ProfileInvocation {
     pub offcpu_method: Option<OffcpuChoice>,
     pub async_backend: Option<AsyncBackendChoice>,
     pub tokio_console_addr: Option<String>,
+    pub with_os_threads: bool,
     pub kind: ProfileKind,
     pub out: Option<PathBuf>,
     pub name: Option<String>,
@@ -234,6 +238,7 @@ impl CliCommand {
                 offcpu_method: args.offcpu_method,
                 async_backend: args.async_backend,
                 tokio_console_addr: args.tokio_console_addr.clone(),
+                with_os_threads: args.with_os_threads,
                 kind: args.kind,
                 out: args.out.clone(),
                 name: args.name.clone(),
@@ -291,6 +296,7 @@ impl ProfileInvocation {
             offcpu_method: args.offcpu_method,
             async_backend: args.async_backend,
             tokio_console_addr: args.tokio_console_addr.clone(),
+            with_os_threads: args.with_os_threads,
             kind,
             out: args.out.clone(),
             name: args.name.clone(),
@@ -332,6 +338,9 @@ pub struct ProfileArgs {
         conflicts_with_all = ["pid", "tids", "threads_of_pid"]
     )]
     pub tokio_console_addr: Option<String>,
+    /// Capture OS worker-thread scheduling alongside async task profiling into one multi-lane flamegraph.
+    #[arg(long)]
+    pub with_os_threads: bool,
     #[arg(long, value_enum, default_value_t = ProfileKind::Cpu)]
     pub kind: ProfileKind,
 

@@ -234,13 +234,24 @@ cargo hotlap async --tokio-console-addr http://127.0.0.1:6669 --out hotlap-runs/
 
 Task-level captures record `scope: "tasks"` in `summary.json` with per-task
 polls, busy, scheduled, and idle nanoseconds, wake and self-wake counts,
-resource poll-op counts, lint warnings, and raw update metadata in
-`profile.raw.tokio-console.jsonl`. Do not sum task durations with OS
-worker-thread waits. Attaching reports lifetime cumulative counters for
+resource poll-op counts, lint warnings, raw update metadata in
+`profile.raw.tokio-console.jsonl`, scoped folded stacks in
+`stacks.tasks.busy.folded` and `stacks.tasks.scheduled.folded`, and an
+interactive multi-lane `flamegraph.svg`. Each lane keeps its own scope, unit,
+and 0–100% zoom scale; do not sum across lanes or with OS worker-thread waits.
+`--async-endpoint <URI>` is the general alias for `--tokio-console-addr <URI>`.
+To capture OS worker threads and Tokio tasks simultaneously into one multi-lane
+`flamegraph.svg`, pass `--with-os-threads` with a workload command:
+
+```sh
+hotlap async --async-backend tokio-console --with-os-threads --out hotlap-runs/dual -- ./my-app
+```
+
+Attaching reports lifetime cumulative counters for
 retained tasks. Because Tokio drives `block_on` with a `ParkThread` waker that
 emits no `tokio::task::waker` events, `console-subscriber` folds inter-poll
-idle time into `block_on`'s `scheduled_ns`; Hot Lap flags that row and ranks
-it by `busy_ns`.
+idle time into `block_on`'s `scheduled_ns`; Hot Lap flags that row, ranks
+it by `busy_ns`, and omits it from `stacks.tasks.scheduled.folded`.
 
 ## Compare a change
 

@@ -500,9 +500,13 @@ where
         cli::ProfileKind::Offcpu if platform == "linux" => {
             OffcpuBackend::new(runner).profile(&request)?
         }
-        cli::ProfileKind::Async => {
-            dispatch_async_profile(&mut request, invocation.offcpu_method, runner, platform)?
-        }
+        cli::ProfileKind::Async => dispatch_async_profile(
+            &mut request,
+            invocation.offcpu_method,
+            invocation.with_os_threads,
+            runner,
+            platform,
+        )?,
         kind => {
             return Err(format!(
                 "{} profiling is not supported on {platform}",
@@ -526,9 +530,13 @@ where
 fn dispatch_async_profile(
     request: &mut ProfileRequest,
     offcpu_choice: Option<cli::OffcpuChoice>,
+    with_os_threads: bool,
     runner: &impl CommandRunner,
     platform: &str,
 ) -> backends::BackendResult<backends::ProfileResult> {
+    if with_os_threads {
+        return run_dual_async_profile(request, offcpu_choice, runner, platform);
+    }
     let choice = request
         .async_backend
         .unwrap_or(cli::AsyncBackendChoice::Auto);
@@ -639,6 +647,206 @@ fn dispatch_auto_async(
     Ok((res, Some(full_reason)))
 }
 
+fn run_dual_async_profile(
+    request: &mut ProfileRequest,
+    offcpu_choice: Option<cli::OffcpuChoice>,
+    runner: &impl CommandRunner,
+    platform: &str,
+) -> backends::BackendResult<backends::ProfileResult> {
+    if request.command.is_empty() {
+        return Err(
+            "--with-os-threads requires a workload command (`-- <command>`); cannot pair OS-thread recording with endpoint-only attach"
+                .into(),
+        );
+    }
+    let choice = request
+        .async_backend
+        .unwrap_or(cli::AsyncBackendChoice::TokioConsole);
+    let collector = backends::async_collectors()
+        .iter()
+        .copied()
+        .find(|c| choice == cli::AsyncBackendChoice::Auto || c.backend_choice() == choice)
+        .ok_or(
+            "--with-os-threads requires an async task collector (build hotlap with `--features tokio-console`)",
+        )?;
+    if matches!(choice, cli::AsyncBackendChoice::OsThreads) {
+        return Err("--with-os-threads cannot be combined with --async-backend os-threads".into());
+    }
+    if platform == "linux" {
+        let _ = select_linux_offcpu_method(offcpu_choice, runner)?;
+    }
+    let (endpoint_url, bind_value) =
+        resolve_dual_tcp_endpoint(request.tokio_console_addr.as_deref())?;
+
+    let os_out = request.out_dir.join("os_threads");
+    let mut os_request = request.clone();
+    os_request.out_dir.clone_from(&os_out);
+    if platform == "macos" {
+        // xctrace rejects non-default --duration-secs for command launches; the template controls duration.
+        os_request.duration_secs = cli::DEFAULT_PROFILE_DURATION_SECS;
+    }
+    let mut wrapped_command = vec!["env".to_owned(), format!("TOKIO_CONSOLE_BIND={bind_value}")];
+    wrapped_command.extend(request.command.iter().cloned());
+    os_request.command = wrapped_command;
+
+    let mut attach_request = request.clone();
+    attach_request.command.clear();
+    attach_request.tokio_console_addr = Some(endpoint_url);
+    if platform == "macos" {
+        // Allow time for xctrace System Trace startup before the child binds console-subscriber.
+        attach_request.duration_secs = request.duration_secs.max(60);
+    }
+
+    let (os_res, task_res) = std::thread::scope(|scope| {
+        let task_handle = scope.spawn(|| collector.collect(&attach_request));
+        let os_res = run_async_os_threads(&mut os_request, offcpu_choice, runner, platform);
+        let task_res = task_handle
+            .join()
+            .unwrap_or_else(|_| Err("async task collector thread panicked".into()));
+        (os_res, task_res)
+    });
+
+    let os_result = os_res?;
+    let mut task_result = task_res?;
+    merge_dual_async_artifacts(request, &os_result, &mut task_result)?;
+    Ok(task_result)
+}
+
+fn resolve_dual_tcp_endpoint(raw: Option<&str>) -> backends::BackendResult<(String, String)> {
+    let (url, bind) = if let Some(addr) = raw {
+        let endpoint = backends::async_runtime::AsyncEndpoint::parse(addr)?;
+        let backends::async_runtime::AsyncEndpoint::Tcp(url) = endpoint else {
+            return Err(
+                "Unix socket endpoints are not supported with --with-os-threads; use http://host:port"
+                    .into(),
+            );
+        };
+        let bind = url.strip_prefix("http://").unwrap_or(&url).to_owned();
+        (url, bind)
+    } else {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        drop(listener);
+        let bind = addr.to_string();
+        (format!("http://{bind}"), bind)
+    };
+    if let Ok(addr) = bind.parse::<std::net::SocketAddr>()
+        && std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(100))
+            .is_ok()
+    {
+        return Err(format!(
+            "endpoint {url} is already accepting connections; choose a free address for --with-os-threads"
+        )
+        .into());
+    }
+    Ok((url, bind))
+}
+
+fn detect_os_threads_lane_unit(os_dir: &std::path::Path) -> (String, String) {
+    if let Ok(text) = std::fs::read_to_string(os_dir.join("run.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(unit) = val["measurement"]["weight_unit"].as_str()
+    {
+        return (unit.to_owned(), unit.to_owned());
+    }
+    if let Ok(text) = std::fs::read_to_string(os_dir.join("summary.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(unit) = val["weight_unit"].as_str()
+    {
+        return (unit.to_owned(), unit.to_owned());
+    }
+    ("samples".to_owned(), "samples".to_owned())
+}
+
+fn merge_dual_async_artifacts(
+    request: &ProfileRequest,
+    os_result: &backends::ProfileResult,
+    task_result: &mut backends::ProfileResult,
+) -> backends::BackendResult<()> {
+    let layout = &task_result.layout;
+    let mut lanes = Vec::new();
+    let os_stacks_src = os_result.layout.stacks_folded();
+    if let Ok(os_folded) = std::fs::read_to_string(&os_stacks_src)
+        && !os_folded.trim().is_empty()
+    {
+        let os_stacks_dst = layout.stacks_folded();
+        std::fs::write(&os_stacks_dst, &os_folded)?;
+        if !task_result.manifest.artifacts.contains(&os_stacks_dst) {
+            task_result.manifest.artifacts.push(os_stacks_dst);
+        }
+        let (unit, count_name) = detect_os_threads_lane_unit(os_result.layout.root());
+        lanes.push(crate::flamegraph::render::FlamegraphLane {
+            id: "os_threads".to_owned(),
+            title: "OS Worker Threads".to_owned(),
+            scope: backends::ASYNC_OS_THREADS_SCOPE.to_owned(),
+            unit,
+            count_name,
+            folded_stacks: os_folded,
+        });
+    }
+    for (id, title, path) in [
+        (
+            "tasks_busy",
+            "Tokio Tasks (Busy poll time)",
+            layout.stacks_tasks_busy_folded(),
+        ),
+        (
+            "tasks_scheduled",
+            "Tokio Tasks (Scheduled queue wait)",
+            layout.stacks_tasks_scheduled_folded(),
+        ),
+    ] {
+        if let Ok(folded) = std::fs::read_to_string(&path)
+            && !folded.trim().is_empty()
+        {
+            lanes.push(crate::flamegraph::render::FlamegraphLane {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                scope: id.to_owned(),
+                unit: "nanoseconds".to_owned(),
+                count_name: "ns".to_owned(),
+                folded_stacks: folded,
+            });
+        }
+    }
+    if !lanes.is_empty() {
+        let flamegraph_path = layout.flamegraph_svg();
+        let req = crate::flamegraph::MultiLaneFlamegraphRequest {
+            title: request
+                .name
+                .clone()
+                .unwrap_or_else(|| "Hot Lap Async (OS Threads + Tokio Tasks)".to_owned()),
+            subtitle: Some(
+                "Each lane uses its own independent scale; do not sum across lanes.".to_owned(),
+            ),
+            lanes,
+            output: flamegraph_path.clone(),
+        };
+        crate::flamegraph::BuiltinFlamegraphRenderer.render_lanes(&req)?;
+        if !task_result.manifest.artifacts.contains(&flamegraph_path) {
+            task_result.manifest.artifacts.push(flamegraph_path);
+        }
+    }
+    for path in [os_result.layout.run_json(), os_result.layout.summary_json()] {
+        if path.is_file() && !task_result.manifest.artifacts.contains(&path) {
+            task_result.manifest.artifacts.push(path);
+        }
+    }
+    task_result.manifest.command.clone_from(&request.command);
+    "command_dual".clone_into(&mut task_result.manifest.record_target);
+    task_result.manifest.exit_status = os_result.manifest.exit_status;
+    task_result.manifest.diagnostics.push(
+        "dual capture: OS worker threads + Tokio tasks (separate lanes; do not sum across scopes)"
+            .to_owned(),
+    );
+    task_result.completion.workload = os_result.completion.workload;
+    std::fs::write(
+        layout.run_json(),
+        serde_json::to_string_pretty(&task_result.manifest)?,
+    )?;
+    Ok(())
+}
+
 fn validate_profile_target(
     invocation: &cli::ProfileInvocation,
     platform: &str,
@@ -689,6 +897,12 @@ fn validate_profile_target(
                 );
             }
         }
+    }
+    if invocation.with_os_threads && invocation.kind != cli::ProfileKind::Async {
+        return Err("--with-os-threads is only available for async profiles".into());
+    }
+    if invocation.with_os_threads && invocation.command.is_empty() {
+        return Err("--with-os-threads requires a workload command (`-- <command>`)".into());
     }
     if invocation.async_backend == Some(cli::AsyncBackendChoice::TokioConsole)
         && invocation.offcpu_method.is_some()
