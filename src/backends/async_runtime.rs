@@ -141,6 +141,23 @@ pub struct AsyncTaskEntry {
 }
 
 impl AsyncTaskEntry {
+    /// Returns `true` when Tokio's `block_on` root future lacks `tokio::task::waker`
+    /// events, causing `console-subscriber` to charge inter-poll idle time into
+    /// `scheduled_ns` (`max(last_wake, last_poll_ended)` with `last_wake = None`).
+    #[must_use]
+    pub fn has_unreliable_scheduled_time(&self) -> bool {
+        self.wakes == 0 && self.fields.get("kind").map(String::as_str) == Some("block_on")
+    }
+
+    #[must_use]
+    pub fn ranking_ns(&self) -> u64 {
+        if self.has_unreliable_scheduled_time() {
+            self.busy_ns
+        } else {
+            self.busy_ns.saturating_add(self.scheduled_ns)
+        }
+    }
+
     #[must_use]
     pub fn display_label(&self) -> String {
         if let Some(name) = &self.name
@@ -206,8 +223,8 @@ impl AsyncTaskSummary {
     /// Sorts tasks deterministically, refreshes aggregate counts, and computes lint warnings.
     pub fn finalize(&mut self) {
         self.tasks.sort_by(|left, right| {
-            let left_active = left.busy_ns.saturating_add(left.scheduled_ns);
-            let right_active = right.busy_ns.saturating_add(right.scheduled_ns);
+            let left_active = left.ranking_ns();
+            let right_active = right.ranking_ns();
             right_active
                 .cmp(&left_active)
                 .then_with(|| right.polls.cmp(&left.polls))
@@ -256,6 +273,15 @@ impl AsyncTaskSummary {
                 });
             }
         }
+        let block_on_note = "Tokio block_on root task(s) emit no tokio::task::waker events (ParkThread waker), so console-subscriber charges inter-poll idle time to scheduled_ns; ranking uses busy_ns for those tasks";
+        if self
+            .tasks
+            .iter()
+            .any(AsyncTaskEntry::has_unreliable_scheduled_time)
+            && !self.diagnostics.iter().any(|d| d == block_on_note)
+        {
+            self.diagnostics.push(block_on_note.to_owned());
+        }
     }
 
     #[must_use]
@@ -284,14 +310,20 @@ impl AsyncTaskSummary {
         if !self.tasks.is_empty() {
             out.push_str("\nTop tasks by busy + scheduled duration\n");
             for task in self.tasks.iter().take(25) {
+                let sched_suffix = if task.has_unreliable_scheduled_time() {
+                    " (includes idle; no task waker)"
+                } else {
+                    ""
+                };
                 let _ = writeln!(
                     out,
-                    "task {:>6} [{}] polls={:>6} busy={}ns sched={}ns idle={}ns wakes={}/{}self  {}",
+                    "task {:>6} [{}] polls={:>6} busy={}ns sched={}ns{} idle={}ns wakes={}/{}self  {}",
                     task.id,
                     task.state.as_str(),
                     task.polls,
                     task.busy_ns,
                     task.scheduled_ns,
+                    sched_suffix,
                     task.idle_ns,
                     task.wakes,
                     task.self_wakes,

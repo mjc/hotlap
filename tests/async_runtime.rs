@@ -499,3 +499,68 @@ fn plumbing_summarize_replays_saved_task_summary() {
     assert_eq!(parsed["scope"], "tasks");
     assert_eq!(parsed["tasks"][0]["name"], "db_query");
 }
+
+#[test]
+fn block_on_root_task_excludes_unreliable_scheduled_time_from_ranking() {
+    let mut block_on_fields = std::collections::BTreeMap::new();
+    block_on_fields.insert("kind".to_owned(), "block_on".to_owned());
+
+    let mut summary = AsyncTaskSummary {
+        runtime: AsyncRuntimeKind::Tokio,
+        source: "console_subscriber".to_owned(),
+        scope: ASYNC_TASKS_SCOPE.to_owned(),
+        unit: "nanoseconds".to_owned(),
+        scope_note: ASYNC_TASKS_SCOPE_NOTE.to_owned(),
+        endpoint: Some("http://127.0.0.1:6669".to_owned()),
+        capture_window_ms: Some(3000),
+        updates_received: 4,
+        dropped_events: 0,
+        total_tasks_observed: 0,
+        active_tasks: 0,
+        completed_tasks: 0,
+        tasks: vec![
+            AsyncTaskEntry {
+                id: 6,
+                spawn_location: Some("src/main.rs:36:13".to_owned()),
+                state: AsyncTaskState::Idle,
+                polls: 5,
+                busy_ns: 162_916,
+                scheduled_ns: 2_365_862_542,
+                idle_ns: 635_523_959,
+                wakes: 0,
+                fields: block_on_fields,
+                ..AsyncTaskEntry::default()
+            },
+            AsyncTaskEntry {
+                id: 9,
+                name: Some("blocking_poll_task".to_owned()),
+                spawn_location: Some("src/main.rs:45:18".to_owned()),
+                state: AsyncTaskState::Completed,
+                polls: 9,
+                busy_ns: 1_017_479_916,
+                scheduled_ns: 84_707,
+                idle_ns: 732_436_044,
+                wakes: 7,
+                ..AsyncTaskEntry::default()
+            },
+        ],
+        resources: Vec::new(),
+        warnings: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    summary.finalize();
+    assert_eq!(summary.tasks[0].id, 9);
+    assert_eq!(summary.tasks[1].id, 6);
+    assert!(summary.tasks[1].has_unreliable_scheduled_time());
+    assert!(!summary.tasks[0].has_unreliable_scheduled_time());
+    assert!(
+        summary
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("ParkThread waker"))
+    );
+    let text = summary.text();
+    assert!(text.contains("(includes idle; no task waker)"));
+    // Duplicate `at <location>` must not appear for unnamed block_on task.
+    assert_eq!(text.matches("src/main.rs:36:13").count(), 1);
+}

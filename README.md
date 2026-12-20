@@ -99,7 +99,7 @@ Start with the question you want to answer.
 | How much memory does it allocate and retain? | `hotlap memory` | Allocation counts, peak live heap, temporary allocations, reported leaks |
 | Which system calls take the longest? | `hotlap latency` | Call counts and cumulative time by system call |
 | Why are threads spending time off the CPU? | `hotlap offcpu` | Scheduler waits, scheduling delays, or blocked stacks, depending on the recorder |
-| Are my async runtime's worker threads waiting? | `hotlap async` | OS thread scheduling and waits |
+| Are my async runtime's tasks or worker threads waiting? | `hotlap async` | Task polls, busy/scheduled/idle time, and warnings with `--features tokio-console`, or OS worker-thread scheduling and waits |
 
 Each profiling command records one kind of measurement. Running another
 profiling command launches the workload again unless you explicitly attach
@@ -177,14 +177,66 @@ the launched workload when its duration limit expires. The command can
 exit successfully with `"workload_outcome": "duration_limited"` in
 `summary.json`. Exclude incomplete workloads from performance comparisons.
 
-For async applications, `hotlap async` uses the same recorders. It measures
-OS worker threads. Hot Lap 0.1.0 cannot attribute a wait to an individual
-future, task, or executor queue.
+For async applications, `hotlap async` defaults to `--async-backend auto`.
+When no task-level source is configured or Hot Lap was built without
+`--features tokio-console`, it falls back to the OS worker-thread recorders
+above and records `scope: "os_threads"` plus a `fallback_reason` in `run.json`.
+That fallback does not attribute waits to individual futures, tasks, or
+executor queues.
 
 ```sh
 hotlap async --out hotlap-runs/workers -- ./indexer data/
 hotlap plumbing summarize hotlap-runs/workers
 ```
+
+Pass `--async-backend os-threads` to force OS worker-thread profiling.
+
+#### Profile Tokio tasks (`console-subscriber`)
+
+Build or install Hot Lap with the optional `tokio-console` feature to collect
+task-level metrics over `console-subscriber`'s gRPC stream
+(`InstrumentService::WatchUpdates`) on Linux and macOS:
+
+```sh
+cargo install --path . --locked --features tokio-console
+```
+
+In the target Tokio application, add `console-subscriber` and enable Tokio's
+`tracing` feature, call `console_subscriber::init()` at startup, and compile
+with `RUSTFLAGS="--cfg tokio_unstable"`.
+
+Launch the workload directly (Hot Lap sets an ephemeral local
+`TOKIO_CONSOLE_BIND` when unset):
+
+```sh
+hotlap async --async-backend tokio-console --out hotlap-runs/tokio -- ./my-app
+hotlap plumbing summarize hotlap-runs/tokio
+```
+
+Attach to a running instrumented process over TCP or a Unix domain socket
+(`file://localhost/...`) without launching a command:
+
+```sh
+hotlap async --tokio-console-addr http://127.0.0.1:6669 --duration-secs 30 --out hotlap-runs/tokio-live
+```
+
+With `cargo hotlap async`, Hot Lap inspects `cargo metadata` and
+`RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS`/`.cargo/config.toml` and selects
+`tokio-console` automatically when `console-subscriber` and `tokio_unstable`
+are both enabled:
+
+```sh
+RUSTFLAGS="--cfg tokio_unstable" cargo hotlap async --out hotlap-runs/tokio-cargo
+```
+
+Task-level captures record `scope: "tasks"` in `summary.json` with per-task
+polls, busy, scheduled, and idle nanoseconds, wake and self-wake counts,
+resource summaries, lint warnings, and raw update metadata in
+`profile.raw.tokio-console.jsonl`. Do not sum task durations with OS
+worker-thread waits. Because Tokio drives `block_on` with a `ParkThread`
+waker that emits no `tokio::task::waker` events, `console-subscriber` folds
+inter-poll idle time into `block_on`'s `scheduled_ns`; Hot Lap flags that row
+and ranks it by `busy_ns`.
 
 ## Compare a change
 
@@ -300,8 +352,9 @@ hotlap cpu --tid 1234,1235 --duration-secs 30 --out hotlap-runs/threads
 hotlap cpu --threads-of-pid 1234 --duration-secs 30 --out hotlap-runs/process-threads
 ```
 
-Memory, syscall, off-CPU, and async profiling require a launched command
-in 0.1.0.
+Memory, syscall, off-CPU, and OS-thread async profiling require a launched
+command. Tokio task profiling also supports attaching to an existing
+`console-subscriber` endpoint with `hotlap async --tokio-console-addr <URI>`.
 
 `--duration-secs` defaults to 3,600 seconds. It limits CPU attachment and
 Linux `bpftrace` recordings. For a launched CPU workload, arrange for the
@@ -452,7 +505,7 @@ environment before recording.
 | CPU | `perf` | Xcode `xctrace`, CPU Profiler |
 | Memory | `heaptrack`, `heaptrack_print` | `leaks`, `malloc_history` |
 | System calls | `strace` | Xcode `xctrace`, System Trace |
-| Off-CPU and async | `perf sched` or `bpftrace` | Xcode `xctrace`, System Trace |
+| Off-CPU and async | `perf sched` or `bpftrace` (plus optional `--features tokio-console`) | Xcode `xctrace`, System Trace (plus optional `--features tokio-console`) |
 
 ### Linux
 

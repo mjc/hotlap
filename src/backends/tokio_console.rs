@@ -646,6 +646,7 @@ impl ConsoleAggregator {
         let name = fields
             .get("task.name")
             .or_else(|| fields.get("name"))
+            .filter(|value| !value.is_empty())
             .cloned();
         let entry = self.tasks.entry(id).or_insert_with(|| AsyncTaskEntry {
             id,
