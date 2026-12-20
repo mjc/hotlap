@@ -15,7 +15,7 @@ jobs:
         run: |
           nix run --accept-flake-config github:cachix/devenv/v2.4.0 -- shell -- sh -c "
             set -eu
-            rustc --version | grep '^rustc 1.100.0 '
+            rustc --version | grep '^rustc 1.100.1 '
             printf '%s\n' 'fn main() { println!(\"pyro-std-smoke\"); }' > /tmp/pyro-std-smoke.rs
             rustc -o /tmp/pyro-std-smoke /tmp/pyro-std-smoke.rs
             /tmp/pyro-std-smoke | grep -x pyro-std-smoke

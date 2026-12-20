@@ -30,10 +30,10 @@ fn maps_perf_x86_64_callee_saved_registers_for_dwarf_unwinding() {
     .expect("registers")
     .to_framehop_regs();
 
-    assert_eq!(regs.get(Reg::RBX), 0xbbbb);
+    assert_eq!(regs.get(Reg::RBX), Some(0xbbbb));
     assert_eq!(regs.sp(), 0x8000);
     assert_eq!(regs.ip(), 0x9000);
-    assert_eq!(regs.get(Reg::R12), 0x1212);
+    assert_eq!(regs.get(Reg::R12), Some(0x1212));
 }
 
 #[test]

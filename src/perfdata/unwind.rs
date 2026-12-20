@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use framehop::aarch64::{CacheAarch64, UnwindRegsAarch64, UnwinderAarch64};
 use framehop::x86_64::{CacheX86_64, Reg, UnwindRegsX86_64, UnwinderX86_64};
-use framehop::{ExplicitModuleSectionInfo, FrameAddress, Module, Unwinder};
+use framehop::{ExplicitModuleSectionInfo, FrameAddress, Module};
 use gimli::{BaseAddresses, CieOrFde, DebugFrame, EhFrame, LittleEndian, UnwindSection};
 use object::read::{Object, ObjectSection, ObjectSegment};
 use rustc_hash::FxBuildHasher;
@@ -930,7 +930,7 @@ impl ArchUnwinder {
                     let mut platform_regs = regs.framehop_regs();
                     match unwinder.unwind_frame(address, &mut platform_regs, cache, read) {
                         Ok(Some(pc)) => dwarf::Step::Caller(
-                            dwarf::Registers::<33>::from_framehop(platform_regs, pc),
+                            dwarf::Registers::<33>::from_framehop(platform_regs, pc.address()),
                             false,
                         ),
                         Ok(None) | Err(_) => dwarf::Step::Stop,
@@ -1049,6 +1049,11 @@ fn explicit_module_section_info<'a>(
         debug_frame: first_section_data(object, &[b".debug_frame"]),
         text_segment_svma: segment_svma_range(object, b"__TEXT"),
         text_segment: segment_data(object, b"__TEXT"),
+        pdata: None,
+        rdata_svma: None,
+        rdata: None,
+        xdata_svma: None,
+        xdata: None,
     }
 }
 
