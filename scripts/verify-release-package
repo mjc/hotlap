@@ -1,0 +1,343 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_source=${BASH_SOURCE[0]}
+case "$script_source" in
+    */*) ;;
+    *) script_source=$(command -v -- "$script_source" || true) ;;
+esac
+if [ -z "$script_source" ] || [ ! -e "$script_source" ]; then
+    echo "cannot resolve script path: ${BASH_SOURCE[0]}" >&2
+    exit 1
+fi
+script_dir=$(cd -- "$(dirname -- "$script_source")" && pwd -P)
+script_name=$(basename -- "$script_source")
+script="$script_dir/$script_name"
+
+die() {
+    echo "$*" >&2
+    exit 1
+}
+
+usage() {
+    echo "usage: $script prepare | inspect <crate-file> | install <crate-file> <expected-sha256> <install-root>" >&2
+    exit 2
+}
+
+require_cmd() {
+    command -v -- "$1" >/dev/null 2>&1 || die "missing required command: $1"
+}
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum < "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 < "$1" | awk '{print $1}'
+    else
+        die "missing SHA-256 tool: need sha256sum or shasum"
+    fi
+}
+
+resolve_existing_file() {
+    local path=$1 dir base
+    [ -f "$path" ] || die "missing crate archive: $path"
+    dir=$(cd -- "$(dirname -- "$path")" && pwd -P)
+    base=$(basename -- "$path")
+    printf '%s/%s\n' "$dir" "$base"
+}
+
+resolve_new_dir() {
+    local raw=$1 path parent base
+    [ -n "$raw" ] || die "install root must not be empty"
+    case "$raw" in
+        *:*) die "install root must not contain ':' because it is added to PATH: $raw" ;;
+    esac
+    path=$raw
+    while [ "$path" != "/" ] && [ "${path%/}" != "$path" ]; do
+        path=${path%/}
+    done
+    [ ! -e "$path" ] && [ ! -L "$path" ] || die "install root already exists: $raw"
+    base=$(basename -- "$path")
+    [ "$base" != "." ] && [ "$base" != ".." ] && [ "$base" != "/" ] || die "invalid install root: $raw"
+    parent=$(dirname -- "$path")
+    mkdir -p -- "$parent"
+    printf '%s/%s\n' "$(cd -- "$parent" && pwd -P)" "$base"
+}
+
+read_crate_metadata() {
+    local metadata pkg_json
+    require_cmd cargo
+    require_cmd jq
+    metadata=$(cargo metadata --locked --no-deps --format-version 1)
+    pkg_json=$(printf '%s' "$metadata" | jq -e --arg pkg hotlap '
+        [.packages[] | select(.name == $pkg)] as $matches
+        | if ($matches | length) != 1 then
+              error("expected exactly one \($pkg) package in cargo metadata, found \($matches | length)")
+          else
+              {
+                  name: $matches[0].name,
+                  version: $matches[0].version,
+                  target_directory: .target_directory
+              }
+          end
+    ') || die "failed to read hotlap package metadata"
+    {
+        IFS= read -r -d '' pkg_name &&
+        IFS= read -r -d '' pkg_version &&
+        IFS= read -r -d '' target_dir
+    } < <(printf '%s' "$pkg_json" | jq -j '"\(.name)\u0000\(.version)\u0000\(.target_directory)\u0000"') \
+        || die "failed to parse hotlap package metadata fields"
+    [ -n "$pkg_name" ] && [ -n "$pkg_version" ] && [ -n "$target_dir" ] \
+        || die "incomplete hotlap package metadata"
+    [[ "$pkg_version" =~ ^[0-9][0-9A-Za-z.+-]*$ ]] \
+        || die "unexpected hotlap version in cargo metadata: $pkg_version"
+}
+
+parse_manifest_identity() {
+    awk '
+        BEGIN {
+            in_pkg = 0
+            name = ""
+            version = ""
+            bad = 0
+            sq = sprintf("%c", 39)
+        }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            out = ""
+            q = ""
+            esc = 0
+            for (i = 1; i <= length(line); i++) {
+                ch = substr(line, i, 1)
+                if (q == "") {
+                    if (ch == "#") break
+                    if (ch == "\"" || ch == sq) q = ch
+                    out = out ch
+                } else if (q == "\"") {
+                    out = out ch
+                    if (esc) {
+                        esc = 0
+                    } else if (ch == "\\") {
+                        esc = 1
+                    } else if (ch == "\"") {
+                        q = ""
+                    }
+                } else {
+                    out = out ch
+                    if (ch == sq) q = ""
+                }
+            }
+            sub(/^[ \t]+/, "", out)
+            sub(/[ \t]+$/, "", out)
+            if (out == "") next
+            if (out ~ /^\[.*\]$/) {
+                in_pkg = (out ~ /^\[[ \t]*package[ \t]*\]$/)
+                next
+            }
+            if (!in_pkg) next
+            if (out ~ /^name[ \t]*=/) {
+                if (name != "") { bad = 1; exit }
+                val = out
+                sub(/^name[ \t]*=[ \t]*/, "", val)
+                if (val ~ /^"[^"]*"$/ || val ~ ("^" sq "[^" sq "]*" sq "$")) {
+                    name = substr(val, 2, length(val) - 2)
+                } else {
+                    bad = 1
+                    exit
+                }
+            } else if (out ~ /^version[ \t]*=/) {
+                if (version != "") { bad = 1; exit }
+                val = out
+                sub(/^version[ \t]*=[ \t]*/, "", val)
+                if (val ~ /^"[^"]*"$/ || val ~ ("^" sq "[^" sq "]*" sq "$")) {
+                    version = substr(val, 2, length(val) - 2)
+                } else {
+                    bad = 1
+                    exit
+                }
+            }
+        }
+        END {
+            if (bad || name == "" || version == "") exit 1
+            printf "%s\t%s\n", name, version
+        }
+    '
+}
+
+validate_archive_identity() {
+    local crate=$1 expected_version=${2:-}
+    local base file_version expected_dir has_manifest=0 has_vcs_info=0
+    local entry mode manifest_id manifest_name manifest_version archive_verbose
+    require_cmd tar
+
+    base=$(basename -- "$crate")
+    [[ "$base" =~ ^hotlap-([0-9][0-9A-Za-z.+-]*)\.crate$ ]] \
+        || die "unexpected archive filename (expected hotlap-<version>.crate): $base"
+    file_version=${BASH_REMATCH[1]}
+    if [ -n "$expected_version" ] && [ "$file_version" != "$expected_version" ]; then
+        die "archive version mismatch: expected $expected_version, got $file_version ($base)"
+    fi
+    expected_dir="hotlap-$file_version"
+
+    archive_verbose=$(tar -tvzf "$crate") || die "failed to inspect archive entries: $crate"
+    [ -n "$archive_verbose" ] || die "archive is empty: $crate"
+    while IFS= read -r mode; do
+        case "$mode" in
+            -*|d*) ;;
+            *) die "archive contains disallowed entry type ($mode): $crate" ;;
+        esac
+    done <<< "$archive_verbose"
+
+    archive_entries=$(tar -tzf "$crate") || die "failed to list archive entries: $crate"
+    [ -n "$archive_entries" ] || die "archive is empty: $crate"
+
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || die "archive contains empty entry path: $crate"
+        case "$entry" in
+            /*) die "archive contains absolute entry path: $entry" ;;
+            ..|../*|*/..|*/../*) die "archive contains path traversal entry: $entry" ;;
+        esac
+        if [ "$entry" != "$expected_dir" ] && [ "$entry" != "$expected_dir/" ]; then
+            case "$entry" in
+                "$expected_dir/"*) ;;
+                *) die "archive entry escapes expected package directory $expected_dir/: $entry" ;;
+            esac
+        fi
+        case "$entry" in
+            "$expected_dir/Cargo.toml") has_manifest=1 ;;
+            "$expected_dir/.cargo_vcs_info.json") has_vcs_info=1 ;;
+        esac
+    done <<< "$archive_entries"
+
+    [ "$has_manifest" = 1 ] || die "archive missing $expected_dir/Cargo.toml: $crate"
+
+    manifest_id=$(tar -xzOf "$crate" "$expected_dir/Cargo.toml" | parse_manifest_identity) \
+        || die "archive has invalid or incomplete $expected_dir/Cargo.toml: $crate"
+    IFS=$'\t' read -r manifest_name manifest_version <<< "$manifest_id"
+    [ "$manifest_name" = hotlap ] \
+        || die "archive manifest name mismatch: expected hotlap, got $manifest_name"
+    [ "$manifest_version" = "$file_version" ] \
+        || die "archive manifest version mismatch: expected $file_version, got $manifest_version"
+
+    archive_version=$file_version
+    archive_dir=$expected_dir
+    archive_has_vcs_info=$has_vcs_info
+}
+
+read_archive_vcs_info() {
+    local crate=$1 vcs_json
+    require_cmd jq
+    archive_vcs_sha1=""
+    archive_vcs_dirty=""
+    [ "$archive_has_vcs_info" = 1 ] || return 0
+    vcs_json=$(tar -xzOf "$crate" "$archive_dir/.cargo_vcs_info.json") \
+        || die "failed to read $archive_dir/.cargo_vcs_info.json from $crate"
+    archive_vcs_sha1=$(printf '%s' "$vcs_json" | jq -r '.git.sha1 // empty') \
+        || die "invalid $archive_dir/.cargo_vcs_info.json in $crate"
+    archive_vcs_dirty=$(printf '%s' "$vcs_json" | jq -r 'if has("dirty") then (.dirty | tostring) else "" end') \
+        || die "invalid $archive_dir/.cargo_vcs_info.json in $crate"
+}
+
+inspect_archive() {
+    local crate=$1 expected_version=${2:-} expected_commit=${3:-} actual_sha
+    validate_archive_identity "$crate" "$expected_version"
+    read_archive_vcs_info "$crate"
+    if [ -n "$expected_commit" ] && [ "$archive_has_vcs_info" = 1 ]; then
+        [ "$archive_vcs_sha1" = "$expected_commit" ] \
+            || die "archive VCS commit mismatch: expected $expected_commit, got ${archive_vcs_sha1:-<missing>}"
+        [ "$archive_vcs_dirty" != "true" ] \
+            || die "archive VCS info marks package dirty: $crate"
+    fi
+    actual_sha=$(sha256_file "$crate")
+    printf 'package hotlap\n'
+    printf 'version %s\n' "$archive_version"
+    printf 'sha256 %s\n' "$actual_sha"
+    printf 'archive %s\n' "$crate"
+    if [ "$archive_has_vcs_info" = 1 ]; then
+        printf 'vcs-sha1 %s\n' "${archive_vcs_sha1:-unknown}"
+        if [ -n "$archive_vcs_dirty" ]; then
+            printf 'vcs-dirty %s\n' "$archive_vcs_dirty"
+        fi
+    else
+        printf 'vcs-info absent\n'
+    fi
+    printf '%s\n' "$archive_entries"
+}
+
+[ "$#" -ge 1 ] || usage
+mode=$1
+
+case "$mode" in
+    prepare)
+        [ "$#" = 1 ] || usage
+        require_cmd git
+        require_cmd cargo
+        repo=$(git rev-parse --show-toplevel)
+        cd -- "$repo"
+        git diff-index --quiet HEAD -- || die "refusing release checks with tracked worktree changes"
+        head_commit=$(git rev-parse HEAD)
+        git verify-commit HEAD
+        read_crate_metadata
+        cargo package --locked
+        # This is an intentional, non-uploading registry dry run. Never replace it
+        # with cargo publish (or add --no-verify) here.
+        cargo publish --dry-run --locked --registry crates-io
+        crate="$target_dir/package/$pkg_name-$pkg_version.crate"
+        [ -f "$crate" ] || die "expected package archive missing: $crate"
+        crate=$(resolve_existing_file "$crate")
+        printf 'commit %s\n' "$head_commit"
+        inspect_archive "$crate" "$pkg_version" "$head_commit"
+        ;;
+    inspect)
+        [ "$#" = 2 ] || usage
+        crate=$(resolve_existing_file "$2")
+        inspect_archive "$crate"
+        ;;
+    install)
+        [ "$#" = 4 ] || usage
+        expected=$(printf '%s' "$3" | tr '[:upper:]' '[:lower:]')
+        [[ "$expected" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "expected checksum must be 64 hexadecimal SHA-256 digits" >&2; exit 2; }
+        crate=$(resolve_existing_file "$2")
+        actual=$(sha256_file "$crate")
+        [ "$actual" = "$expected" ] \
+            || die "archive checksum mismatch: expected $expected, got $actual"
+        validate_archive_identity "$crate"
+        install_root=$(resolve_new_dir "$4")
+        tmp=$(mktemp -d "${TMPDIR:-/tmp}/hotlap-release.XXXXXX")
+        trap 'rm -rf -- "$tmp"' EXIT
+        tar -xzf "$crate" -C "$tmp"
+        package="$tmp/$archive_dir"
+        [ -d "$package" ] && [ ! -L "$package" ] \
+            || die "archive must contain package directory: $archive_dir"
+        [ -f "$package/Cargo.toml" ] && [ ! -L "$package/Cargo.toml" ] \
+            || die "extracted package missing regular Cargo.toml: $archive_dir/Cargo.toml"
+        (cd -- "$tmp" && cargo install --locked --path "$package" --root "$install_root" --target-dir "$tmp/target")
+        isolated_path="$install_root/bin${PATH:+:$PATH}"
+        for cmd in hotlap cargo-hotlap; do
+            [ -x "$install_root/bin/$cmd" ] || die "missing installed command: $cmd"
+            resolved=$(PATH="$isolated_path" command -v "$cmd")
+            [ "$resolved" = "$install_root/bin/$cmd" ] \
+                || die "isolated PATH resolved $cmd to $resolved instead of $install_root/bin/$cmd"
+        done
+        hotlap_ver=$(PATH="$isolated_path" "$install_root/bin/hotlap" --version)
+        [ "$hotlap_ver" = "hotlap $archive_version" ] \
+            || die "unexpected hotlap version output: expected 'hotlap $archive_version', got '$hotlap_ver'"
+        cargo_hotlap_bin_ver=$(PATH="$isolated_path" "$install_root/bin/cargo-hotlap" --version)
+        case "$cargo_hotlap_bin_ver" in
+            "hotlap $archive_version"|"cargo-hotlap $archive_version"|"cargo hotlap $archive_version") ;;
+            *) die "unexpected cargo-hotlap version output: '$cargo_hotlap_bin_ver'" ;;
+        esac
+        cargo_hotlap_sub_ver=$(PATH="$isolated_path" cargo hotlap --version)
+        [ "$cargo_hotlap_sub_ver" = "$cargo_hotlap_bin_ver" ] \
+            || die "cargo hotlap version output '$cargo_hotlap_sub_ver' does not match cargo-hotlap '$cargo_hotlap_bin_ver'"
+        printf 'installed-root %s\n' "$install_root"
+        printf 'hotlap-version %s\n' "$hotlap_ver"
+        printf 'cargo-hotlap-version %s\n' "$cargo_hotlap_bin_ver"
+        printf 'cargo-hotlap-subcommand-version %s\n' "$cargo_hotlap_sub_ver"
+        ;;
+    *)
+        usage
+        ;;
+esac
