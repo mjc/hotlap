@@ -21,6 +21,11 @@ cat > "$fixture/scripts/check-perf-parity" <<'SH'
 printf 'linux %s\n' "$*" >> "$PARITY_LOG"
 exit "${FAIL_LINUX:-0}"
 SH
+cat > "$fixture/scripts/check-macos-heap-parity" <<'SH'
+#!/bin/sh
+echo heap >> "$PARITY_LOG"
+[ "${FAIL_HEAP:-no}" != yes ] || exit 27
+SH
 cat > "$tools/cc" <<'SH'
 #!/bin/sh
 echo compile >> "$PARITY_LOG"
@@ -84,9 +89,10 @@ grep -Fxq 'linux explicit recording' "$PARITY_LOG"
 if TEST_PLATFORM=Linux FAIL_LINUX=26 bash "$fixture/scripts/check-native-parity" > "$root/report" 2>&1; then
     echo 'dispatcher ignored Linux parity failure' >&2; exit 1
 fi
+! grep -Fxq heap "$PARITY_LOG" || { echo 'Linux ran the Darwin heap gate' >&2; exit 1; }
 : > "$PARITY_LOG"
 TEST_PLATFORM=Darwin bash "$fixture/scripts/check-native-parity" > "$root/report"
-for call in compile record export; do [ "$(grep -Fxc "$call" "$PARITY_LOG")" = 1 ]; done
+for call in compile record export heap; do [ "$(grep -Fxc "$call" "$PARITY_LOG")" = 1 ]; done
 grep -q '^native-xctrace-parity .*rows=true .*weights=true' "$root/report"
 TEST_PLATFORM=Darwin FLOAT_SUMMARY=yes bash "$fixture/scripts/check-native-parity" > "$root/report"
 grep -q '^native-xctrace-parity .*rows=true .*weights=true' "$root/report"
@@ -103,6 +109,8 @@ check_failure FRACTIONAL_MISMATCH 1
 check_failure REORDER_ROWS 1
 check_failure MISSING_ROW 1
 check_failure EMPTY_EXPORT 1
+[ "$(grep -Fxc heap "$PARITY_LOG")" = 2 ] || { echo 'heap gate ran after CPU failure' >&2; exit 1; }
+check_failure FAIL_HEAP 27
 if TEST_PLATFORM=Darwin bash "$fixture/scripts/check-native-parity" "$root/existing.trace" > "$root/report" 2>&1; then
     echo 'Darwin gate must require a fresh Pyroclast recording' >&2; exit 1
 fi
