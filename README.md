@@ -567,7 +567,14 @@ rendering was 302.6 MB/s. Under load, no-inline times varied widely
 The larger recording exceeded RAM. Each path ran once without warmup.
 Peak RSS is the largest individual child peak, with medians for the SVG
 runs. Pipeline peaks are not summed. Folded output matched byte for byte
-on these recordings. Timings exclude capture and depend on the workload.
+on these recordings.
+
+On the current 0.1.0 release build, a single `hotlap plumbing fold` pass
+over that same 121,632,129,204-byte recording completed in 402.83 s
+(301.9 MB/s) with 78.8 MiB peak RSS—15.1× faster than the earlier
+6,085.565 s `perf script | inferno-collapse-perf` baseline (not re-run
+alongside the 0.1.0 pass). Timings exclude capture and depend on the
+workload.
 
 ## Command reference
 
