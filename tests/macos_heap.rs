@@ -823,6 +823,8 @@ int main(int argc, char **argv) {
             .expect("spawn hotlap for cancellation with graph");
         wait_for_file(&ready_graph, Duration::from_secs(10));
         let pid = i32::try_from(child.id()).unwrap();
+        // SAFETY: `child` is still owned by this test and has not been waited on,
+        // so `pid` identifies our spawned hotlap process.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
         let output = child.wait_with_output().unwrap();
         assert_eq!(
@@ -863,6 +865,8 @@ int main(int argc, char **argv) {
             .expect("spawn hotlap for cancellation without graph");
         wait_for_file(&ready_none, Duration::from_secs(10));
         let pid = i32::try_from(child.id()).unwrap();
+        // SAFETY: `child` is still owned by this test and has not been waited on,
+        // so `pid` identifies our spawned hotlap process.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
         let output = child.wait_with_output().unwrap();
         assert_eq!(
