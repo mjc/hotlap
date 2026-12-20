@@ -247,6 +247,15 @@ To capture OS worker threads and Tokio tasks simultaneously into one multi-lane
 hotlap async --async-backend tokio-console --with-os-threads --out hotlap-runs/dual -- ./my-app
 ```
 
+Select one measurement when analyzing a multi-lane graph. Run
+`hotlap analyze hotlap-runs/dual` to list available lanes, then choose one
+for the report. A diff uses the same lane in both captures.
+
+```sh
+hotlap analyze hotlap-runs/dual --lane tasks_busy top
+hotlap analyze hotlap-runs/dual --lane tasks_scheduled search worker
+```
+
 To stitch Tokio task names directly inside OS worker-thread stacks on macOS
 (`xctrace`), add the opt-in `hotlap-tokio` helper crate (`crates/hotlap-tokio`),
 call `hotlap_tokio::TaskStitchRecorder::from_env()?.map(|r| r.install(&mut builder))`

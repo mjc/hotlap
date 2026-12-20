@@ -469,6 +469,10 @@ pub struct SummarizeArgs {
 
 #[derive(Debug, Args)]
 pub struct FlamegraphReportArgs {
+    /// Select one measurement in a multi-lane SVG (for example, `tasks_busy`).
+    #[arg(long, global = true)]
+    pub lane: Option<String>,
+
     pub input: PathBuf,
 
     #[arg(long, global = true)]

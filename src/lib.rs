@@ -30,7 +30,7 @@ use cli::{
 };
 use flamegraph::analysis::{
     FlamegraphCategory, FlamegraphDelta, FlamegraphEntry, FlamegraphProfile, categorize_profile,
-    diff_flamegraphs, parse_category_rules, parse_flamegraph, search_entries, top_entries,
+    diff_flamegraphs, parse_category_rules, parse_report_lane, search_entries, top_entries,
 };
 use flamegraph::{BuiltinFlamegraphRenderer, FlamegraphRenderer, FlamegraphRequest};
 pub use output::{CliOutput, write_cli_output};
@@ -1428,7 +1428,7 @@ fn resolve_flamegraph_input_path(
 fn analyze_svg_report_for_cli(command: &FlamegraphReportArgs) -> backends::BackendResult<String> {
     let input_path = resolve_flamegraph_input_path(&command.input)?;
     let svg = std::fs::read_to_string(input_path)?;
-    let mut profile = parse_flamegraph(&svg)?;
+    let mut profile = parse_report_lane(&svg, command.lane.as_deref())?;
     let min_percent = command.min_percent.unwrap_or(match command.mode {
         Some(FlamegraphReportCommand::Search { .. }) => 0.0,
         Some(FlamegraphReportCommand::Diff { .. }) => 0.01,
@@ -1474,7 +1474,7 @@ fn analyze_svg_report_for_cli(command: &FlamegraphReportArgs) -> backends::Backe
             FlamegraphReportCommand::Diff { other, .. } => {
                 let other_path = resolve_flamegraph_input_path(other)?;
                 let other_svg = std::fs::read_to_string(other_path)?;
-                let other_profile = parse_flamegraph(&other_svg)?;
+                let other_profile = parse_report_lane(&other_svg, command.lane.as_deref())?;
                 let other_entries = if mode.uses_self_samples() {
                     &other_profile.self_samples
                 } else {
@@ -1542,6 +1542,7 @@ fn analyze_flamegraph_for_cli(command: &AnalyzeFlamegraphArgs) -> backends::Back
         },
     };
     analyze_svg_report_for_cli(&FlamegraphReportArgs {
+        lane: None,
         input: command.input.clone(),
         json: command.json,
         limit: command.limit,

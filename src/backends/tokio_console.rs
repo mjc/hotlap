@@ -93,7 +93,7 @@ impl OwnedChild {
                     let rc = unsafe {
                         libc::waitid(
                             libc::P_PID,
-                            pid as libc::id_t,
+                            pid,
                             info.as_mut_ptr(),
                             libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
                         )
@@ -115,11 +115,12 @@ impl OwnedChild {
                 }
                 self.leader_exited = true;
                 // SAFETY: si_pid != 0 means waitid populated si_code and si_status.
+                let status = unsafe { info.si_status() };
                 if info.si_code == libc::CLD_EXITED {
-                    self.exit_code = Some(unsafe { info.si_status() });
+                    self.exit_code = Some(status);
                 } else {
                     self.exit_code = None;
-                    self.term_signal = Some(unsafe { info.si_status() });
+                    self.term_signal = Some(status);
                 }
                 return Ok(true);
             }
@@ -964,12 +965,8 @@ fn write_task_flamegraph_artifacts(
             lanes,
             output: flamegraph_path.clone(),
         };
-        if crate::flamegraph::BuiltinFlamegraphRenderer
-            .render_lanes(&req)
-            .is_ok()
-        {
-            artifacts.push(flamegraph_path);
-        }
+        crate::flamegraph::BuiltinFlamegraphRenderer.render_lanes(&req)?;
+        artifacts.push(flamegraph_path);
     }
     Ok(())
 }

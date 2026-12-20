@@ -600,6 +600,7 @@ pub fn render_multi_lane_flamegraph<W: Write>(
         frames_height: usize,
     }
 
+    validate_render_options(options)?;
     let font_size = options.font_size;
     let subtitle_height = if options.subtitle.is_some() {
         font_size * 2
@@ -630,7 +631,7 @@ pub fn render_multi_lane_flamegraph<W: Write>(
         if cleaned.is_empty() {
             continue;
         }
-        let merged = merge_frames(&cleaned)?;
+        let merged = merge_frames(&cleaned, false)?;
         if merged.total_time == 0 {
             continue;
         }
@@ -767,8 +768,14 @@ var searchcolor = "{searchcolor_js}";
             let text_x_pct = x1_pct + text_x_offset_pct;
             let text_y = 3.0 + usize_as_f64(y1 + y2) / 2.0;
             let is_root = frame.function.is_empty() && frame.depth == 0;
+            let decoded;
             let display_name = if is_root {
                 "all"
+            } else if matches!(lane.id.as_str(), "tasks_busy" | "tasks_scheduled")
+                || (lane.id == "stitched_os_threads" && frame.function.starts_with("[task] "))
+            {
+                decoded = crate::folded::task_frame_text(frame.function);
+                &decoded
             } else {
                 deannotate(frame.function)
             };
@@ -917,7 +924,7 @@ where
         .collect::<Vec<_>>();
     cleaned.sort_unstable();
 
-    let merged = merge_frames(&cleaned)?;
+    let merged = merge_frames(&cleaned, true)?;
     if merged.total_time == 0 {
         write_error_svg(options, &mut writer)?;
         return Err(io::Error::new(
@@ -929,7 +936,7 @@ where
     write_flamegraph_svg(options, &merged, &mut writer)
 }
 
-fn merge_frames<'a>(lines: &[&'a str]) -> io::Result<MergedStacks<'a>> {
+fn merge_frames<'a>(lines: &[&'a str], allow_diff: bool) -> io::Result<MergedStacks<'a>> {
     let mut frames = Vec::new();
     let mut last: Vec<&'a str> = Vec::new();
     let mut open: Vec<OpenFrame> = Vec::new();
@@ -938,7 +945,7 @@ fn merge_frames<'a>(lines: &[&'a str]) -> io::Result<MergedStacks<'a>> {
     let mut delta_max = 0_u128;
 
     for &line in lines {
-        let Some((stack, nsamples, delta)) = parse_folded_line(line) else {
+        let Some((stack, nsamples, delta)) = parse_folded_line(line, allow_diff) else {
             continue;
         };
         if let Some(d) = delta {
@@ -1018,12 +1025,13 @@ fn merge_frames<'a>(lines: &[&'a str]) -> io::Result<MergedStacks<'a>> {
     })
 }
 
-fn parse_folded_line(line: &str) -> Option<(&str, u64, Option<i128>)> {
+fn parse_folded_line(line: &str, allow_diff: bool) -> Option<(&str, u64, Option<i128>)> {
     let (rest, last_tok) = rfind_samples(line)?;
     let samples = parse_nsamples(last_tok)?;
     let trimmed_rest = rest.trim_end();
 
-    if let Some((prev_rest, prev_tok)) = rfind_samples(trimmed_rest)
+    if allow_diff
+        && let Some((prev_rest, prev_tok)) = rfind_samples(trimmed_rest)
         && let Some(original_samples) = parse_nsamples(prev_tok)
     {
         let stack = prev_rest.trim_end();

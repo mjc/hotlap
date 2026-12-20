@@ -247,7 +247,7 @@ pub fn stitch_xctrace_trace(
                 && let Some(poll) = index.poll_for_wait(tid, start, dur)
             {
                 let frames = stack.split(';').map(str::to_owned).collect::<Vec<_>>();
-                let label = crate::folded::escape_frame(&poll.label);
+                let label = crate::folded::task_frame(&poll.label);
                 key.push_str(&inject_task_frame(&frames, &label).join(";"));
                 stats.stitched_ns += dur;
                 stats.matched_samples += 1;

@@ -290,9 +290,8 @@ fn classifies_tokio_console_failures_actionably() {
     assert!(transport.contains("console_subscriber::init()"));
 }
 
-#[test]
-fn async_task_summary_sorts_deterministically_and_emits_lint_warnings() {
-    let mut summary = AsyncTaskSummary {
+fn test_summary() -> AsyncTaskSummary {
+    AsyncTaskSummary {
         runtime: AsyncRuntimeKind::Tokio,
         source: "console_subscriber".to_owned(),
         scope: ASYNC_TASKS_SCOPE.to_owned(),
@@ -305,36 +304,42 @@ fn async_task_summary_sorts_deterministically_and_emits_lint_warnings() {
         total_tasks_observed: 0,
         active_tasks: 0,
         completed_tasks: 0,
-        tasks: vec![
-            AsyncTaskEntry {
-                id: 1,
-                name: Some("fast_oneshot".to_owned()),
-                state: AsyncTaskState::Completed,
-                polls: 1,
-                busy_ns: 1_000,
-                wakes: 0,
-                self_wakes: 0,
-                ..AsyncTaskEntry::default()
-            },
-            AsyncTaskEntry {
-                id: 2,
-                name: Some("spin_loop".to_owned()),
-                spawn_location: Some("src/main.rs:42:5".to_owned()),
-                state: AsyncTaskState::Running,
-                polls: 200,
-                busy_ns: 50_000_000,
-                scheduled_ns: 10_000_000,
-                idle_ns: 5_000,
-                wakes: 100,
-                self_wakes: 80,
-                ..AsyncTaskEntry::default()
-            },
-        ],
+        tasks: Vec::new(),
         resources: Vec::new(),
         warnings: Vec::new(),
         diagnostics: Vec::new(),
         extra: std::collections::BTreeMap::new(),
-    };
+    }
+}
+
+#[test]
+fn async_task_summary_sorts_deterministically_and_emits_lint_warnings() {
+    let mut summary = test_summary();
+    summary.tasks = vec![
+        AsyncTaskEntry {
+            id: 1,
+            name: Some("fast_oneshot".to_owned()),
+            state: AsyncTaskState::Completed,
+            polls: 1,
+            busy_ns: 1_000,
+            wakes: 0,
+            self_wakes: 0,
+            ..AsyncTaskEntry::default()
+        },
+        AsyncTaskEntry {
+            id: 2,
+            name: Some("spin_loop".to_owned()),
+            spawn_location: Some("src/main.rs:42:5".to_owned()),
+            state: AsyncTaskState::Running,
+            polls: 200,
+            busy_ns: 50_000_000,
+            scheduled_ns: 10_000_000,
+            idle_ns: 5_000,
+            wakes: 100,
+            self_wakes: 80,
+            ..AsyncTaskEntry::default()
+        },
+    ];
 
     summary.finalize();
     assert_eq!(summary.total_tasks_observed, 2);
@@ -823,4 +828,77 @@ fn cargo_async_with_target_and_tokio_console_addr_does_not_skip_build() {
         .into_profile_invocation(&runner)
         .expect_err("explicit --target must not silently attach without building");
     assert!(!err.to_string().is_empty());
+}
+
+#[test]
+fn quoted_target_rustflags_select_the_active_triple() {
+    use hotlap::backends::async_runtime::config_enables_tokio_unstable_for_target;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(".cargo")).unwrap();
+    for quote in ["'", "\""] {
+        std::fs::write(
+            root.path().join(".cargo/config.toml"),
+            format!("[target.{quote}x86_64-unknown-linux-gnu{quote}]\nrustflags = [\"--cfg\", \"tokio_unstable\"]"),
+        ).unwrap();
+        assert!(config_enables_tokio_unstable_for_target(
+            root.path(),
+            Some("x86_64-unknown-linux-gnu")
+        ));
+        assert!(!config_enables_tokio_unstable_for_target(
+            root.path(),
+            Some("aarch64-apple-darwin")
+        ));
+    }
+}
+
+#[test]
+fn analyze_selects_one_task_lane_and_preserves_frame_names() {
+    use hotlap::flamegraph::{
+        BuiltinFlamegraphRenderer, MultiLaneFlamegraphRequest, render::FlamegraphLane,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut summary = test_summary();
+    summary.tasks.push(AsyncTaskEntry {
+        name: Some("fetch;a 42".to_owned()),
+        busy_ns: 120,
+        scheduled_ns: 30,
+        ..AsyncTaskEntry::default()
+    });
+    let lanes = [
+        ("tasks_busy", summary.folded_busy_stacks()),
+        ("tasks_scheduled", summary.folded_scheduled_stacks()),
+    ]
+    .into_iter()
+    .map(|(id, folded_stacks)| FlamegraphLane {
+        id: id.into(),
+        title: id.into(),
+        scope: id.into(),
+        unit: "nanoseconds".into(),
+        count_name: "ns".into(),
+        folded_stacks,
+    })
+    .collect();
+    BuiltinFlamegraphRenderer
+        .render_lanes(&MultiLaneFlamegraphRequest {
+            title: "tasks".into(),
+            subtitle: None,
+            lanes,
+            output: root.path().join("flamegraph.svg"),
+        })
+        .unwrap();
+    let dir = root.path().to_str().unwrap();
+    let err = hotlap::run_cli(["hotlap", "analyze", dir])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--lane") && err.contains("tasks_busy"),
+        "{err}"
+    );
+    for (id, total) in [("tasks_busy", 120), ("tasks_scheduled", 30)] {
+        let output = hotlap::run_cli(["hotlap", "analyze", dir, "--lane", id, "--json"]).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+        assert_eq!(json["total_samples"], total);
+        assert!(output.stdout.contains("fetch;a 42"), "{}", output.stdout);
+    }
+    assert!(hotlap::run_cli(["hotlap", "analyze", dir, "--lane", "missing"]).is_err());
 }

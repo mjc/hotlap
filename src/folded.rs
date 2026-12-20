@@ -1,6 +1,18 @@
 use std::borrow::Cow;
 use std::fmt::Write;
 
+// Folded consumers split on every semicolon. Keep task text reversible
+// without making a trailing backslash change the next frame boundary.
+pub(crate) fn task_frame(text: &str) -> String {
+    text.replace('%', "%25")
+        .replace(';', "%3B")
+        .replace(['\r', '\n'], " ")
+}
+
+pub(crate) fn task_frame_text(frame: &str) -> String {
+    frame.replace("%3B", ";").replace("%25", "%")
+}
+
 #[must_use]
 pub fn escape_frame(frame: &str) -> String {
     let mut escaped = String::with_capacity(frame.len());

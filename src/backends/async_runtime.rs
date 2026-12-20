@@ -328,12 +328,12 @@ impl AsyncTaskSummary {
                 frames.push(location);
             }
             frames.push(label.as_str());
-            let escaped: Vec<String> = frames
+            let stack = frames
                 .into_iter()
-                .map(crate::folded::escape_frame)
-                .collect();
-            let refs: Vec<&str> = escaped.iter().map(String::as_str).collect();
-            lines.push(crate::folded::render_folded_stack(refs, value));
+                .map(crate::folded::task_frame)
+                .collect::<Vec<_>>()
+                .join(";");
+            lines.push(format!("{stack} {value}"));
         }
         if lines.is_empty() {
             String::new()
@@ -516,7 +516,7 @@ pub fn config_enables_tokio_unstable(crate_root: &Path) -> bool {
 #[must_use]
 pub fn config_enables_tokio_unstable_for_target(crate_root: &Path, target: Option<&str>) -> bool {
     let target_cfg_atoms = target.and_then(rustc_target_cfg_atoms);
-    let active_target_section = target.map(|t| format!("[target.{t}]"));
+
     let mut dirs: Vec<&Path> = crate_root.ancestors().collect();
     // Walk furthest-to-closest so Cargo array merging appends parent flags before child flags.
     dirs.reverse();
@@ -527,11 +527,8 @@ pub fn config_enables_tokio_unstable_for_target(crate_root: &Path, target: Optio
             let Ok(contents) = std::fs::read_to_string(candidate) else {
                 continue;
             };
-            let (file_target, file_build) = extract_cargo_config_rustflags(
-                &contents,
-                active_target_section.as_deref(),
-                target_cfg_atoms.as_ref(),
-            );
+            let (file_target, file_build) =
+                extract_cargo_config_rustflags(&contents, target, target_cfg_atoms.as_ref());
             for (slot, next) in [
                 (&mut target_flags, file_target),
                 (&mut build_flags, file_build),
@@ -709,7 +706,7 @@ type ParsedRustflags = (bool, Vec<String>);
 
 fn extract_cargo_config_rustflags(
     contents: &str,
-    active_target_section: Option<&str>,
+    target: Option<&str>,
     cfg_atoms: Option<&std::collections::BTreeSet<String>>,
 ) -> (Option<ParsedRustflags>, Option<ParsedRustflags>) {
     let mut target_rustflags: Option<ParsedRustflags> = None;
@@ -718,14 +715,24 @@ fn extract_cargo_config_rustflags(
     let mut in_rustflags_array = false;
     let mut array_section = String::new();
     let mut array_buf = String::new();
+    let matches_target = |sec: &str| {
+        let triple = sec
+            .strip_prefix("[target.")
+            .and_then(|s| s.strip_suffix(']'))
+            .map(|s| {
+                s.strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .or_else(|| s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                    .unwrap_or(s)
+            });
+        target.is_some() && triple == target || section_matches_target_cfg(sec, cfg_atoms)
+    };
     let record = |sec: &str,
                   val: &str,
                   target_out: &mut Option<ParsedRustflags>,
                   build_out: &mut Option<ParsedRustflags>| {
         let parsed = parse_rustflags_value(val);
-        if active_target_section.is_some_and(|expected| sec == expected)
-            || section_matches_target_cfg(sec, cfg_atoms)
-        {
+        if matches_target(sec) {
             match (target_out.as_mut(), parsed.0) {
                 (Some((true, existing)), true) => existing.extend(parsed.1),
                 _ => *target_out = Some(parsed),
@@ -743,9 +750,7 @@ fn extract_cargo_config_rustflags(
             line.clone_into(&mut section);
             continue;
         }
-        let section_matches = section == "[build]"
-            || active_target_section.is_some_and(|expected| section == expected)
-            || section_matches_target_cfg(&section, cfg_atoms);
+        let section_matches = section == "[build]" || matches_target(&section);
         if !section_matches {
             continue;
         }

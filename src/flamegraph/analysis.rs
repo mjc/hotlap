@@ -351,6 +351,54 @@ pub fn categorize_flamegraph_frame(name: &str) -> &'static str {
     }
 }
 
+/// Select an entire lane before accounting so its sibling ranges and totals
+/// can never enter the profile. Plain Inferno SVGs use the original parser.
+pub(crate) fn parse_report_lane(svg: &str, lane: Option<&str>) -> io::Result<FlamegraphProfile> {
+    if lane.is_none() && !svg.contains("data-lane-id") {
+        return parse_flamegraph(svg);
+    }
+    let mut reader = Reader::from_str(svg);
+    let mut lanes = Vec::new();
+    let mut selected = None;
+    loop {
+        let start = reader.buffer_position();
+        match reader.read_event().map_err(invalid_data)? {
+            Event::Start(element) if element.name().as_ref() == "svg" => {
+                let Some(id) = attribute(&element, "data-lane-id")? else {
+                    continue;
+                };
+                reader.read_to_end(element.name()).map_err(invalid_data)?;
+                if lane.is_none_or(|requested| requested == id) {
+                    let range = usize::try_from(start).map_err(invalid_data)?
+                        ..usize::try_from(reader.buffer_position()).map_err(invalid_data)?;
+                    selected = Some(&svg[range]);
+                }
+                if lanes.contains(&id) {
+                    return Err(invalid_data("duplicate flamegraph lane"));
+                }
+                lanes.push(id);
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if lanes.is_empty() && lane.is_none() {
+        return parse_flamegraph(svg);
+    }
+    if let Some(fragment) = selected
+        && (lane.is_some() || lanes.len() == 1)
+    {
+        return parse_flamegraph(fragment);
+    }
+    if lanes.is_empty() {
+        return Err(invalid_data("this SVG has no named lanes"));
+    }
+    Err(invalid_data(format!(
+        "select a flamegraph with --lane (available lanes: {})",
+        lanes.join(", ")
+    )))
+}
+
 fn read_frames(svg: &str) -> io::Result<(Vec<Frame>, Option<u64>)> {
     let mut reader = Reader::from_str(svg);
     let mut containers = Vec::<Container>::new();
