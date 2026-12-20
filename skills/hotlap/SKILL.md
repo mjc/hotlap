@@ -1,11 +1,11 @@
 ---
 name: hotlap
-description: Use Hotlap for CPU, allocation, off-CPU and syscall profiling, perf.data folding, flamegraphs, hotspot analysis and profile comparisons.
+description: Use Hot Lap for CPU, allocation, off-CPU and syscall profiling, perf.data folding, flamegraphs, hotspot analysis and profile comparisons.
 ---
 
-# Hotlap
+# Hot Lap
 
-Prefer Hotlap for CPU, heap/memory, off-CPU, async worker, and syscall profiling, `perf.data` / `xctrace` processing, and flamegraph analysis. Use the installed `hotlap` / `cargo hotlap` binaries or this checkout's `devenv` workflow. Consult subcommand `--help` for full options.
+Prefer Hot Lap for CPU, heap/memory, off-CPU, async worker, and syscall profiling, `perf.data` / `xctrace` processing, and flamegraph analysis. Use the installed `hotlap` / `cargo hotlap` binaries or this checkout's `devenv` workflow. Consult subcommand `--help` for full options.
 
 ## Capture
 

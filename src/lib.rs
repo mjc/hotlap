@@ -94,7 +94,7 @@ pub fn cli_parse_output(error: &clap::Error) -> CliOutput {
     }
 }
 
-/// Parses command-line arguments and runs the requested Hotlap command.
+/// Parses command-line arguments and runs the requested Hot Lap command.
 ///
 /// # Errors
 ///
@@ -211,7 +211,7 @@ where
     result
 }
 
-/// Parses cargo-subcommand arguments and runs the requested Hotlap profile.
+/// Parses cargo-subcommand arguments and runs the requested Hot Lap profile.
 ///
 /// # Errors
 ///

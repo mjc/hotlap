@@ -1,13 +1,13 @@
-# Hotlap
+# Hot Lap
 
-Hotlap profiles applications on Linux and macOS using each host's native profiling tools, writes structured run artifacts, renders interactive flamegraph SVGs, and analyzes hotspots directly from the command line.
+Hot Lap profiles applications on Linux and macOS using each host's native profiling tools, writes structured run artifacts, renders interactive flamegraph SVGs, and analyzes hotspots directly from the command line.
 
-Hotlap ships as one Rust crate with two executables:
+Hot Lap ships as one Rust crate with two executables:
 
 - **`hotlap`** — profiles commands, running processes, or threads in any language (Rust, C, C++, Go, Python, services, and other native workloads), renders flamegraphs, analyzes SVGs, and exposes low-level `perf.data` / `xctrace` plumbing.
-- **`cargo-hotlap`** (`cargo hotlap`) — Cargo subcommand that builds a selected Rust binary, example, test, or benchmark and profiles it with Hotlap.
+- **`cargo-hotlap`** (`cargo hotlap`) — Cargo subcommand that builds a selected Rust binary, example, test, or benchmark and profiles it with Hot Lap.
 
-On Linux, Hotlap parses, unwinds, symbolizes (in-process via Rust `addr2line`), and folds completed `perf.data` files directly and renders SVGs with built-in Inferno, avoiding the `perf script | inferno-collapse-perf | inferno-flamegraph` text pipeline.
+On Linux, Hot Lap parses, unwinds, symbolizes (in-process via Rust `addr2line`), and folds completed `perf.data` files directly and renders SVGs with built-in Inferno, avoiding the `perf script | inferno-collapse-perf | inferno-flamegraph` text pipeline.
 
 ## Installation
 
@@ -54,7 +54,7 @@ Flake outputs:
 - `packages.<system>.hotlap-addr2line` — optional private GNU binutils 2.46 helper used only when `--symbolizer addr2line` is explicitly selected.
 - `apps.<system>.default` and `apps.<system>.hotlap` — run the `hotlap` binary.
 
-To add Hotlap to a `devenv` project:
+To add Hot Lap to a `devenv` project:
 
 ```yaml
 # devenv.yaml
@@ -71,7 +71,7 @@ inputs:
 }
 ```
 
-For source-only consumption without evaluating the Hotlap flake, set `flake: false` and pass Crane to `nix/hotlap.nix`:
+For source-only consumption without evaluating the Hot Lap flake, set `flake: false` and pass Crane to `nix/hotlap.nix`:
 
 ```yaml
 # devenv.yaml
@@ -98,7 +98,7 @@ inputs:
 
 ## Platform Prerequisites
 
-Hotlap does not install or configure host profilers. It checks tool availability before launching your workload and reports missing packages or permission errors up front.
+Hot Lap does not install or configure host profilers. It checks tool availability before launching your workload and reports missing packages or permission errors up front.
 
 ### Linux
 
@@ -110,7 +110,7 @@ Hotlap does not install or configure host profilers. It checks tool availability
 
 ### macOS
 
-- **CPU, syscalls, off-CPU, async (`cpu`, `latency`/`syscalls`, `offcpu`, `async`)**: Xcode with `xctrace` (configured with `xcode-select`) and recording permission. When invoking `xctrace`, Hotlap unsets `DEVELOPER_DIR` so Nix shells that point `DEVELOPER_DIR` at an SDK-only store path still resolve the host's Xcode installation.
+- **CPU, syscalls, off-CPU, async (`cpu`, `latency`/`syscalls`, `offcpu`, `async`)**: Xcode with `xctrace` (configured with `xcode-select`) and recording permission. When invoking `xctrace`, Hot Lap unsets `DEVELOPER_DIR` so Nix shells that point `DEVELOPER_DIR` at an SDK-only store path still resolve the host's Xcode installation.
 - **Memory / heap (`memory`, `heap`)**: Apple's `/usr/bin/leaks` and `/usr/bin/malloc_history`. The target executable must permit `DYLD_INSERT_LIBRARIES` and `MallocStackLoggingNoCompact` (not SIP-protected or Hardened Runtime without `com.apple.security.get-task-allow`), and `MallocStackLogging` must be unset in your environment.
 
 Stack and symbol quality depend on debug information (for example `-g` in C/C++ or `debug = true` / `debug = 2` in Rust) and unwind metadata or frame pointers. Sampling profiles can miss very short or inlined work, and native process stacks do not provide managed-runtime method attribution.
@@ -130,7 +130,7 @@ Profile a Rust binary target from a Cargo project directory:
 cargo hotlap cpu --bin my-app --out hotlap-runs/cargo-demo -- --some-argument
 ```
 
-When `--out` is omitted, Hotlap writes to `hotlap-runs/latest`. Rerunning into an existing output directory removes prior Hotlap-generated artifacts before recording so failed runs never leave stale results behind; unrelated files in the directory are preserved.
+When `--out` is omitted, Hot Lap writes to `hotlap-runs/latest`. Rerunning into an existing output directory removes prior Hot Lap-generated artifacts before recording so failed runs never leave stale results behind; unrelated files in the directory are preserved.
 
 ## Profiling Commands (`hotlap`)
 
@@ -222,7 +222,7 @@ Build and target selection details:
   ```
 
 - **Target flags**: `-p`/`--package`, `--bin`, `--example`, `--test`, `--unit-test [NAME]`, `--unit-test-kind <bin|lib>`, `--unit-bench [NAME]`, `--bench`, `--manifest-path`, `-f`/`--features`, `--no-default-features`, `--target`, `--dev`, `--release`, and `--profile` can be placed either before or after the profile kind subcommand.
-- **Hotlap flags**: supports `--out`, `--name`, `--json`, `--no-symbols`, `--symbolizer`, `--frequency`, `--event`, `--call-graph`, and `--offcpu-method`. Arguments after `--` are passed to the built executable (`--unit-bench` also passes `--bench`).
+- **Hot Lap flags**: supports `--out`, `--name`, `--json`, `--no-symbols`, `--symbolizer`, `--frequency`, `--event`, `--call-graph`, and `--offcpu-method`. Arguments after `--` are passed to the built executable (`--unit-bench` also passes `--bench`).
 - `cargo hotlap` always builds and launches a Cargo target; use `hotlap cpu --pid ...` to attach to an already-running process.
 
 ## Platform Support and Limitations
@@ -242,7 +242,7 @@ Build and target selection details:
   - Default CPU profile summaries stream metadata with bounded read windows so memory scales with distinct threads, CPUs, and sparse one-second buckets rather than sample count.
 - **macOS CPU (`xctrace`)**:
   - `run.json` records the `xctrace` template and native weight unit under `measurement`. `CPU Profiler` reports weights in `cycles`; `Time Profiler` exports use `nanoseconds`; legacy fractional weights fall back to sample counts. Compare flamegraphs with matching units.
-  - Launched workload exit status is recovered from `xctrace` TOC metadata (`return-exit-status`) and propagated by Hotlap.
+  - Launched workload exit status is recovered from `xctrace` TOC metadata (`return-exit-status`) and propagated by Hot Lap.
   - Overriding Linux `perf` controls (`--frequency`, `--event`, `--call-graph`, `--no-symbols`, `--symbolizer`) or passing `--duration-secs` on a launched command fails explicitly because the selected `xctrace` template controls recording.
 - **Linux memory (`heaptrack`)**:
   - Byte totals in `summary.json` reflect `heaptrack_print`'s rounded decimal display units rather than exact raw byte counts.
@@ -369,6 +369,6 @@ Development environment notes:
 
 ## License
 
-Hotlap is dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+Hot Lap is dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
 
 Third-party and vendored components retain their own licenses and notices; see the vendored license files and [vendor/binutils-provider/licenses/upstream-notices.txt](vendor/binutils-provider/licenses/upstream-notices.txt). The Nix package installs project and vendored Rust license notices under `share/doc/hotlap`, and the optional `.#hotlap-addr2line` package installs GNU notices under `share/doc/hotlap-addr2line`.

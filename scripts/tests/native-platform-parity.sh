@@ -112,7 +112,7 @@ check_failure EMPTY_EXPORT 1
 [ "$(grep -Fxc heap "$PARITY_LOG")" = 2 ] || { echo 'heap gate ran after CPU failure' >&2; exit 1; }
 check_failure FAIL_HEAP 27
 if TEST_PLATFORM=Darwin bash "$fixture/scripts/check-native-parity" "$root/existing.trace" > "$root/report" 2>&1; then
-    echo 'Darwin gate must require a fresh Hotlap recording' >&2; exit 1
+    echo 'Darwin gate must require a fresh Hot Lap recording' >&2; exit 1
 fi
 if TEST_PLATFORM=Unsupported bash "$fixture/scripts/check-native-parity" > "$root/report" 2>&1; then
     echo 'unsupported platforms must fail rather than skip' >&2; exit 1

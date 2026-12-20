@@ -259,9 +259,9 @@ fn spawn_profile(root: &Path, mode: &str) -> Probe {
         ));
 
     let child =
-        ChildGuard::new(command.spawn().expect("start Hotlap")).track_recorder(heaptrack.clone());
+        ChildGuard::new(command.spawn().expect("start Hot Lap")).track_recorder(heaptrack.clone());
     let leader = ProcessIdentity::read(i32::try_from(child.child.as_ref().unwrap().id()).unwrap())
-        .expect("read Hotlap identity");
+        .expect("read Hot Lap identity");
     let mut probe = Probe {
         child: child.into_inner(),
         leader,
@@ -284,7 +284,7 @@ fn spawn_profile(root: &Path, mode: &str) -> Probe {
         probe.exit_code(),
         std::fs::read_to_string(root.join("stderr")).unwrap_or_default()
     );
-    let cli = ProcessIdentity::read(probe.leader.pid).expect("refreshed Hotlap identity");
+    let cli = ProcessIdentity::read(probe.leader.pid).expect("refreshed Hot Lap identity");
     assert_eq!(cli.start, probe.leader.start);
     assert_eq!(cli.group, probe.leader.group);
     let cli_args: Vec<_> = cli.command.split(|byte| *byte == 0).collect();
@@ -293,7 +293,7 @@ fn spawn_profile(root: &Path, mode: &str) -> Probe {
             .iter()
             .any(|arg| { *arg == env!("CARGO_BIN_EXE_hotlap").as_bytes() })
             && cli_args.iter().any(|arg| *arg == b"memory"),
-        "Hotlap command line was not ready at actor barrier: {}",
+        "Hot Lap command line was not ready at actor barrier: {}",
         String::from_utf8_lossy(&cli.command)
     );
     probe.leader = cli;
@@ -518,7 +518,7 @@ fn parent_sigint_with_graceful_actor_exit_130_finalizes_native_heaptrack_data() 
     let probe = spawn_profile(root.path(), "handled-sigint");
     assert!(
         probe.leader.signal(libc::SIGINT),
-        "verified Hotlap SIGINT; captured={:?}, current={:?}",
+        "verified Hot Lap SIGINT; captured={:?}, current={:?}",
         probe.leader,
         ProcessIdentity::read(probe.leader.pid)
     );

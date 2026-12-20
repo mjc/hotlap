@@ -1152,7 +1152,7 @@ fn inline_die_name_without_linkage_is_demangled_like_native_perf_libdw() {
         },
         &resolver,
     )
-    .expect("fold Hotlap perf fixture");
+    .expect("fold Hot Lap perf fixture");
     assert_eq!(actual, native_folded);
 }
 
@@ -8204,7 +8204,7 @@ fn assert_native_module_kallsyms_queries_parity(
         ["[a]", "[b]"],
     );
     let (script, stderr, native) = query_native_module_kallsyms(root.path(), expected_ends);
-    // Establish the native result independently before checking Hotlap.
+    // Establish the native result independently before checking Hot Lap.
     if let Some(expected) = expected_native {
         assert_eq!(
             native,

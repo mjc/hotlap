@@ -42,7 +42,7 @@ pub trait FlamegraphRenderer {
     fn render(&self, request: &FlamegraphRequest) -> BackendResult<FlamegraphRenderResult>;
 }
 
-/// Renders in process using the Inferno library bundled with Hotlap.
+/// Renders in process using the Inferno library bundled with Hot Lap.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuiltinFlamegraphRenderer;
 

@@ -144,7 +144,7 @@ impl ProfileCompletion {
 }
 
 pub trait ProfilerBackend {
-    /// Profiles a command and writes Hotlap artifacts.
+    /// Profiles a command and writes Hot Lap artifacts.
     ///
     /// # Errors
     ///

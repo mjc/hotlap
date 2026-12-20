@@ -20,7 +20,7 @@ pub struct CargoCli {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum CargoCommand {
-    #[command(about = "Build a Rust target and profile it with Hotlap")]
+    #[command(about = "Build a Rust target and profile it with Hot Lap")]
     Hotlap {
         #[command(subcommand)]
         command: CargoHotlapCommand,
@@ -68,7 +68,7 @@ pub enum CargoHotlapCommand {
 
 impl CargoHotlapCommand {
     /// Resolves the selected Cargo target, builds it, and converts the result
-    /// into a Hotlap profile invocation.
+    /// into a Hot Lap profile invocation.
     ///
     /// # Errors
     ///

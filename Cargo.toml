@@ -82,7 +82,7 @@ codegen-units = 1
 overflow-checks = true
 
 # Inferno's perf collapser accumulates sample periods with `+=`. Preserve
-# Hotlap's wrapping folded-count semantics when the published registry crate is
+# Hot Lap's wrapping folded-count semantics when the published registry crate is
 # used by `cargo install --locked`; only this dependency opts out of release
 # overflow checks. Debug builds intentionally retain checks.
 [profile.release.package.inferno]

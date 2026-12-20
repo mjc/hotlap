@@ -313,12 +313,12 @@ pub fn format_comparison_report(name: &str, report: &FoldComparisonReport) -> St
     )
 }
 
-/// Compares Hotlap's direct folded stacks with the old
+/// Compares Hot Lap's direct folded stacks with the old
 /// `perf script | inferno-collapse-perf` folded-stack output.
 ///
 /// # Errors
 ///
-/// Returns an error when Hotlap cannot fold the `perf.data`, Inferno cannot
+/// Returns an error when Hot Lap cannot fold the `perf.data`, Inferno cannot
 /// collapse the saved script, or either folded output is malformed.
 pub fn compare_with_inferno_collapse<R>(
     perf_data: &Path,
@@ -331,13 +331,13 @@ where
     compare_with_inferno_collapse_with_symbols(perf_data, perf_script, runner, false, true)
 }
 
-/// Compares Hotlap's direct folded stacks with the old
+/// Compares Hot Lap's direct folded stacks with the old
 /// `perf script | inferno-collapse-perf` folded-stack output, optionally using
-/// Hotlap's symbolizing fold path.
+/// Hot Lap's symbolizing fold path.
 ///
 /// # Errors
 ///
-/// Returns an error when Hotlap cannot fold the `perf.data`, Inferno cannot
+/// Returns an error when Hot Lap cannot fold the `perf.data`, Inferno cannot
 /// collapse the saved script, either SVG render fails, or either folded output
 /// is malformed.
 pub fn compare_with_inferno_collapse_with_symbols<R>(
@@ -370,8 +370,8 @@ where
     let inferno = parse_folded_counts(&inferno_folded)?;
     let only_hotlap = folded_difference(&hotlap, &inferno);
     let only_inferno = folded_difference(&inferno, &hotlap);
-    let hotlap_svg = render_inferno_svg("Hotlap comparison", &hotlap_folded, runner)?;
-    let inferno_svg = render_inferno_svg("Hotlap comparison", &inferno_folded, runner)?;
+    let hotlap_svg = render_inferno_svg("Hot Lap comparison", &hotlap_folded, runner)?;
+    let inferno_svg = render_inferno_svg("Hot Lap comparison", &inferno_folded, runner)?;
     let svg_matches = hotlap_svg == inferno_svg;
 
     Ok(FoldComparisonReport {
@@ -386,7 +386,7 @@ where
     })
 }
 
-/// Streams Hotlap and Inferno folded outputs through pipes so benchmarking
+/// Streams Hot Lap and Inferno folded outputs through pipes so benchmarking
 /// and comparison do not retain multi-gigabyte intermediates in memory.
 ///
 /// # Errors
@@ -441,7 +441,7 @@ where
 
 /// Exports `perf script` text for old-pipeline benchmarking.
 ///
-/// This is intentionally benchmark-only; Hotlap's normal fold path parses
+/// This is intentionally benchmark-only; Hot Lap's normal fold path parses
 /// `perf.data` directly.
 ///
 /// # Errors
@@ -688,7 +688,7 @@ where
     let perf_data = perf_data.to_path_buf();
     let started = Instant::now();
     let (mut flamegraph, flamegraph_stdin, svg_thread, stderr_thread) =
-        spawn_inferno_flamegraph_process(runner, "Hotlap comparison")?;
+        spawn_inferno_flamegraph_process(runner, "Hot Lap comparison")?;
     let line_writer = LineChannelWriter::new(line_sender);
     let tee = TeeWriter::new(
         line_writer,
@@ -778,7 +778,7 @@ where
     let mut collapse_stdin = collapse.stdin.take();
 
     let (mut flamegraph, flamegraph_stdin, svg_thread, stderr_thread) =
-        spawn_inferno_flamegraph_process(runner, "Hotlap comparison")?;
+        spawn_inferno_flamegraph_process(runner, "Hot Lap comparison")?;
     let line_writer = LineChannelWriter::new(line_sender);
     let tee = TeeWriter::new(
         line_writer,
@@ -1042,7 +1042,7 @@ fn join_result_thread<T>(
 
 fn benchmark_fold_options(inline: bool) -> FoldOptions {
     // Plain `perf script` decides from the recorded stack and debuginfo whether
-    // DWARF inline frames are printable. Keep Hotlap's inline-capable path on:
+    // DWARF inline frames are printable. Keep Hot Lap's inline-capable path on:
     // fp data naturally remains one frame per callchain entry, while DWARF data
     // can match the `(inlined)` rows that perf emits.
     FoldOptions {
