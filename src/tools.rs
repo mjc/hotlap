@@ -540,19 +540,15 @@ pub fn find_executable_on_path(name: &str, path_var: Option<&std::ffi::OsStr>) -
             }
             #[cfg(unix)]
             {
-                use std::os::unix::ffi::OsStrExt as _;
-                let Ok(path) = std::ffi::CString::new(candidate.as_os_str().as_bytes()) else {
-                    return false;
-                };
                 // exec uses effective credentials, including owner/group and
                 // ACL rules; any execute bit alone does not imply permission.
-                // SAFETY: `path` is a valid NUL-terminated CString that outlives
-                // the call, and `AT_FDCWD` with `X_OK | AT_EACCESS` only queries
-                // effective execute permission.
-                unsafe {
-                    libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS)
-                        == 0
-                }
+                rustix::fs::accessat(
+                    rustix::fs::CWD,
+                    candidate,
+                    rustix::fs::Access::EXEC_OK,
+                    rustix::fs::AtFlags::EACCESS,
+                )
+                .is_ok()
             }
             #[cfg(not(unix))]
             {

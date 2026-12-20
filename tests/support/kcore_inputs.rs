@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -57,8 +56,12 @@ fn check_kcore_fifo(name: &str, file_route: bool) {
     // Native perf is queried with an absent file, never with a blocking FIFO.
     let (_, _, expected) = query_native_module_kallsyms(root.path(), &[]);
     std::fs::write(root.path().join("expected.folded"), expected).unwrap();
-    let path = std::ffi::CString::new(kcore.as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    rustix::fs::mkfifoat(
+        rustix::fs::CWD,
+        &kcore,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+    )
+    .unwrap();
     run_fifo_worker(name, root.path(), &kcore);
 }
 
@@ -242,8 +245,12 @@ mod module_inputs {
 
         let (root, _) = write_native_cached_module_fixture(shared, false);
         let fifo = root.path().join("watch.fifo");
-        let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
         let destination = root.path().join("replacement");
         match replacement {
             Replacement::Fifo => std::fs::hard_link(&fifo, &destination).unwrap(),

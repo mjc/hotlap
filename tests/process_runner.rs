@@ -26,15 +26,12 @@ fn session_keeps_one_child_and_reaps_it_when_dropped() {
             .unwrap();
         assert_eq!(response, format!("{pid}\n{line}\n").as_bytes());
     }
-    let pid = pid.parse::<libc::pid_t>().unwrap();
+    let pid = rustix::process::Pid::from_raw(pid.parse::<i32>().unwrap()).unwrap();
     drop(session);
     // The session owns and reaps this child; no second waiter can find it.
-    // SAFETY: `waitpid` with `WNOHANG` and null status pointer only queries child state.
-    let rc = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
-    assert_eq!(rc, -1);
     assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ECHILD)
+        rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG).unwrap_err(),
+        rustix::io::Errno::CHILD
     );
 }
 
@@ -163,10 +160,8 @@ fn session_cancellation_interrupts_response_and_reaps_its_child() {
     let mut session = command_session("read -r line; sleep 1");
     let sender = std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(100));
-        let pid = i32::try_from(std::process::id()).unwrap();
-        // SAFETY: This test process pins its own PID throughout the send.
-        let rc = unsafe { libc::kill(pid, libc::SIGINT) };
-        assert_eq!(rc, 0);
+        rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::INT)
+            .unwrap();
     });
     let error = session
         .exchange_lines(b"request\n", 2, Duration::from_secs(2))
@@ -185,7 +180,8 @@ fn session_finalization_honors_first_cancellation_but_not_repeated_signals() {
     let scope = CancellationScope::enter().unwrap();
     // SAFETY: Both handlers are installed. raise targets this calling thread,
     // so the handler completes before we inspect the cancellation state.
-    assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+    let rc = unsafe { libc::raise(libc::SIGINT) };
+    assert_eq!(rc, 0);
     assert_eq!(scope.signal(), Some(libc::SIGINT));
     let _finalization = FinalizationScope::enter();
     let mut session = command_session("while IFS= read -r line; do printf '%s\\n' \"$line\"; done");
@@ -196,7 +192,8 @@ fn session_finalization_honors_first_cancellation_but_not_repeated_signals() {
         b"finalize\n"
     );
     // SAFETY: The same thread and handlers remain live.
-    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    let rc = unsafe { libc::raise(libc::SIGTERM) };
+    assert_eq!(rc, 0);
     assert_eq!(
         session
             .exchange_lines(b"again\n", 1, Duration::from_secs(2))
@@ -209,16 +206,13 @@ fn session_finalization_honors_first_cancellation_but_not_repeated_signals() {
 #[cfg(unix)]
 #[test]
 fn inherited_file_survives_exec_without_reopening_its_deleted_path() {
-    use std::os::fd::AsRawFd;
-
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("selected");
     std::fs::write(&path, b"selected bytes").unwrap();
     let file = std::sync::Arc::new(std::fs::File::open(&path).unwrap());
     std::fs::remove_file(path).unwrap();
-    // SAFETY: `file` owns a live descriptor; `F_GETFD` takes no extra arguments.
-    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
-    assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    let flags = rustix::io::fcntl_getfd(&*file).unwrap();
+    assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
     let output = RealCommandRunner::default()
         .run(
             &CommandSpec::new("sh")
@@ -229,8 +223,7 @@ fn inherited_file_survives_exec_without_reopening_its_deleted_path() {
         .unwrap();
     assert_eq!(output.status_code, Some(0));
     assert_eq!(output.stdout, b"selected bytes\naddress protocol");
-    // SAFETY: `file` remains live; verify its close-on-exec flag was unchanged.
-    let after = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+    let after = rustix::io::fcntl_getfd(&*file).unwrap();
     assert_eq!(after, flags);
 }
 
@@ -366,25 +359,22 @@ fn real_runner_can_inherit_stderr_while_capturing_stdout() {
 fn cli_owned_writer_restores_nonblocking_flags_and_matches_native_write_status() {
     use hotlap::process::CliWriter;
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::fd::AsRawFd;
 
     let mut file = tempfile::tempfile().unwrap();
-    // SAFETY: The file descriptor remains owned throughout both queries.
-    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-    assert!(flags >= 0);
+    let flags = rustix::fs::fcntl_getfl(&file).unwrap();
     // XNU bsd/sys/fcntl.h:FWASWRITTEN is kernel-managed, not F_SETFL state.
     // Compare a plain native write so that bit is not mistaken for our flags.
     let mut control = tempfile::tempfile().unwrap();
     control.write_all(b"final output").unwrap();
-    // SAFETY: control stays owned throughout the file-status query.
-    let native_flags = unsafe { libc::fcntl(control.as_raw_fd(), libc::F_GETFL) };
-    assert!(native_flags >= 0);
+    let native_flags = rustix::fs::fcntl_getfl(&control).unwrap();
     let mut writer = CliWriter::new(file.try_clone().unwrap().into());
     writer.write_all(b"final output").unwrap();
     writer.flush().unwrap();
-    // SAFETY: file is still live; its duplicate shares the file-status flags.
-    let actual = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
-    assert_eq!(actual & libc::O_NONBLOCK, flags & libc::O_NONBLOCK);
+    let actual = rustix::fs::fcntl_getfl(&file).unwrap();
+    assert_eq!(
+        actual.contains(rustix::fs::OFlags::NONBLOCK),
+        flags.contains(rustix::fs::OFlags::NONBLOCK)
+    );
     assert_eq!(actual, native_flags);
     file.seek(SeekFrom::Start(0)).unwrap();
     let mut bytes = Vec::new();
@@ -397,21 +387,17 @@ fn cli_owned_writer_restores_nonblocking_flags_and_matches_native_write_status()
 fn cli_owned_writer_restores_shared_descriptor_flags_after_broken_pipe() {
     use hotlap::process::CliWriter;
     use std::io::Write;
-    use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
 
     let (output, reader) = UnixStream::pair().unwrap();
     drop(reader);
-    // SAFETY: output retains ownership throughout the queries and write.
-    let flags = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETFL) };
-    assert!(flags >= 0);
+    let flags = rustix::fs::fcntl_getfl(&output).unwrap();
     let mut writer = CliWriter::new(output.try_clone().unwrap().into());
     assert_eq!(
         writer.write_all(b"closed").unwrap_err().kind(),
         std::io::ErrorKind::BrokenPipe
     );
-    // SAFETY: output remains live after the failed write through its duplicate.
-    let after = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETFL) };
+    let after = rustix::fs::fcntl_getfl(&output).unwrap();
     assert_eq!(after, flags);
 }
 
@@ -481,13 +467,13 @@ fn run_with_stop_hook_kills_and_reaps_child_when_hook_fails() {
         )
         .unwrap_err();
     assert!(error.to_string().contains("synthetic capture failure"));
-    let pid = i32::try_from(stopped_pid.expect("stop hook called")).unwrap();
-    // SAFETY: `waitpid` with `WNOHANG` and null status pointer only checks if the child was reaped.
-    let rc = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
-    assert_eq!(rc, -1);
+    let pid = rustix::process::Pid::from_raw(
+        i32::try_from(stopped_pid.expect("stop hook called")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        std::io::Error::last_os_error().raw_os_error(),
-        Some(libc::ECHILD)
+        rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG).unwrap_err(),
+        rustix::io::Errno::CHILD
     );
 }
 
@@ -515,10 +501,8 @@ fn cancellation_resumes_and_terminates_sigstopped_child() {
     let scope = CancellationScope::enter().unwrap();
     let sender = std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(80));
-        let pid = i32::try_from(std::process::id()).unwrap();
-        // SAFETY: This test process pins its own PID throughout the send.
-        let rc = unsafe { libc::kill(pid, libc::SIGINT) };
-        assert_eq!(rc, 0);
+        rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::INT)
+            .unwrap();
     });
     let output = RealCommandRunner::default()
         .run(

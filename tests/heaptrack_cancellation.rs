@@ -60,10 +60,13 @@ impl ProcessIdentity {
     }
 
     fn signal(&self, signal: i32) -> bool {
-        if self.same_process() {
-            // SAFETY: PID, start time, and full command line still identify
-            // the test-owned process observed before signaling.
-            unsafe { libc::kill(self.pid, signal) == 0 }
+        if self.same_process()
+            && let (Some(pid), Some(signal)) = (
+                rustix::process::Pid::from_raw(self.pid),
+                rustix::process::Signal::from_named_raw(signal),
+            )
+        {
+            rustix::process::kill_process(pid, signal).is_ok()
         } else {
             false
         }
@@ -121,10 +124,10 @@ impl Drop for ChildGuard {
                 });
                 if let Some(recorder) = recorder
                     && recorder.still_matches()
+                    && let Some(group) = rustix::process::Pid::from_raw(recorder.group)
                 {
-                    // SAFETY: The wrapper argv, parent, PID, start time, and
-                    // process group identify this guard's nested recorder.
-                    unsafe { libc::kill(-recorder.group, libc::SIGKILL) };
+                    let _ =
+                        rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
                 }
             }
         }
@@ -137,31 +140,17 @@ impl Drop for ChildGuard {
 
 impl Probe {
     fn exit_code(&self) -> Option<i32> {
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        // SAFETY: The test owns this child; WNOWAIT keeps its PID pinned.
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                self.child.id(),
-                info.as_mut_ptr(),
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
-        // SAFETY: Successful waitid initialized info.
-        let info = unsafe { info.assume_init() };
-        // SAFETY: A nonzero PID means waitid populated the status fields.
-        if unsafe { info.si_pid() } == 0 {
-            None
-        } else {
-            // SAFETY: The status fields are initialized for a reported child.
-            let status = unsafe { info.si_status() };
-            Some(if info.si_code == libc::CLD_EXITED {
-                status
-            } else {
-                128 + status
-            })
-        }
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
+        // WNOWAIT keeps the child's PID pinned for cleanup.
+        let status = waitid(
+            WaitId::Pid(Pid::from_child(&self.child)),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        )
+        .unwrap()?;
+        status
+            .exit_status()
+            .or_else(|| status.terminating_signal().map(|signal| 128 + signal))
     }
 }
 
@@ -189,16 +178,18 @@ impl Drop for Probe {
                 .command
                 .split(|byte| *byte == 0)
                 .any(|argument| argument == self.heaptrack.as_os_str().as_encoded_bytes())
+            && let Some(group) = rustix::process::Pid::from_raw(recorder.group)
         {
-            // SAFETY: The verified heaptrack wrapper pins its test-owned group.
-            unsafe { libc::kill(-recorder.group, libc::SIGKILL) };
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         }
         if let Some(actor) = &self.actor {
             let _ = actor.signal(libc::SIGKILL);
         }
-        if self.leader.group == self.leader.pid && self.leader.same_process() {
-            // SAFETY: The unreaped child pins this test-created process group.
-            unsafe { libc::kill(-self.leader.group, libc::SIGKILL) };
+        if self.leader.group == self.leader.pid
+            && self.leader.same_process()
+            && let Some(group) = rustix::process::Pid::from_raw(self.leader.group)
+        {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -403,9 +394,9 @@ fn native_report(root: &Path, raw: &Path) -> String {
         if Instant::now() >= deadline {
             if let Some(identity) = &identity
                 && identity.still_matches()
+                && let Some(group) = rustix::process::Pid::from_raw(identity.group)
             {
-                // SAFETY: The verified heaptrack_print process owns this group.
-                unsafe { libc::kill(-identity.group, libc::SIGKILL) };
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
             }
             panic!("heaptrack_print exceeded its 15 second deadline");
         }

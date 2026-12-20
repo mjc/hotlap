@@ -40,9 +40,12 @@ impl ProcessIdentity {
     fn signal(&self, signal: i32) -> bool {
         if Self::read(self.pid)
             .is_some_and(|current| current.start == self.start && current.command == self.command)
+            && let (Some(pid), Some(signal)) = (
+                rustix::process::Pid::from_raw(self.pid),
+                rustix::process::Signal::from_named_raw(signal),
+            )
         {
-            // SAFETY: This is the verified process created by this test.
-            unsafe { libc::kill(self.pid, signal) == 0 }
+            rustix::process::kill_process(pid, signal).is_ok()
         } else {
             false
         }
@@ -61,33 +64,17 @@ impl Probe {
     }
 
     fn exit_code(&self) -> Option<i32> {
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+
         // Observe without reaping so the leader pins its PID/group for cleanup.
-        // SAFETY: info is writable; this test owns the child being observed.
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                self.child.id(),
-                info.as_mut_ptr(),
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
-        // SAFETY: Successful waitid initialized info, including a zero PID
-        // when no child state change is available.
-        let info = unsafe { info.assume_init() };
-        // SAFETY: waitid sets these fields for a reported child transition.
-        if unsafe { info.si_pid() } == 0 {
-            None
-        } else {
-            // SAFETY: A nonzero child PID indicates initialized status fields.
-            let status = unsafe { info.si_status() };
-            Some(if info.si_code == libc::CLD_EXITED {
-                status
-            } else {
-                128 + status
-            })
-        }
+        let status = waitid(
+            WaitId::Pid(Pid::from_child(&self.child)),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        )
+        .unwrap()?;
+        status
+            .exit_status()
+            .or_else(|| status.terminating_signal().map(|signal| 128 + signal))
     }
 }
 
@@ -97,17 +84,17 @@ impl Drop for Probe {
             if process.group == process.pid
                 && ProcessIdentity::read(process.pid)
                     .is_some_and(|current| current.start == process.start)
+                && let Some(group) = rustix::process::Pid::from_raw(process.group)
             {
-                // SAFETY: This is the verified test-created recorder group.
-                unsafe { libc::kill(-process.group, libc::SIGKILL) };
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
             }
             let _ = process.signal(libc::SIGKILL);
         }
         if ProcessIdentity::read(self.leader.pid)
             .is_some_and(|current| current.start == self.leader.start)
+            && let Some(group) = rustix::process::Pid::from_raw(self.leader.group)
         {
-            // SAFETY: Our unreaped CLI child pins the test-owned group ID.
-            unsafe { libc::kill(-self.leader.group, libc::SIGKILL) };
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -531,8 +518,6 @@ fn repeated_signal_escalates_without_overwriting_first_cancellation_cause() {
 
 #[test]
 fn cancellation_unblocks_final_cli_stdout_write() {
-    use std::os::fd::AsRawFd;
-
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("summary.txt"), vec![b'x'; 4 * 1024 * 1024]).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_hotlap"))
@@ -551,15 +536,24 @@ fn cancellation_unblocks_final_cli_stdout_write() {
         leader,
         owned: Vec::new(),
     };
-    let mut descriptor = libc::pollfd {
-        fd: probe.child.stdout.as_ref().unwrap().as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
+    let mut descriptors = [rustix::event::PollFd::new(
+        probe.child.stdout.as_ref().unwrap(),
+        rustix::event::PollFlags::IN,
+    )];
+    let timeout = rustix::event::Timespec {
+        tv_sec: 5,
+        tv_nsec: 0,
     };
-    // SAFETY: descriptor refers to our live child's stdout pipe. Do not drain
-    // it: this test must cancel while the final writer cannot make progress.
-    assert_eq!(unsafe { libc::poll(&raw mut descriptor, 1, 5000) }, 1);
-    assert_ne!(descriptor.revents & libc::POLLIN, 0);
+    // Do not drain it: this test must cancel while the final writer cannot make progress.
+    assert_eq!(
+        rustix::event::poll(&mut descriptors, Some(&timeout)).unwrap(),
+        1
+    );
+    assert!(
+        descriptors[0]
+            .revents()
+            .contains(rustix::event::PollFlags::IN)
+    );
     std::thread::sleep(Duration::from_millis(50));
     assert!(!probe.exited());
     let ready = ProcessIdentity::read(probe.leader.pid).unwrap();
@@ -578,37 +572,37 @@ fn pty_command(command: &mut Command) -> std::fs::File {
 
     let mut master = -1;
     let mut slave = -1;
-    // SAFETY: openpty initializes both descriptors; null termios/winsize
-    // selects terminal defaults. Both descriptors immediately gain owners.
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &raw mut master,
-                &raw mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-            )
-        },
-        0
-    );
+    // SAFETY: `openpty` writes two new descriptors into `master` and `slave`;
+    // null `name`/`termp`/`winp` selects defaults. Both descriptors immediately gain owners.
+    let rc = unsafe {
+        libc::openpty(
+            &raw mut master,
+            &raw mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    assert_eq!(rc, 0);
     // SAFETY: Successful openpty returned distinct owned descriptors.
     let master = unsafe { std::fs::File::from_raw_fd(master) };
     // SAFETY: slave is the other descriptor returned by openpty.
     let slave = unsafe { std::fs::File::from_raw_fd(slave) };
     command.stdin(Stdio::from(slave));
-    // SAFETY: This pre-exec hook uses only async-signal-safe session/terminal
-    // operations, after std::process has installed the slave as fd 0.
+    let setup_pty = || {
+        rustix::process::setsid()?;
+        // SAFETY: fd 0 is the child's slave PTY installed by `Command::stdin`;
+        // `TIOCSCTTY` with arg 0 is async-signal-safe and sets the controlling terminal.
+        if unsafe { libc::ioctl(0, libc::TIOCSCTTY, 0) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        rustix::termios::tcsetpgrp(std::io::stdin(), rustix::process::getpgrp())?;
+        Ok(())
+    };
+    // SAFETY: `setup_pty` uses only async-signal-safe session/terminal
+    // operations without allocating, after `std::process` installs the slave as fd 0.
     unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::tcsetpgrp(0, libc::getpgrp()) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        command.pre_exec(setup_pty);
     }
     master
 }
@@ -686,13 +680,15 @@ finish
 
 fn check_pty_cancellation(direct: bool) {
     use std::io::Write;
-    use std::os::fd::AsRawFd;
 
     let root = tempfile::tempdir().unwrap();
     let (mut probe, mut master) = launch_pty(root.path());
     let group = probe.owned[0].group;
-    // SAFETY: master is the live test-owned PTY paired with the CLI's stdin.
-    let foreground = || unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
+    let foreground = || {
+        rustix::termios::tcgetpgrp(&master)
+            .map(rustix::process::Pid::as_raw_pid)
+            .unwrap_or(-1)
+    };
     // The child's PID publication can precede the parent's PTY handoff.
     // Wait for ownership itself before testing interactive input or signals.
     let ready = wait_until(
@@ -790,34 +786,30 @@ fn assert_probe_success(probe: &Probe, root: &Path) {
     );
 }
 
-fn set_terminal_foreground(group: i32) {
+fn set_terminal_foreground(group: rustix::process::Pid) {
     let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
     let mut previous = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
-    // SAFETY: Initialize the mask, block SIGTTOU only on this helper thread,
-    // change its owned PTY, then restore the successfully initialized mask.
-    unsafe {
-        assert_eq!(libc::sigemptyset(mask.as_mut_ptr()), 0);
-        assert_eq!(libc::sigaddset(mask.as_mut_ptr(), libc::SIGTTOU), 0);
-        assert_eq!(
-            libc::pthread_sigmask(libc::SIG_BLOCK, mask.as_ptr(), previous.as_mut_ptr()),
-            0
-        );
-        let result = libc::tcsetpgrp(0, group);
-        let error = std::io::Error::last_os_error();
-        assert_eq!(
-            libc::pthread_sigmask(libc::SIG_SETMASK, previous.as_ptr(), std::ptr::null_mut()),
-            0
-        );
-        assert_eq!(result, 0, "{error}");
-    }
+    // SAFETY: `mask` is valid writable storage for `sigemptyset`.
+    let rc = unsafe { libc::sigemptyset(mask.as_mut_ptr()) };
+    assert_eq!(rc, 0);
+    // SAFETY: `mask` was initialized by `sigemptyset` and `SIGTTOU` is a valid signal.
+    let rc = unsafe { libc::sigaddset(mask.as_mut_ptr(), libc::SIGTTOU) };
+    assert_eq!(rc, 0);
+    // SAFETY: `mask` is initialized and `previous` is valid writable storage for `pthread_sigmask`.
+    let rc =
+        unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, mask.as_ptr(), previous.as_mut_ptr()) };
+    assert_eq!(rc, 0);
+    let result = rustix::termios::tcsetpgrp(std::io::stdin(), group);
+    // SAFETY: `previous` was initialized by the successful `pthread_sigmask` call above.
+    let rc = unsafe {
+        libc::pthread_sigmask(libc::SIG_SETMASK, previous.as_ptr(), std::ptr::null_mut())
+    };
+    assert_eq!(rc, 0);
+    result.unwrap();
 }
 
-fn terminal_modes() -> libc::termios {
-    let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
-    // SAFETY: fd 0 is the helper's live PTY; tcgetattr initializes modes.
-    assert_eq!(unsafe { libc::tcgetattr(0, modes.as_mut_ptr()) }, 0);
-    // SAFETY: The successful query initialized the termios structure.
-    unsafe { modes.assume_init() }
+fn terminal_modes() -> rustix::termios::Termios {
+    rustix::termios::tcgetattr(std::io::stdin()).unwrap()
 }
 
 fn run_terminal_probe(
@@ -828,10 +820,11 @@ fn run_terminal_probe(
 ) {
     use hotlap::process::{CommandRunner, CommandSpec};
 
-    // SAFETY: Queries only; this helper owns the controlling PTY.
-    let original_group = unsafe { libc::getpgrp() };
-    // SAFETY: fd 0 is the controlling PTY installed by pty_command.
-    assert_eq!(unsafe { libc::tcgetpgrp(0) }, original_group);
+    let original_group = rustix::process::getpgrp();
+    assert_eq!(
+        rustix::termios::tcgetpgrp(std::io::stdin()).unwrap(),
+        original_group
+    );
     let original_modes = terminal_modes();
     let peer = (mode == "nonowned_terminal").then(|| {
         let child = Command::new("sleep")
@@ -843,7 +836,7 @@ fn run_terminal_probe(
             .spawn()
             .unwrap();
         let peer = tracked_child(child);
-        set_terminal_foreground(peer.leader.group);
+        set_terminal_foreground(rustix::process::Pid::from_raw(peer.leader.group).unwrap());
         std::fs::write(root.join("peer.pid"), peer.leader.pid.to_string()).unwrap();
         peer
     });
@@ -866,21 +859,26 @@ fn run_terminal_probe(
         .unwrap();
     assert_eq!(scope.signal(), Some(libc::SIGTERM));
     assert_eq!(output.status_code, Some(-libc::SIGTERM));
-    let expected_group = peer
-        .as_ref()
-        .map_or(original_group, |peer| peer.leader.group);
-    // SAFETY: Observe restoration before the session leader exits.
-    assert_eq!(unsafe { libc::tcgetpgrp(0) }, expected_group);
+    let expected_group = peer.as_ref().map_or(original_group, |peer| {
+        rustix::process::Pid::from_raw(peer.leader.group).unwrap()
+    });
+    assert_eq!(
+        rustix::termios::tcgetpgrp(std::io::stdin()).unwrap(),
+        expected_group
+    );
     if peer.is_none() {
         let restored = terminal_modes();
-        assert_eq!(restored.c_iflag, original_modes.c_iflag);
-        assert_eq!(restored.c_oflag, original_modes.c_oflag);
-        assert_eq!(restored.c_cflag, original_modes.c_cflag);
+        assert_eq!(restored.input_modes, original_modes.input_modes);
+        assert_eq!(restored.output_modes, original_modes.output_modes);
+        assert_eq!(restored.control_modes, original_modes.control_modes);
         assert_eq!(
-            restored.c_lflag, original_modes.c_lflag,
+            restored.local_modes, original_modes.local_modes,
             "cancelled workload left terminal modes changed"
         );
-        assert_eq!(restored.c_cc, original_modes.c_cc);
+        assert_eq!(
+            format!("{:?}", restored.special_codes),
+            format!("{:?}", original_modes.special_codes)
+        );
     }
     set_terminal_foreground(original_group);
     drop(peer);
@@ -944,7 +942,8 @@ exit 7
         }
         "finalization" => {
             // SAFETY: This isolated helper installed its cancellation scope.
-            assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+            let rc = unsafe { libc::raise(libc::SIGTERM) };
+            assert_eq!(rc, 0);
             let command = CommandSpec::new("sh").args(["-c", "printf finalized"]);
             assert_eq!(
                 runner.run(&command).unwrap_err().kind(),
@@ -967,7 +966,8 @@ exit 7
                 std::io::ErrorKind::Interrupted
             );
             // SAFETY: A second signal belongs only to this helper's scope.
-            assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+            let rc = unsafe { libc::raise(libc::SIGINT) };
+            assert_eq!(rc, 0);
             assert_eq!(scope.signal(), Some(libc::SIGTERM));
             assert_eq!(
                 runner.run(&command.finalization()).unwrap_err().kind(),
@@ -979,8 +979,6 @@ exit 7
 }
 
 fn check_runner_terminal(mode: &str) {
-    use std::os::fd::AsRawFd;
-
     let root = tempfile::tempdir().unwrap();
     let (mut probe, master) = launch_runner_probe(root.path(), mode, true);
     let master = master.unwrap();
@@ -999,8 +997,10 @@ fn check_runner_terminal(mode: &str) {
     } else {
         probe.owned[0].group
     };
-    // SAFETY: master is the live PTY belonging to our helper's session.
-    assert_eq!(unsafe { libc::tcgetpgrp(master.as_raw_fd()) }, expected);
+    assert_eq!(
+        rustix::termios::tcgetpgrp(&master).unwrap().as_raw_pid(),
+        expected
+    );
     probe.leader = ProcessIdentity::read(probe.leader.pid).unwrap();
     assert!(probe.leader.signal(libc::SIGTERM));
     assert_probe_success(&probe, root.path());
@@ -1076,19 +1076,13 @@ fn finalization_permission_does_not_allow_recording_or_survive_second_signal() {
 }
 
 fn full_stdout_pipe(command: &mut Command) -> std::fs::File {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use rustix::pipe::{PipeFlags, pipe_with};
     use std::io::Write;
-    use std::os::fd::{AsRawFd, FromRawFd};
 
-    let mut descriptors = [-1; 2];
-    // SAFETY: pipe2 initializes two new descriptors, immediately given owners.
-    assert_eq!(
-        unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
-        0
-    );
-    // SAFETY: These distinct descriptors were returned by successful pipe2.
-    let reader = unsafe { std::fs::File::from_raw_fd(descriptors[0]) };
-    // SAFETY: The write descriptor has not otherwise been given an owner.
-    let mut writer = unsafe { std::fs::File::from_raw_fd(descriptors[1]) };
+    let (reader_fd, writer_fd) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK).unwrap();
+    let reader = std::fs::File::from(reader_fd);
+    let mut writer = std::fs::File::from(writer_fd);
     loop {
         match writer.write(&[b'x'; 4096]) {
             Ok(count) => assert!(count > 0),
@@ -1096,14 +1090,8 @@ fn full_stdout_pipe(command: &mut Command) -> std::fs::File {
             Err(error) => panic!("fill output pipe: {error}"),
         }
     }
-    // SAFETY: The writer is live; make the child's inherited stdout blocking.
-    let flags = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFL) };
-    assert!(flags >= 0);
-    // SAFETY: The same live descriptor's previous flags were just queried.
-    assert_eq!(
-        unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) },
-        0
-    );
+    let flags = fcntl_getfl(&writer).unwrap();
+    fcntl_setfl(&writer, flags.difference(OFlags::NONBLOCK)).unwrap();
     command.stdout(Stdio::from(writer));
     reader
 }
@@ -1260,10 +1248,8 @@ fn moved_process_actor() {
         return;
     };
     let root = PathBuf::from(std::env::var_os("HOTLAP_TEST_RUNNER_ROOT").unwrap());
-    let group: i32 = group.parse().unwrap();
-    // SAFETY: This isolated helper joins the test-owned peer's existing group
-    // in the same session. It installs no cancellation handlers of its own.
-    assert_eq!(unsafe { libc::setpgid(0, group) }, 0);
+    let group = rustix::process::Pid::from_raw(group.parse().unwrap()).unwrap();
+    rustix::process::setpgid(None, Some(group)).unwrap();
     std::fs::write(root.join("moved.pid"), std::process::id().to_string()).unwrap();
     std::thread::sleep(Duration::from_secs(30));
 }

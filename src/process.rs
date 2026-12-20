@@ -533,38 +533,26 @@ fn configure_inherited_files(
     child: &mut std::process::Command,
     command: &CommandSpec,
 ) -> std::io::Result<Vec<std::os::fd::OwnedFd>> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, BorrowedFd};
     use std::os::unix::process::CommandExt;
 
     let mut files = Vec::with_capacity(command.inherited_files.len());
     for inherited in &command.inherited_files {
         // Allocate before fork, above stdio and without choosing a fixed FD
         // that might collide with Rust's exec-error pipe. Parent FDs stay CLOEXEC.
-        // SAFETY: `inherited.file` owns a live descriptor; `F_DUPFD_CLOEXEC`
-        // returns a fresh descriptor >= 3 without retaining the source fd.
-        let fd = unsafe { libc::fcntl(inherited.file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `F_DUPFD_CLOEXEC` succeeded (`fd >= 0`) and returned a new,
-        // unowned file descriptor.
-        let file = unsafe { OwnedFd::from_raw_fd(fd) };
-        child.env(&inherited.name, fd.to_string());
+        let file = rustix::io::fcntl_dupfd_cloexec(&inherited.file, 3)?;
+        child.env(&inherited.name, file.as_raw_fd().to_string());
         files.push(file);
     }
     if !files.is_empty() {
         let descriptors = files.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>();
         let clear_cloexec = move || {
             for &fd in &descriptors {
-                // SAFETY: `fd` is an open duplicated descriptor inherited across fork.
-                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-                if flags < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                // SAFETY: `fd` remains open and `F_SETFD` is async-signal-safe.
-                if unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
+                // SAFETY: `fd` is an open duplicated descriptor inherited across fork;
+                // `fcntl_getfd` and `fcntl_setfd` are async-signal-safe and do not allocate.
+                let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+                let flags = rustix::io::fcntl_getfd(borrowed)?;
+                rustix::io::fcntl_setfd(borrowed, flags.difference(rustix::io::FdFlags::CLOEXEC))?;
             }
             Ok(())
         };
@@ -578,9 +566,16 @@ fn configure_inherited_files(
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SignalTarget {
+    Group(rustix::process::Pid),
+    Process(rustix::process::Pid),
+}
+
+#[cfg(unix)]
 struct OwnedProcess {
     child: std::process::Child,
-    group: i32,
+    group: rustix::process::Pid,
     reaped: bool,
 }
 
@@ -594,90 +589,72 @@ enum ChildState {
 
 #[cfg(unix)]
 impl OwnedProcess {
-    fn signal(&self, signal: i32) {
+    fn signal(&self, signal: rustix::process::Signal) {
         self.signal_with(signal, |target, signal| {
-            // SAFETY: signal_with selects only the pinned child/original group.
-            unsafe { libc::kill(target, signal) }
+            let _ = match target {
+                SignalTarget::Group(pgid) => rustix::process::kill_process_group(pgid, signal),
+                SignalTarget::Process(pid) => rustix::process::kill_process(pid, signal),
+            };
         });
     }
 
-    fn signal_with(&self, signal: i32, mut send: impl FnMut(i32, i32) -> i32) {
+    fn signal_with(
+        &self,
+        signal: rustix::process::Signal,
+        mut send: impl FnMut(SignalTarget, rustix::process::Signal),
+    ) {
         // The unreaped child pins its PID and original group ID. Group delivery
         // already includes an in-group leader; a second send can run its handler
         // twice. Never signal the leader's destination group.
-        send(-self.group, signal);
-        // SAFETY: The child remains unreaped, so getpgid cannot inspect a reused PID.
-        let leader_group = unsafe { libc::getpgid(self.group) };
-        if leader_group != self.group || signal == libc::SIGKILL {
+        send(SignalTarget::Group(self.group), signal);
+        let leader_group = rustix::process::getpgid(Some(self.group)).ok();
+        if leader_group != Some(self.group) || signal == rustix::process::Signal::KILL {
             // Always kill the pinned leader before waiting: it can change groups
             // between the group send and membership check. SIGKILL has no handler.
-            send(self.group, signal);
+            send(SignalTarget::Process(self.group), signal);
         }
     }
 
     fn poll_state(&self, watch_stops: bool) -> std::io::Result<ChildState> {
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+
         let options = if watch_stops {
-            libc::WEXITED | libc::WSTOPPED | libc::WNOHANG | libc::WNOWAIT
+            WaitIdOptions::EXITED
+                | WaitIdOptions::STOPPED
+                | WaitIdOptions::NOHANG
+                | WaitIdOptions::NOWAIT
         } else {
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT
         };
-        // SAFETY: info is writable and this runner owns the unreaped child.
-        let result =
-            unsafe { libc::waitid(libc::P_PID, self.child.id(), info.as_mut_ptr(), options) };
-        if result < 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                return Ok(ChildState::Running);
-            }
-            return Err(error);
-        }
-        // SAFETY: Successful waitid initialized info; si_pid is zero when
-        // WNOHANG found no state change. WNOWAIT preserves leader identity.
-        let info = unsafe { info.assume_init() };
-        // SAFETY: `info` was initialized by `waitid` above (and zeroed beforehand).
-        if unsafe { info.si_pid() } == 0 {
-            return Ok(ChildState::Running);
-        }
-        if watch_stops && info.si_code == libc::CLD_STOPPED {
+        let status = match waitid(WaitId::Pid(self.group), options) {
+            Ok(Some(status)) => status,
+            Ok(None) | Err(rustix::io::Errno::INTR) => return Ok(ChildState::Running),
+            Err(error) => return Err(error.into()),
+        };
+        if watch_stops && status.stopped() {
             // Consume only the stop notification so the same stop is not
             // delivered twice while leaving any subsequent exit unreaped.
-            let mut stop_info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-            let consumed = loop {
-                // SAFETY: stop_info is writable and WSTOPPED cannot reap exits.
-                let rc = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        self.child.id(),
-                        stop_info.as_mut_ptr(),
-                        libc::WSTOPPED | libc::WNOHANG,
-                    )
-                };
-                if rc < 0 {
-                    let error = std::io::Error::last_os_error();
-                    if error.kind() == std::io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(error);
-                }
-                // SAFETY: Successful waitid initialized stop_info.
-                break unsafe { stop_info.assume_init() };
-            };
-            // SAFETY: `consumed` was initialized by `waitid` above (and zeroed beforehand).
-            if unsafe { consumed.si_pid() } == 0 {
+            let Some(consumed) = rustix::io::retry_on_intr(|| {
+                waitid(
+                    WaitId::Pid(self.group),
+                    WaitIdOptions::STOPPED | WaitIdOptions::NOHANG,
+                )
+            })?
+            else {
                 return Ok(ChildState::Running);
-            }
+            };
             #[cfg(target_os = "macos")]
             let _ = wait_until_stopped_threads_settled(self.child.id());
-            // SAFETY: si_pid != 0 means waitid populated si_status.
-            return Ok(ChildState::Stopped(unsafe { consumed.si_status() }));
+            if let Some(signal) = consumed.stopping_signal() {
+                return Ok(ChildState::Stopped(signal));
+            }
+            return Ok(ChildState::Running);
         }
         Ok(ChildState::Exited)
     }
 
     fn resume_leader(&self) {
-        // SAFETY: The unreaped child pins its PID.
-        unsafe { libc::kill(self.group, libc::SIGCONT) };
+        let _ = rustix::process::kill_process(self.group, rustix::process::Signal::CONT);
     }
 }
 
@@ -905,24 +882,16 @@ fn poll_thread_list_settled(
 impl Drop for OwnedProcess {
     fn drop(&mut self) {
         if !self.reaped {
-            self.signal(libc::SIGKILL);
+            self.signal(rustix::process::Signal::KILL);
             let _ = self.child.wait();
         }
     }
 }
 
 #[cfg(unix)]
-fn nonblocking(pipe: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
-    let fd = pipe.as_raw_fd();
-    // SAFETY: `fd` belongs to a live owned pipe; `F_GETFL` does not retain it.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `fd` remains owned by the caller; setting `O_NONBLOCK` preserves other flags.
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+fn nonblocking(pipe: &impl std::os::fd::AsFd) -> std::io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(pipe)?;
+    rustix::fs::fcntl_setfl(pipe, flags | rustix::fs::OFlags::NONBLOCK)?;
     Ok(())
 }
 
@@ -995,11 +964,11 @@ impl ChildIo {
     }
 
     fn poll(&self) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
+        use std::os::fd::AsFd;
         poll_child_pipes([
-            self.stdout.as_ref().map(AsRawFd::as_raw_fd),
-            self.stderr.as_ref().map(AsRawFd::as_raw_fd),
-            self.stdin.as_ref().map(AsRawFd::as_raw_fd),
+            self.stdout.as_ref().map(AsFd::as_fd),
+            self.stderr.as_ref().map(AsFd::as_fd),
+            self.stdin.as_ref().map(AsFd::as_fd),
         ])
     }
 
@@ -1046,7 +1015,7 @@ fn run_owned_process(
 ) -> std::io::Result<CommandOutput> {
     use std::time::{Duration, Instant};
 
-    let group = i32::try_from(child.id()).map_err(std::io::Error::other)?;
+    let group = rustix::process::Pid::from_child(&child);
     let mut owned = OwnedProcess {
         child,
         group,
@@ -1061,7 +1030,7 @@ fn run_owned_process(
         // A child that read stdin before handoff may have received SIGTTIN.
         #[cfg(target_os = "macos")]
         let _ = wait_until_stopped_threads_settled(owned.child.id());
-        owned.signal(libc::SIGCONT);
+        owned.signal(rustix::process::Signal::CONT);
     }
     let mut io = ChildIo::from_child(&mut owned.child)?;
     let input = command.stdin.as_deref().unwrap_or_default();
@@ -1081,8 +1050,10 @@ fn run_owned_process(
         {
             #[cfg(target_os = "macos")]
             let _ = wait_until_stopped_threads_settled(owned.child.id());
-            owned.signal(signal);
-            owned.signal(libc::SIGCONT);
+            if let Some(signal) = rustix::process::Signal::from_named_raw(signal) {
+                owned.signal(signal);
+            }
+            owned.signal(rustix::process::Signal::CONT);
             forwarded = true;
             // perf's tools/perf/builtin-record.c:record__finish_output can outlive this deadline.
             // A repeated stop still takes the immediate SIGKILL path below.
@@ -1105,14 +1076,14 @@ fn run_owned_process(
             io.stdin = None;
         }
         if killed.is_none() && scope.repeated() {
-            owned.signal(libc::SIGKILL);
+            owned.signal(rustix::process::Signal::KILL);
             killed = Some(now);
         } else if stopping.is_some_and(|deadline| now >= deadline) && killed.is_none() {
             if terminated {
-                owned.signal(libc::SIGKILL);
+                owned.signal(rustix::process::Signal::KILL);
                 killed = Some(now);
             } else {
-                owned.signal(libc::SIGTERM);
+                owned.signal(rustix::process::Signal::TERM);
                 terminated = true;
                 stopping = Some(now + Duration::from_millis(if forwarded { 350 } else { 50 }));
             }
@@ -1128,7 +1099,7 @@ fn run_owned_process(
             io.close_all();
             // Even the EOF fast path cleans the group before releasing its
             // leader identity. Do not wait for zombie-only groups to vanish.
-            owned.signal(libc::SIGKILL);
+            owned.signal(rustix::process::Signal::KILL);
             if let Some(terminal) = &mut terminal {
                 terminal.restore()?;
             }
@@ -1168,30 +1139,29 @@ fn write_child_stdin(
 }
 
 #[cfg(unix)]
-fn poll_child_pipes(fds: [Option<std::os::fd::RawFd>; 3]) -> std::io::Result<()> {
-    let mut descriptors = [libc::pollfd {
-        fd: -1,
-        events: libc::POLLIN,
-        revents: 0,
-    }; 3];
-    for (descriptor, fd) in descriptors.iter_mut().zip(fds) {
-        descriptor.fd = fd.unwrap_or(-1);
-    }
-    descriptors[2].events = libc::POLLOUT;
-    let count = descriptors
-        .len()
-        .try_into()
-        .expect("three pipe descriptors fit poll's descriptor count");
-    // SAFETY: poll borrows the initialized descriptors for this call only.
-    // The short timeout bounds response latency for atomic-only handlers.
-    let result = unsafe { libc::poll(descriptors.as_mut_ptr(), count, 20) };
-    if result < 0 {
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error);
+fn poll_child_pipes(fds: [Option<std::os::fd::BorrowedFd<'_>>; 3]) -> std::io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let mut descriptors = smallvec::SmallVec::<[PollFd<'_>; 3]>::new();
+    for (index, fd) in fds.into_iter().enumerate() {
+        if let Some(fd) = fd {
+            let events = if index == 2 {
+                PollFlags::OUT
+            } else {
+                PollFlags::IN
+            };
+            descriptors.push(PollFd::from_borrowed_fd(fd, events));
         }
     }
-    Ok(())
+    // The short timeout bounds response latency for atomic-only handlers.
+    let timeout = Timespec {
+        tv_sec: 0,
+        tv_nsec: 20_000_000,
+    };
+    match poll(&mut descriptors, Some(&timeout)) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[cfg(unix)]
@@ -1218,9 +1188,9 @@ fn status_is_interrupt(_status_code: Option<i32>) -> bool {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::{OwnedProcess, nonblocking, poll_child_pipes};
+    use super::{OwnedProcess, SignalTarget, nonblocking, poll_child_pipes};
     use std::io::Read;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::AsFd;
     use std::os::unix::process::CommandExt;
     use std::process::{ChildStdout, Command, Stdio};
     use std::time::{Duration, Instant};
@@ -1243,7 +1213,7 @@ mod tests {
                 Instant::now() < deadline,
                 "recorder acknowledgment timed out"
             );
-            poll_child_pipes([Some(stdout.as_raw_fd()), None, None]).unwrap();
+            poll_child_pipes([Some(stdout.as_fd()), None, None]).unwrap();
         }
     }
 
@@ -1308,7 +1278,7 @@ mod tests {
             command.pre_exec(reset_sigint);
         }
         let child = command.spawn().unwrap();
-        let group = i32::try_from(child.id()).unwrap();
+        let group = rustix::process::Pid::from_child(&child);
         let mut owned = OwnedProcess {
             child,
             group,
@@ -1318,19 +1288,23 @@ mod tests {
         nonblocking(&stdout).unwrap();
         assert_eq!(recorder_ack(&mut stdout), b'R');
         let mut targets = Vec::new();
-        owned.signal_with(libc::SIGINT, |target, signal| {
+        owned.signal_with(rustix::process::Signal::INT, |target, signal| {
             targets.push(target);
-            // SAFETY: The child remains unreaped, pinning both test-owned IDs.
-            let result = unsafe { libc::kill(target, signal) };
-            assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+            match target {
+                SignalTarget::Group(pgid) => {
+                    rustix::process::kill_process_group(pgid, signal).unwrap();
+                }
+                SignalTarget::Process(pid) => {
+                    rustix::process::kill_process(pid, signal).unwrap();
+                }
+            }
             // Ack before allowing another send: pending standard signals
             // cannot coalesce and hide a duplicate production delivery.
             assert_eq!(recorder_ack(&mut stdout), b'I');
-            result
         });
         assert_eq!(
             targets,
-            [-group],
+            [SignalTarget::Group(group)],
             "one cancellation reached the leader twice"
         );
     }
@@ -1339,6 +1313,7 @@ mod tests {
     #[test]
     fn wait_until_stopped_threads_settled_distinguishes_running_stopped_and_exited() {
         use super::{StopSettleOutcome, wait_until_stopped_threads_settled};
+        use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
 
         let mut child = Command::new("sh")
             .args(["-c", "kill -STOP $$; exit 0"])
@@ -1348,21 +1323,19 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        let mut status = 0;
-        let raw_pid = i32::try_from(pid).unwrap();
-        // SAFETY: `raw_pid` is an owned child and `status` is valid writable storage.
-        let waited = unsafe { libc::waitpid(raw_pid, &raw mut status, libc::WUNTRACED) };
-        assert_eq!(waited, raw_pid);
-        assert!(libc::WIFSTOPPED(status));
+        let child_pid = Pid::from_child(&child);
+        let (waited, status) = waitpid(Some(child_pid), WaitOptions::UNTRACED)
+            .unwrap()
+            .expect("child stop status");
+        assert_eq!(waited, child_pid);
+        assert!(status.stopped());
 
         assert_eq!(
             wait_until_stopped_threads_settled(pid),
             StopSettleOutcome::Settled
         );
 
-        // SAFETY: `raw_pid` is still owned and unreaped.
-        let cont = unsafe { libc::kill(raw_pid, libc::SIGCONT) };
-        assert_eq!(cont, 0);
+        kill_process(child_pid, Signal::CONT).unwrap();
         let exit = child.wait().unwrap();
         assert!(exit.success());
         assert_eq!(

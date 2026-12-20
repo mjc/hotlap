@@ -153,16 +153,9 @@ impl DsoMemorySources {
 fn native_fd_limit() -> usize {
     #[cfg(unix)]
     {
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: getrlimit writes one initialized, aligned rlimit value.
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
-            return 1;
-        }
-        if limit.rlim_cur != libc::RLIM_INFINITY {
-            return usize::try_from(limit.rlim_cur / 2).unwrap_or(usize::MAX);
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        if let Some(current) = limit.current {
+            return usize::try_from(current / 2).unwrap_or(usize::MAX);
         }
     }
     usize::MAX
@@ -299,26 +292,24 @@ mod tests {
         }
 
         if let Some(selected) = std::env::var_os(CASE) {
+            use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
             assert_eq!(
                 selected, name,
                 "child must execute exactly one selected test"
             );
-            let mut limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: `limit` is a valid initialized `rlimit`; suppressing core
-            // dumps affects only this isolated test child.
-            let set_core = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) };
-            assert_eq!(set_core, 0);
-            // SAFETY: `limit` is valid writable storage for `getrlimit`.
-            let get_nofile = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
-            assert_eq!(get_nofile, 0);
-            assert!(limit.rlim_max >= 64);
-            limit.rlim_cur = 64;
-            // SAFETY: `limit` is a valid `rlimit` within `rlim_max` in this isolated child.
-            let set_nofile = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
-            assert_eq!(set_nofile, 0);
+            setrlimit(
+                Resource::Core,
+                Rlimit {
+                    current: Some(0),
+                    maximum: Some(0),
+                },
+            )
+            .unwrap();
+            let mut limit = getrlimit(Resource::Nofile);
+            assert!(limit.maximum.is_none_or(|max| max >= 64));
+            limit.current = Some(64);
+            setrlimit(Resource::Nofile, limit).unwrap();
             let root = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
             test(&root);
             println!("\n{SUCCESS}:{name}");
@@ -380,18 +371,18 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn low_fd_limit_reads(root: &Path, soft: libc::rlim_t) {
+    fn low_fd_limit_reads(root: &Path, soft: u64) {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
         use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
         struct RestoreDescriptors {
-            limit: libc::rlimit,
+            limit: Rlimit,
             stdin: OwnedFd,
             stdout: OwnedFd,
         }
         impl Drop for RestoreDescriptors {
             fn drop(&mut self) {
-                // SAFETY: `self.limit` is the saved valid `rlimit` for this isolated child.
-                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const self.limit) };
+                let _ = setrlimit(Resource::Nofile, self.limit);
                 // SAFETY: `self.stdin` owns a live descriptor; restoring fd 0 happens only in this single-threaded child.
                 unsafe { libc::dup2(self.stdin.as_raw_fd(), 0) };
                 // SAFETY: `self.stdout` owns a live descriptor; restoring fd 1 happens only in this single-threaded child.
@@ -402,28 +393,20 @@ mod tests {
         let path = root.join("data-0");
         std::fs::write(root.join("data-1"), vec![0x33; BLOCK_SIZE * 2]).unwrap();
         let table = fd_pressure_table(root);
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
-        // SAFETY: `limit` is valid writable storage for `getrlimit`.
-        let get_nofile = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
-        assert_eq!(get_nofile, 0);
+        let mut limit = getrlimit(Resource::Nofile);
         let restore = RestoreDescriptors {
             limit,
             stdin: std::io::stdin().as_fd().try_clone_to_owned().unwrap(),
             stdout: std::io::stdout().as_fd().try_clone_to_owned().unwrap(),
         };
-        limit.rlim_cur = soft;
+        limit.current = Some(soft);
         // SAFETY: This isolated single-threaded child already saved fd 0 in `restore.stdin`.
         let close_stdin = unsafe { libc::close(0) };
         assert_eq!(close_stdin, 0);
         // SAFETY: This isolated single-threaded child already saved fd 1 in `restore.stdout`.
         let close_stdout = unsafe { libc::close(1) };
         assert_eq!(close_stdout, 0);
-        // SAFETY: `limit` is a valid `rlimit`; FD 2 retains the log and saved descriptors remain valid above `soft`.
-        let set_nofile = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
-        assert_eq!(set_nofile, 0);
+        setrlimit(Resource::Nofile, limit).unwrap();
         let control = open_regular_object(&path).expect("opening must succeed at the low limit");
         let mut word = [0; 8];
         assert_eq!(read_file_at(&control, 0, &mut word).unwrap(), 8);

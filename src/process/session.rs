@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,7 @@ impl CommandSession {
         }
         let child = spawn_process(&command.clone().stdin(Vec::new()))?;
         let mut process = OwnedProcess {
-            group: i32::try_from(child.id()).map_err(io::Error::other)?,
+            group: rustix::process::Pid::from_child(&child),
             child,
             reaped: false,
         };
@@ -150,12 +150,12 @@ impl CommandSession {
                 ));
             }
             poll_child_pipes([
-                self.stdout.as_ref().map(AsRawFd::as_raw_fd),
-                self.stderr.as_ref().map(AsRawFd::as_raw_fd),
+                self.stdout.as_ref().map(AsFd::as_fd),
+                self.stderr.as_ref().map(AsFd::as_fd),
                 self.stdin
                     .as_ref()
                     .filter(|_| written < request.len())
-                    .map(AsRawFd::as_raw_fd),
+                    .map(AsFd::as_fd),
             ])?;
         }
     }
@@ -208,7 +208,7 @@ mod tests {
     use super::CommandSession;
     use crate::process::{CommandSpec, poll_child_pipes};
     use std::io::{ErrorKind, Write};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::AsFd;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -251,10 +251,7 @@ mod tests {
         let stdout = session.stdout.as_ref().unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            let mut available: libc::c_int = 0;
-            // SAFETY: `stdout` owns the live descriptor; `available` is writable.
-            let rc = unsafe { libc::ioctl(stdout.as_raw_fd(), libc::FIONREAD, &raw mut available) };
-            assert_eq!(rc, 0);
+            let available = rustix::io::ioctl_fionread(stdout).unwrap();
             if usize::try_from(available).unwrap() >= bytes {
                 return;
             }
@@ -262,7 +259,7 @@ mod tests {
                 Instant::now() < deadline,
                 "stdout did not queue {bytes} bytes"
             );
-            poll_child_pipes([Some(stdout.as_raw_fd()), None, None]).unwrap();
+            poll_child_pipes([Some(stdout.as_fd()), None, None]).unwrap();
         }
     }
 

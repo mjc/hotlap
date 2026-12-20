@@ -3,9 +3,7 @@
 use framehop::x86_64::Reg;
 use hotlap::perfdata::unwind::{FramehopUnwinder, PerfUserRegs, PerfX86_64Regs};
 use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol};
-use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -104,15 +102,15 @@ fn isolated(name: &str, test: fn(&Path)) {
             child_case, name,
             "child must execute exactly its selected test"
         );
-        let limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
-        };
         // Only the re-executed child changes its resource limits.
-        assert_eq!(
-            unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) },
-            0
-        );
+        rustix::process::setrlimit(
+            rustix::process::Resource::Core,
+            rustix::process::Rlimit {
+                current: Some(0),
+                maximum: Some(0),
+            },
+        )
+        .unwrap();
         let root = PathBuf::from(std::env::var_os(CHILD_ROOT).expect("child fixture root"));
         assert_valid_control(&Fixture::read(root.join("control")));
         test(&root);
@@ -236,8 +234,12 @@ fn assert_valid_control(fixture: &Fixture) {
 fn fifo_mapping_is_rejected_without_blocking_open() {
     isolated("fifo_mapping_is_rejected_without_blocking_open", |root| {
         let fifo = root.join("object.fifo");
-        let name = CString::new(fifo.as_os_str().as_bytes()).expect("FIFO path");
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
         let worker_fifo = fifo.clone();
         let (sender, receiver) = mpsc::channel();
         let worker = std::thread::spawn(move || {

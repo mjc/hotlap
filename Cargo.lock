@@ -544,6 +544,7 @@ dependencies = [
  "quick-xml 0.42.0",
  "roxmltree",
  "rustc-hash",
+ "rustix",
  "serde",
  "serde_json",
  "signal-hook",
