@@ -534,64 +534,30 @@ fn dispatch_async_profile(
         .unwrap_or(cli::AsyncBackendChoice::Auto);
     let mut fallback_reason = None;
     let mut result = match choice {
-        cli::AsyncBackendChoice::TokioConsole => {
+        cli::AsyncBackendChoice::OsThreads => {
+            run_async_os_threads(request, offcpu_choice, runner, platform)?
+        }
+        cli::AsyncBackendChoice::Auto => {
+            let (res, reason) = dispatch_auto_async(request, offcpu_choice, runner, platform)?;
+            fallback_reason = reason;
+            res
+        }
+        explicit @ cli::AsyncBackendChoice::TokioConsole => {
             if offcpu_choice.is_some() {
                 return Err(
                     "--offcpu-method cannot be combined with --async-backend tokio-console".into(),
                 );
             }
-            run_tokio_console(request)?
-        }
-        cli::AsyncBackendChoice::OsThreads => {
-            run_async_os_threads(request, offcpu_choice, runner, platform)?
-        }
-        cli::AsyncBackendChoice::Auto => {
-            if let Some(raw_addr) = request.tokio_console_addr.as_deref() {
-                let endpoint = backends::async_runtime::AsyncEndpoint::parse(raw_addr)?;
-                if !request.command.is_empty()
-                    && matches!(
-                        endpoint,
-                        backends::async_runtime::AsyncEndpoint::UnixSocket(_)
-                    )
-                {
-                    return Err(
-                        "Unix socket endpoints are supported for attach mode only; use http://host:port when launching a command"
-                            .into(),
-                    );
-                }
-            }
-            if offcpu_choice.is_some() && request.tokio_console_addr.is_none() {
-                fallback_reason = Some(
-                    "explicit --offcpu-method requested; using OS worker-thread profiling"
-                        .to_owned(),
-                );
-                run_async_os_threads(request, offcpu_choice, runner, platform)?
+            if let Some(collector) = backends::async_collectors()
+                .iter()
+                .find(|collector| collector.backend_choice() == explicit)
+            {
+                collector.collect(request)?
             } else {
-                match backends::async_runtime::probe_tokio_console(request) {
-                    backends::async_runtime::AsyncProbeResult::Available { .. }
-                        if cfg!(feature = "tokio-console") =>
-                    {
-                        if offcpu_choice.is_some() {
-                            return Err(
-                                "--offcpu-method cannot be combined with Tokio console profiling"
-                                    .into(),
-                            );
-                        }
-                        run_tokio_console(request)?
-                    }
-                    backends::async_runtime::AsyncProbeResult::Available { .. } => {
-                        fallback_reason = Some(
-                            "hotlap built without `tokio-console` feature; using OS worker-thread profiling"
-                                .to_owned(),
-                        );
-                        run_async_os_threads(request, offcpu_choice, runner, platform)?
-                    }
-                    backends::async_runtime::AsyncProbeResult::Unavailable { reason, .. } => {
-                        fallback_reason =
-                            Some(format!("{reason}; using OS worker-thread profiling"));
-                        run_async_os_threads(request, offcpu_choice, runner, platform)?
-                    }
-                }
+                return Err(
+                    "tokio-console profiling requires building hotlap with `--features tokio-console`; install with `cargo install hotlap --features tokio-console` or pass `--async-backend os-threads`"
+                        .into(),
+                );
             }
         }
     };
@@ -609,19 +575,68 @@ fn dispatch_async_profile(
     Ok(result)
 }
 
-fn run_tokio_console(request: &ProfileRequest) -> backends::BackendResult<backends::ProfileResult> {
-    #[cfg(feature = "tokio-console")]
-    {
-        backends::tokio_console::TokioConsoleBackend::new().profile(request)
+fn dispatch_auto_async(
+    request: &mut ProfileRequest,
+    offcpu_choice: Option<cli::OffcpuChoice>,
+    runner: &impl CommandRunner,
+    platform: &str,
+) -> backends::BackendResult<(backends::ProfileResult, Option<String>)> {
+    if let Some(raw_addr) = request.tokio_console_addr.as_deref() {
+        let endpoint = backends::async_runtime::AsyncEndpoint::parse(raw_addr)?;
+        if !request.command.is_empty()
+            && matches!(
+                endpoint,
+                backends::async_runtime::AsyncEndpoint::UnixSocket(_)
+            )
+        {
+            return Err(
+                "Unix socket endpoints are supported for attach mode only; use http://host:port when launching a command"
+                    .into(),
+            );
+        }
     }
-    #[cfg(not(feature = "tokio-console"))]
-    {
-        let _ = request;
-        Err(
-            "tokio-console profiling requires building hotlap with `--features tokio-console`; install with `cargo install hotlap --features tokio-console` or pass `--async-backend os-threads`"
-                .into(),
-        )
+    if offcpu_choice.is_some() && request.tokio_console_addr.is_none() {
+        let reason =
+            "explicit --offcpu-method requested; using OS worker-thread profiling".to_owned();
+        let res = run_async_os_threads(request, offcpu_choice, runner, platform)?;
+        return Ok((res, Some(reason)));
     }
+    let mut selected = None;
+    let mut unavailable_reasons = Vec::new();
+    for collector in backends::async_collectors() {
+        match collector.probe(request) {
+            backends::async_runtime::AsyncProbeResult::Available { .. } => {
+                selected = Some(*collector);
+                break;
+            }
+            backends::async_runtime::AsyncProbeResult::Unavailable { reason, .. } => {
+                unavailable_reasons.push(reason);
+            }
+        }
+    }
+    if let Some(collector) = selected {
+        if offcpu_choice.is_some() {
+            return Err(format!(
+                "--offcpu-method cannot be combined with {} async profiling",
+                collector.runtime().as_str()
+            )
+            .into());
+        }
+        return Ok((collector.collect(request)?, None));
+    }
+    let reason = if unavailable_reasons.is_empty() {
+        match backends::async_runtime::probe_tokio_console(request) {
+            backends::async_runtime::AsyncProbeResult::Available { .. } => {
+                "hotlap built without `tokio-console` feature".to_owned()
+            }
+            backends::async_runtime::AsyncProbeResult::Unavailable { reason, .. } => reason,
+        }
+    } else {
+        unavailable_reasons.join("; ")
+    };
+    let full_reason = format!("{reason}; using OS worker-thread profiling");
+    let res = run_async_os_threads(request, offcpu_choice, runner, platform)?;
+    Ok((res, Some(full_reason)))
 }
 
 fn validate_profile_target(

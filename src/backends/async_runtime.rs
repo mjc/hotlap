@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::artifacts::ArtifactLayout;
 use crate::backends::{BackendResult, ProfileRequest, ProfileResult};
 use crate::cli::AsyncBackendChoice;
 
@@ -144,15 +143,21 @@ pub struct AsyncTaskEntry {
     pub last_poll_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreliable_scheduled_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl AsyncTaskEntry {
-    /// Returns `true` when Tokio's `block_on` root future lacks `tokio::task::waker`
-    /// events, causing `console-subscriber` to charge inter-poll idle time into
-    /// `scheduled_ns` (`max(last_wake, last_poll_ended)` with `last_wake = None`).
+    /// Returns `true` when the collector flagged `scheduled_ns` as unreliable
+    /// (for example, Tokio's `block_on` root future with no `tokio::task::waker`
+    /// events, where `console-subscriber` charges inter-poll idle time into
+    /// `scheduled_ns`).
     #[must_use]
     pub fn has_unreliable_scheduled_time(&self) -> bool {
-        self.wakes == 0 && self.fields.get("kind").map(String::as_str) == Some("block_on")
+        self.unreliable_scheduled_reason.is_some()
+            || (self.wakes == 0 && self.fields.get("kind").map(String::as_str) == Some("block_on"))
     }
 
     #[must_use]
@@ -224,6 +229,8 @@ pub struct AsyncTaskSummary {
     pub warnings: Vec<AsyncWarning>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl AsyncTaskSummary {
@@ -373,20 +380,31 @@ impl AsyncTaskSummary {
     }
 }
 
-pub trait AsyncCollector {
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AsyncCargoProbe {
+    pub ready: bool,
+    pub detected: bool,
+    pub remediation: Option<String>,
+}
+
+pub trait AsyncCollector: Sync {
+    fn backend_choice(&self) -> AsyncBackendChoice;
+
+    fn runtime(&self) -> AsyncRuntimeKind;
+
     fn probe(&self, request: &ProfileRequest) -> AsyncProbeResult;
 
-    /// Collects task-level async profiling artifacts into `layout`.
+    fn probe_cargo(&self, _query: &CargoPrereqQuery<'_>) -> Option<AsyncCargoProbe> {
+        None
+    }
+
+    /// Collects task-level async profiling artifacts.
     ///
     /// # Errors
     ///
     /// Returns an error if setup, connection, target execution, or artifact
     /// serialization fails.
-    fn collect(
-        &self,
-        request: &ProfileRequest,
-        layout: &ArtifactLayout,
-    ) -> BackendResult<ProfileResult>;
+    fn collect(&self, request: &ProfileRequest) -> BackendResult<ProfileResult>;
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

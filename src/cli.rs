@@ -153,8 +153,12 @@ pub struct RunArgs {
     /// Select async profiling backend (`auto`, `os-threads`, or `tokio-console`).
     #[arg(long, value_enum)]
     pub async_backend: Option<AsyncBackendChoice>,
-    /// Connect to an existing `console-subscriber` gRPC endpoint (`http://...` or `file://localhost/...`).
-    #[arg(long, conflicts_with_all = ["pid", "tids", "threads_of_pid"])]
+    /// Connect to an existing async runtime profiling endpoint (`http://...` or `file://localhost/...`).
+    #[arg(
+        long = "async-endpoint",
+        alias = "tokio-console-addr",
+        conflicts_with_all = ["pid", "tids", "threads_of_pid"]
+    )]
     pub tokio_console_addr: Option<String>,
     #[arg(long)]
     pub out: Option<PathBuf>,
@@ -321,8 +325,12 @@ pub struct ProfileArgs {
     /// Select async profiling backend (`auto`, `os-threads`, or `tokio-console`).
     #[arg(long, value_enum)]
     pub async_backend: Option<AsyncBackendChoice>,
-    /// Connect to an existing `console-subscriber` gRPC endpoint (`http://...` or `file://localhost/...`).
-    #[arg(long, conflicts_with_all = ["pid", "tids", "threads_of_pid"])]
+    /// Connect to an existing async runtime profiling endpoint (`http://...` or `file://localhost/...`).
+    #[arg(
+        long = "async-endpoint",
+        alias = "tokio-console-addr",
+        conflicts_with_all = ["pid", "tids", "threads_of_pid"]
+    )]
     pub tokio_console_addr: Option<String>,
     #[arg(long, value_enum, default_value_t = ProfileKind::Cpu)]
     pub kind: ProfileKind,

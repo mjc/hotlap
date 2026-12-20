@@ -123,29 +123,16 @@ impl CargoHotlapCommand {
                 || args.unit_test.is_some()
                 || args.bench.is_some()
                 || args.unit_bench.is_some();
-            if let Some(prereqs) =
-                crate::backends::async_runtime::inspect_tokio_console_prereqs_for_query(
-                    &crate::backends::async_runtime::CargoPrereqQuery {
-                        manifest_path: args.manifest_path.as_deref(),
-                        package_id: selected_package_id,
-                        package: args.package.as_deref(),
-                        features: args.features.as_deref(),
-                        no_default_features: args.no_default_features,
-                        target: args.target.as_deref(),
-                        include_dev_deps,
-                    },
-                )
-            {
-                if cfg!(feature = "tokio-console") && prereqs.ready_for_auto() {
-                    async_backend = Some(crate::cli::AsyncBackendChoice::TokioConsole);
-                } else if prereqs.has_console_subscriber
-                    && let Some(remediation) = prereqs.remediation()
-                {
-                    eprintln!(
-                        "note: console-subscriber detected but Tokio task profiling not enabled ({remediation}); falling back to OS worker-thread profiling"
-                    );
-                }
-            }
+            let query = crate::backends::async_runtime::CargoPrereqQuery {
+                manifest_path: args.manifest_path.as_deref(),
+                package_id: selected_package_id,
+                package: args.package.as_deref(),
+                features: args.features.as_deref(),
+                no_default_features: args.no_default_features,
+                target: args.target.as_deref(),
+                include_dev_deps,
+            };
+            async_backend = select_auto_async_backend(&query).or(async_backend);
         }
 
         Ok(ProfileInvocation {
@@ -170,6 +157,38 @@ impl CargoHotlapCommand {
     }
 }
 
+fn select_auto_async_backend(
+    query: &crate::backends::async_runtime::CargoPrereqQuery<'_>,
+) -> Option<crate::cli::AsyncBackendChoice> {
+    let collectors = crate::backends::async_collectors();
+    for collector in collectors {
+        if let Some(probe) = collector.probe_cargo(query) {
+            if probe.ready {
+                return Some(collector.backend_choice());
+            }
+            if probe.detected
+                && let Some(remediation) = probe.remediation
+            {
+                eprintln!(
+                    "note: {} async instrumentation detected but not enabled ({remediation}); falling back to OS worker-thread profiling",
+                    collector.runtime().as_str()
+                );
+            }
+        }
+    }
+    if collectors.is_empty()
+        && let Some(prereqs) =
+            crate::backends::async_runtime::inspect_tokio_console_prereqs_for_query(query)
+        && prereqs.has_console_subscriber
+        && let Some(remediation) = prereqs.remediation()
+    {
+        eprintln!(
+            "note: console-subscriber detected but Tokio task profiling not enabled ({remediation}); falling back to OS worker-thread profiling"
+        );
+    }
+    None
+}
+
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Args)]
 pub struct CargoRunArgs {
@@ -177,7 +196,7 @@ pub struct CargoRunArgs {
     pub offcpu_method: Option<crate::cli::OffcpuChoice>,
     #[arg(long, value_enum)]
     pub async_backend: Option<crate::cli::AsyncBackendChoice>,
-    #[arg(long)]
+    #[arg(long = "async-endpoint", alias = "tokio-console-addr")]
     pub tokio_console_addr: Option<String>,
     #[arg(long)]
     pub dev: bool,

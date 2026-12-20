@@ -333,6 +333,7 @@ fn async_task_summary_sorts_deterministically_and_emits_lint_warnings() {
         resources: Vec::new(),
         warnings: Vec::new(),
         diagnostics: Vec::new(),
+        extra: std::collections::BTreeMap::new(),
     };
 
     summary.finalize();
@@ -610,6 +611,7 @@ fn plumbing_summarize_replays_saved_task_summary() {
         resources: Vec::new(),
         warnings: Vec::new(),
         diagnostics: Vec::new(),
+        extra: std::collections::BTreeMap::new(),
     };
     summary.finalize();
     std::fs::write(root.path().join("summary.txt"), summary.text()).unwrap();
@@ -691,6 +693,7 @@ fn block_on_root_task_excludes_unreliable_scheduled_time_from_ranking() {
         resources: Vec::new(),
         warnings: Vec::new(),
         diagnostics: Vec::new(),
+        extra: std::collections::BTreeMap::new(),
     };
     summary.finalize();
     assert_eq!(summary.tasks[0].id, 9);
@@ -746,6 +749,29 @@ fn resource_json_omits_unmeasured_busy_ns() {
     let value: serde_json::Value = serde_json::to_value(res).unwrap();
     assert!(value.get("busy_ns").is_none());
     assert_eq!(value["total_ops"], 5);
+}
+
+#[test]
+fn async_endpoint_flag_aliases_tokio_console_addr() {
+    let cli = Cli::parse_from([
+        "hotlap",
+        "async",
+        "--async-endpoint",
+        "http://127.0.0.1:6669",
+    ]);
+    let invocation = cli
+        .command
+        .profile_invocation()
+        .expect("profile invocation");
+    assert_eq!(
+        invocation.tokio_console_addr.as_deref(),
+        Some("http://127.0.0.1:6669")
+    );
+    let collectors = hotlap::backends::async_collectors();
+    #[cfg(feature = "tokio-console")]
+    assert_eq!(collectors.len(), 1);
+    #[cfg(not(feature = "tokio-console"))]
+    assert!(collectors.is_empty());
 }
 
 #[test]

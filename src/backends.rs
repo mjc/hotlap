@@ -19,6 +19,25 @@ use crate::symbols::SymbolizerKind;
 
 pub type BackendResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[cfg(feature = "tokio-console")]
+static TOKIO_CONSOLE_COLLECTOR: tokio_console::TokioConsoleBackend =
+    tokio_console::TokioConsoleBackend;
+
+#[cfg(feature = "tokio-console")]
+static ASYNC_COLLECTORS: &[&dyn async_runtime::AsyncCollector] = &[&TOKIO_CONSOLE_COLLECTOR];
+
+#[must_use]
+pub fn async_collectors() -> &'static [&'static dyn async_runtime::AsyncCollector] {
+    #[cfg(feature = "tokio-console")]
+    {
+        ASYNC_COLLECTORS
+    }
+    #[cfg(not(feature = "tokio-console"))]
+    {
+        &[]
+    }
+}
+
 pub const ASYNC_OS_THREADS_SCOPE: &str = "os_threads";
 pub const ASYNC_OS_THREADS_SCOPE_NOTE: &str = "measures OS worker-thread scheduling and waits only; individual tasks, futures, and executor queues are not attributed";
 

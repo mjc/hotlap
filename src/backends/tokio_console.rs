@@ -208,6 +208,37 @@ impl Default for TokioConsoleBackend {
     }
 }
 
+impl crate::backends::async_runtime::AsyncCollector for TokioConsoleBackend {
+    fn backend_choice(&self) -> crate::cli::AsyncBackendChoice {
+        crate::cli::AsyncBackendChoice::TokioConsole
+    }
+
+    fn runtime(&self) -> AsyncRuntimeKind {
+        AsyncRuntimeKind::Tokio
+    }
+
+    fn probe(&self, request: &ProfileRequest) -> crate::backends::async_runtime::AsyncProbeResult {
+        crate::backends::async_runtime::probe_tokio_console(request)
+    }
+
+    fn probe_cargo(
+        &self,
+        query: &crate::backends::async_runtime::CargoPrereqQuery<'_>,
+    ) -> Option<crate::backends::async_runtime::AsyncCargoProbe> {
+        let report =
+            crate::backends::async_runtime::inspect_tokio_console_prereqs_for_query(query)?;
+        Some(crate::backends::async_runtime::AsyncCargoProbe {
+            ready: report.ready_for_auto(),
+            detected: report.has_console_subscriber,
+            remediation: report.remediation(),
+        })
+    }
+
+    fn collect(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
+        self.profile(request)
+    }
+}
+
 impl TokioConsoleBackend {
     #[must_use]
     pub fn new() -> Self {
@@ -1642,10 +1673,25 @@ impl ConsoleAggregator {
             total_tasks_observed: 0,
             active_tasks: 0,
             completed_tasks: 0,
-            tasks: self.tasks.into_values().collect(),
+            tasks: self
+                .tasks
+                .into_values()
+                .map(|mut task| {
+                    if task.wakes == 0
+                        && task.fields.get("kind").map(String::as_str) == Some("block_on")
+                    {
+                        task.unreliable_scheduled_reason = Some(
+                            "Tokio block_on root task emits no tokio::task::waker events (ParkThread waker), so console-subscriber charges inter-poll idle time to scheduled_ns"
+                                .to_owned(),
+                        );
+                    }
+                    task
+                })
+                .collect(),
             resources: self.resources.into_values().collect(),
             warnings: Vec::new(),
             diagnostics: Vec::new(),
+            extra: BTreeMap::new(),
         };
         summary.finalize();
         summary
