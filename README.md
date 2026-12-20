@@ -536,6 +536,39 @@ hotlap plumbing flamegraph --xctrace-pid 1234 profile.raw.xctrace.xml -o mac.svg
 For a launched `xctrace` capture, the recorded PID is saved in
 `xctrace-target.pid`.
 
+## Performance
+
+Hot Lap folds Linux `perf.data` directly on one thread. It scans records in
+4 MiB windows with overlap and resolves ELF symbols and DWARF inline frames
+in Rust by default. It skips the intermediate text stream and runs neither
+`perf script` nor `inferno-collapse-perf`. The scanner avoids loading the
+whole recording, but memory use also depends on symbols and distinct stacks.
+
+The benchmarks used earlier release builds and saved recordings. The baseline
+for text export was `perf script` alone. For folding it was
+`perf script | inferno-collapse-perf`. The SVG rows include rendering on
+both sides. Speedup is baseline wall time divided by Hot Lap wall time.
+
+| Input (bytes) | Work and inline mode | Hot Lap | Baseline | Speedup | Hot Lap peak RSS (KiB) | Baseline peak RSS (KiB) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 390,376,668 | Text export, default | 6.080 s | 12.821 s | 2.11× | — | — |
+| 390,376,668 | Fold, default | 2.627 s | 14.855 s | 5.65× | — | — |
+| 390,376,668 | Fold + SVG, inline | 1.29 s | 14.95 s | 11.59× | 88,680 | 406,056 |
+| 390,376,668 | Fold + SVG, no inline | 3.20 s | 35.59 s | 11.12× | 87,488 | 404,068 |
+| 121,632,129,204 | Fold, default | 1,029.651 s | 6,085.565 s | 5.91× | 71,192 | 4,463,924 |
+
+Default means no inline flag was passed. The smaller recording relied
+heavily on symbol fallbacks. The first two rows show medians of ten warm-cache
+runs each, with no RSS data. The SVG rows show medians of three alternating
+pairs per mode on a later build with warm caches. Inline throughput including
+rendering was 302.6 MB/s. Under load, no-inline times varied widely
+(1.36–3.25 s for Hot Lap and 14.84–45.95 s for the baseline).
+
+The larger recording exceeded RAM. Each path ran once without warmup.
+Peak RSS is the largest individual child peak, with medians for the SVG
+runs. Pipeline peaks are not summed. Folded output matched byte for byte
+on these recordings. Timings exclude capture and depend on the workload.
+
 ## Command reference
 
 `hotlap profile` defaults to CPU sampling. The `--kind` form and the
