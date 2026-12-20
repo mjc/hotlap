@@ -169,6 +169,82 @@ fn collects_tool_versions_for_inferno_without_fake_version() {
 }
 
 #[test]
+fn collect_tool_versions_does_not_reprobe_when_runner_already_probed_on_resolve() {
+    struct ProbingResolverRunner;
+    impl CommandRunner for ProbingResolverRunner {
+        fn run(&self, command: &CommandSpec) -> std::io::Result<CommandOutput> {
+            panic!(
+                "already-probed tool must not be spawned a second time: {} {:?}",
+                command.program, command.args
+            );
+        }
+
+        fn probes_on_resolve(&self) -> bool {
+            true
+        }
+
+        fn resolve_tool(&self, tool: &ToolSpec) -> std::io::Result<hotlap::tools::ResolvedTool> {
+            Ok(hotlap::tools::ResolvedTool {
+                name: tool.name.to_string(),
+                path: format!("/resolved/{}", tool.name),
+                source: ToolSource::Path,
+                version: None,
+                launch_program: format!("/resolved/{}", tool.name),
+                launch_args: Vec::new(),
+            })
+        }
+    }
+
+    let tools = [
+        tool_spec_named("inferno-flamegraph").unwrap(),
+        tool_spec_named("inferno-collapse-perf").unwrap(),
+        tool_spec_named("leaks").unwrap(),
+        tool_spec_named("malloc_history").unwrap(),
+    ];
+    let versions = collect_tool_versions(&ProbingResolverRunner, &tools);
+    assert_eq!(versions.len(), 4);
+    for (tool, version) in tools.iter().zip(&versions) {
+        assert_eq!(version.name, tool.name);
+        assert_eq!(
+            version.path.as_deref(),
+            Some(format!("/resolved/{}", tool.name).as_str())
+        );
+        assert_eq!(version.version, None);
+        assert_eq!(version.error, None);
+    }
+}
+
+#[test]
+fn collect_tool_versions_reports_actual_probe_flag_on_failure() {
+    struct FailingProbeRunner;
+    impl CommandRunner for FailingProbeRunner {
+        fn run(&self, _command: &CommandSpec) -> std::io::Result<CommandOutput> {
+            Ok(CommandOutput {
+                status_code: Some(2),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    let cases = [
+        (hotlap::tools::XCTRACE, "version"),
+        (hotlap::tools::INFERNO_FLAMEGRAPH, "--help"),
+        (hotlap::tools::LEAKS, "-help"),
+        (hotlap::tools::PERF, "--version"),
+    ];
+    for (tool, expected_flag) in cases {
+        let versions = collect_tool_versions(&FailingProbeRunner, &[tool]);
+        assert_eq!(
+            versions[0].error.as_deref(),
+            Some(format!("{expected_flag} exited with Some(2)").as_str()),
+            "tool={}",
+            tool.name
+        );
+    }
+}
+
+#[test]
 fn resolver_prefers_supported_path_tools() {
     let root = tempfile::tempdir().expect("tempdir");
     let bin = root.path().join("bin");

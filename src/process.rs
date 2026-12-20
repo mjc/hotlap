@@ -303,6 +303,11 @@ pub trait CommandRunner {
     fn resolve_tool(&self, tool: &ToolSpec) -> std::io::Result<ResolvedTool> {
         Ok(ResolvedTool::bare(tool))
     }
+
+    /// Reports whether [`Self::resolve_tool`] already probes the resolved binary.
+    fn probes_on_resolve(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -365,7 +370,7 @@ impl CommandRunner for RealCommandRunner {
             let _finalization =
                 (command.purpose == CommandPurpose::Finalization).then(FinalizationScope::enter);
             check_cancellation(command)?;
-            run_process_with_stop(command, Some(on_stop))
+            run_process_with_stop(&self.resolved_command(command)?, Some(on_stop))
         }
         #[cfg(not(unix))]
         {
@@ -388,6 +393,10 @@ impl CommandRunner for RealCommandRunner {
             .lock()
             .map_err(|_| std::io::Error::other("tool resolver lock poisoned"))?
             .resolve(tool)
+    }
+
+    fn probes_on_resolve(&self) -> bool {
+        true
     }
 }
 
@@ -531,28 +540,38 @@ fn configure_inherited_files(
     for inherited in &command.inherited_files {
         // Allocate before fork, above stdio and without choosing a fixed FD
         // that might collide with Rust's exec-error pipe. Parent FDs stay CLOEXEC.
+        // SAFETY: `inherited.file` owns a live descriptor; `F_DUPFD_CLOEXEC`
+        // returns a fresh descriptor >= 3 without retaining the source fd.
         let fd = unsafe { libc::fcntl(inherited.file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
+        // SAFETY: `F_DUPFD_CLOEXEC` succeeded (`fd >= 0`) and returned a new,
+        // unowned file descriptor.
         let file = unsafe { OwnedFd::from_raw_fd(fd) };
         child.env(&inherited.name, fd.to_string());
         files.push(file);
     }
     if !files.is_empty() {
         let descriptors = files.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>();
-        // The child only calls async-signal-safe fcntl; allocations and
-        // environment construction are complete before fork.
-        unsafe {
-            child.pre_exec(move || {
-                for fd in &descriptors {
-                    let flags = libc::fcntl(*fd, libc::F_GETFD);
-                    if flags < 0 || libc::fcntl(*fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
+        let clear_cloexec = move || {
+            for &fd in &descriptors {
+                // SAFETY: `fd` is an open duplicated descriptor inherited across fork.
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                if flags < 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
-                Ok(())
-            });
+                // SAFETY: `fd` remains open and `F_SETFD` is async-signal-safe.
+                if unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        };
+        // SAFETY: `clear_cloexec` performs no allocation or locking after fork;
+        // it only iterates a pre-allocated slice and calls async-signal-safe `fcntl`.
+        unsafe {
+            child.pre_exec(clear_cloexec);
         }
     }
     Ok(files)
@@ -616,6 +635,7 @@ impl OwnedProcess {
         // SAFETY: Successful waitid initialized info; si_pid is zero when
         // WNOHANG found no state change. WNOWAIT preserves leader identity.
         let info = unsafe { info.assume_init() };
+        // SAFETY: `info` was initialized by `waitid` above (and zeroed beforehand).
         if unsafe { info.si_pid() } == 0 {
             return Ok(ChildState::Running);
         }
@@ -643,11 +663,12 @@ impl OwnedProcess {
                 // SAFETY: Successful waitid initialized stop_info.
                 break unsafe { stop_info.assume_init() };
             };
+            // SAFETY: `consumed` was initialized by `waitid` above (and zeroed beforehand).
             if unsafe { consumed.si_pid() } == 0 {
                 return Ok(ChildState::Running);
             }
             #[cfg(target_os = "macos")]
-            wait_until_stopped_threads_settled(self.child.id());
+            let _ = wait_until_stopped_threads_settled(self.child.id());
             // SAFETY: si_pid != 0 means waitid populated si_status.
             return Ok(ChildState::Stopped(unsafe { consumed.si_status() }));
         }
@@ -661,7 +682,31 @@ impl OwnedProcess {
 }
 
 #[cfg(target_os = "macos")]
-fn wait_until_stopped_threads_settled(pid: u32) {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StopSettleOutcome {
+    Settled,
+    NotStoppedOrExited,
+    TimedOut,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ThreadSettlePoll {
+    Settled,
+    NotStoppedOrExited,
+    Retry,
+}
+
+#[cfg(target_os = "macos")]
+fn wait_until_stopped_threads_settled(pid: u32) -> StopSettleOutcome {
+    wait_until_stopped_threads_settled_with_timeout(pid, std::time::Duration::from_millis(50))
+}
+
+#[cfg(target_os = "macos")]
+fn wait_until_stopped_threads_settled_with_timeout(
+    pid: u32,
+    timeout: std::time::Duration,
+) -> StopSettleOutcome {
     use std::time::{Duration, Instant};
 
     // On XNU, stop() marks p_stat = SSTOP and wakes the waiting parent before
@@ -670,108 +715,190 @@ fn wait_until_stopped_threads_settled(pid: u32) {
     // task_resume_internal() is still a no-op, leaving the task permanently
     // suspended when stop() finishes. Wait until XNU reports no runnable or
     // uninterruptible threads in the stopped child.
-    const PROC_PIDLISTTHREADS: libc::c_int = 6;
-    const SSTOP: u32 = 4;
-    const TH_STATE_RUNNING: i32 = 1;
-    const TH_STATE_UNINTERRUPTIBLE: i32 = 4;
-
     let Ok(pid) = i32::try_from(pid) else {
-        return;
+        return StopSettleOutcome::NotStoppedOrExited;
     };
-    let deadline = Instant::now() + Duration::from_millis(50);
+    let deadline = Instant::now() + timeout;
     let mut tids = Vec::new();
     loop {
-        let mut bsd = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-        let bsd_size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
-        // SAFETY: bsd is writable for bsd_size bytes and pid is an owned child.
-        let bsd_bytes = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                bsd.as_mut_ptr().cast(),
-                bsd_size,
-            )
-        };
-        if bsd_bytes < bsd_size {
-            return;
+        match poll_stopped_threads_settled(pid, &mut tids, deadline) {
+            ThreadSettlePoll::Settled => return StopSettleOutcome::Settled,
+            ThreadSettlePoll::NotStoppedOrExited => return StopSettleOutcome::NotStoppedOrExited,
+            ThreadSettlePoll::Retry => {}
         }
-        // SAFETY: proc_pidinfo wrote a full proc_bsdinfo struct.
-        let bsd = unsafe { bsd.assume_init() };
-        if bsd.pbi_status != SSTOP {
-            return;
-        }
-
-        let mut task = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
-        let task_size = i32::try_from(std::mem::size_of::<libc::proc_taskinfo>()).unwrap_or(0);
-        // SAFETY: task is writable for task_size bytes and pid is an owned child.
-        let task_bytes = unsafe {
-            libc::proc_pidinfo(
-                pid,
-                libc::PROC_PIDTASKINFO,
-                0,
-                task.as_mut_ptr().cast(),
-                task_size,
-            )
-        };
-        if task_bytes < task_size {
-            return;
-        }
-        // SAFETY: proc_pidinfo wrote a full proc_taskinfo struct.
-        let task = unsafe { task.assume_init() };
-
-        let mut settled = task.pti_numrunning == 0;
-        if settled && task.pti_threadnum > 0 {
-            let thread_count = usize::try_from(task.pti_threadnum).unwrap_or(0);
-            tids.resize(thread_count.saturating_add(4), 0_u64);
-            let list_size =
-                i32::try_from(tids.len().saturating_mul(std::mem::size_of::<u64>())).unwrap_or(0);
-            // SAFETY: tids buffer is writable for list_size bytes.
-            let list_bytes = unsafe {
-                libc::proc_pidinfo(
-                    pid,
-                    PROC_PIDLISTTHREADS,
-                    0,
-                    tids.as_mut_ptr().cast(),
-                    list_size,
-                )
-            };
-            if list_bytes > 0 {
-                let count = usize::try_from(list_bytes).unwrap_or(0) / std::mem::size_of::<u64>();
-                let thread_size =
-                    i32::try_from(std::mem::size_of::<libc::proc_threadinfo>()).unwrap_or(0);
-                for &tid in &tids[..count] {
-                    let mut info = std::mem::MaybeUninit::<libc::proc_threadinfo>::zeroed();
-                    // SAFETY: info is writable for thread_size bytes.
-                    let bytes = unsafe {
-                        libc::proc_pidinfo(
-                            pid,
-                            libc::PROC_PIDTHREADINFO,
-                            tid,
-                            info.as_mut_ptr().cast(),
-                            thread_size,
-                        )
-                    };
-                    if bytes >= thread_size {
-                        // SAFETY: proc_pidinfo wrote a full proc_threadinfo struct.
-                        let info = unsafe { info.assume_init() };
-                        if matches!(
-                            info.pth_run_state,
-                            TH_STATE_RUNNING | TH_STATE_UNINTERRUPTIBLE
-                        ) {
-                            settled = false;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        if settled || Instant::now() >= deadline {
-            return;
+        if Instant::now() >= deadline {
+            return StopSettleOutcome::TimedOut;
         }
         std::thread::sleep(Duration::from_micros(100));
     }
+}
+
+#[cfg(target_os = "macos")]
+fn poll_stopped_threads_settled(
+    pid: i32,
+    tids: &mut Vec<u64>,
+    deadline: std::time::Instant,
+) -> ThreadSettlePoll {
+    const SSTOP: u32 = 4;
+
+    let Ok(bsd_size) = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
+        return ThreadSettlePoll::Retry;
+    };
+    let Ok(task_size) = i32::try_from(std::mem::size_of::<libc::proc_taskinfo>()) else {
+        return ThreadSettlePoll::Retry;
+    };
+
+    let mut bsd = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    // SAFETY: `bsd` is writable for `bsd_size` bytes and `pid` is an owned child.
+    let bsd_bytes = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            bsd.as_mut_ptr().cast(),
+            bsd_size,
+        )
+    };
+    if bsd_bytes <= 0 {
+        return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            ThreadSettlePoll::NotStoppedOrExited
+        } else {
+            ThreadSettlePoll::Retry
+        };
+    }
+    if bsd_bytes != bsd_size {
+        return ThreadSettlePoll::Retry;
+    }
+    // SAFETY: `proc_pidinfo` returned `bsd_size` (exact `size_of::<libc::proc_bsdinfo>()`),
+    // writing the entire struct into the zero-initialized buffer.
+    let bsd = unsafe { bsd.assume_init() };
+    if bsd.pbi_status != SSTOP {
+        return ThreadSettlePoll::NotStoppedOrExited;
+    }
+
+    let mut task = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    // SAFETY: `task` is writable for `task_size` bytes and `pid` is an owned child.
+    let task_bytes = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTASKINFO,
+            0,
+            task.as_mut_ptr().cast(),
+            task_size,
+        )
+    };
+    if task_bytes <= 0 {
+        return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            ThreadSettlePoll::NotStoppedOrExited
+        } else {
+            ThreadSettlePoll::Retry
+        };
+    }
+    if task_bytes != task_size {
+        return ThreadSettlePoll::Retry;
+    }
+    // SAFETY: `proc_pidinfo` returned `task_size` (exact `size_of::<libc::proc_taskinfo>()`),
+    // writing the entire struct into the zero-initialized buffer.
+    let task = unsafe { task.assume_init() };
+    if task.pti_numrunning != 0 || task.pti_threadnum < 0 {
+        return ThreadSettlePoll::Retry;
+    }
+    if task.pti_threadnum == 0 {
+        return ThreadSettlePoll::Settled;
+    }
+    poll_thread_list_settled(pid, task.pti_threadnum, tids, deadline)
+}
+
+#[cfg(target_os = "macos")]
+fn poll_thread_list_settled(
+    pid: i32,
+    thread_num: i32,
+    tids: &mut Vec<u64>,
+    deadline: std::time::Instant,
+) -> ThreadSettlePoll {
+    const PROC_PIDLISTTHREADS: libc::c_int = 6;
+    const TH_STATE_RUNNING: i32 = 1;
+    const TH_STATE_UNINTERRUPTIBLE: i32 = 4;
+
+    let Ok(thread_size) = i32::try_from(std::mem::size_of::<libc::proc_threadinfo>()) else {
+        return ThreadSettlePoll::Retry;
+    };
+    let Some(mut capacity) = usize::try_from(thread_num)
+        .ok()
+        .and_then(|count| count.checked_add(4))
+    else {
+        return ThreadSettlePoll::Retry;
+    };
+    let mut listed_count = None;
+    while let Some(list_size) = capacity
+        .checked_mul(std::mem::size_of::<u64>())
+        .and_then(|bytes| i32::try_from(bytes).ok())
+    {
+        tids.resize(capacity, 0_u64);
+        // SAFETY: `tids` is uniquely borrowed and writable for `list_size` bytes.
+        let list_bytes = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                PROC_PIDLISTTHREADS,
+                0,
+                tids.as_mut_ptr().cast(),
+                list_size,
+            )
+        };
+        if list_bytes <= 0 {
+            return if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                ThreadSettlePoll::NotStoppedOrExited
+            } else {
+                ThreadSettlePoll::Retry
+            };
+        }
+        if list_bytes >= list_size {
+            // Buffer filled; the returned list may be truncated. Grow and retry
+            // within the overall deadline.
+            if std::time::Instant::now() >= deadline {
+                return ThreadSettlePoll::Retry;
+            }
+            let Some(next_capacity) = capacity.checked_mul(2) else {
+                return ThreadSettlePoll::Retry;
+            };
+            capacity = next_capacity;
+            continue;
+        }
+        if let Ok(bytes_usize) = usize::try_from(list_bytes) {
+            listed_count = Some(bytes_usize / std::mem::size_of::<u64>());
+        }
+        break;
+    }
+    let Some(count) = listed_count else {
+        return ThreadSettlePoll::Retry;
+    };
+    for &tid in &tids[..count] {
+        let mut info = std::mem::MaybeUninit::<libc::proc_threadinfo>::zeroed();
+        // SAFETY: `info` is writable for `thread_size` bytes and `pid` is an owned child.
+        let bytes = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTHREADINFO,
+                tid,
+                info.as_mut_ptr().cast(),
+                thread_size,
+            )
+        };
+        if bytes != thread_size {
+            // Short read, vanished thread, or transient error: recheck from top.
+            return ThreadSettlePoll::Retry;
+        }
+        // SAFETY: `proc_pidinfo` returned `thread_size` (exact `size_of::<libc::proc_threadinfo>()`),
+        // writing the entire struct into the zero-initialized buffer.
+        let info = unsafe { info.assume_init() };
+        if matches!(
+            info.pth_run_state,
+            TH_STATE_RUNNING | TH_STATE_UNINTERRUPTIBLE
+        ) {
+            return ThreadSettlePoll::Retry;
+        }
+    }
+    ThreadSettlePoll::Settled
 }
 
 #[cfg(unix)]
@@ -787,9 +914,13 @@ impl Drop for OwnedProcess {
 #[cfg(unix)]
 fn nonblocking(pipe: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
     let fd = pipe.as_raw_fd();
-    // SAFETY: fd belongs to a live owned pipe; fcntl does not retain it.
+    // SAFETY: `fd` belongs to a live owned pipe; `F_GETFL` does not retain it.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` remains owned by the caller; setting `O_NONBLOCK` preserves other flags.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
@@ -928,6 +1059,8 @@ fn run_owned_process(
     };
     if terminal.is_some() {
         // A child that read stdin before handoff may have received SIGTTIN.
+        #[cfg(target_os = "macos")]
+        let _ = wait_until_stopped_threads_settled(owned.child.id());
         owned.signal(libc::SIGCONT);
     }
     let mut io = ChildIo::from_child(&mut owned.child)?;
@@ -946,6 +1079,8 @@ fn run_owned_process(
             && !forwarded
             && (!finalizing_after_cancellation || scope.repeated())
         {
+            #[cfg(target_os = "macos")]
+            let _ = wait_until_stopped_threads_settled(owned.child.id());
             owned.signal(signal);
             owned.signal(libc::SIGCONT);
             forwarded = true;
@@ -1145,22 +1280,32 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0);
-        // SAFETY: The hook uses only async-signal-safe operations on local data.
+        let reset_sigint = || {
+            // SAFETY: Restoring `SIG_DFL` is async-signal-safe and affects only this forked child.
+            if unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) } == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+            // SAFETY: `mask` is valid writable storage for `sigemptyset`.
+            if unsafe { libc::sigemptyset(mask.as_mut_ptr()) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `mask` was initialized by `sigemptyset` and `SIGINT` is a valid signal.
+            if unsafe { libc::sigaddset(mask.as_mut_ptr(), libc::SIGINT) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `mask` is initialized; `sigprocmask` is async-signal-safe in the child.
+            if unsafe { libc::sigprocmask(libc::SIG_UNBLOCK, mask.as_ptr(), std::ptr::null_mut()) }
+                < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        // SAFETY: `reset_sigint` uses only async-signal-safe operations on stack data.
         // Nextest may ignore or block SIGINT; the recorder must be able to trap it.
         unsafe {
-            command.pre_exec(|| {
-                if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
-                if libc::sigemptyset(mask.as_mut_ptr()) < 0
-                    || libc::sigaddset(mask.as_mut_ptr(), libc::SIGINT) < 0
-                    || libc::sigprocmask(libc::SIG_UNBLOCK, mask.as_ptr(), std::ptr::null_mut()) < 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            command.pre_exec(reset_sigint);
         }
         let child = command.spawn().unwrap();
         let group = i32::try_from(child.id()).unwrap();
@@ -1187,6 +1332,42 @@ mod tests {
             targets,
             [-group],
             "one cancellation reached the leader twice"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wait_until_stopped_threads_settled_distinguishes_running_stopped_and_exited() {
+        use super::{StopSettleOutcome, wait_until_stopped_threads_settled};
+
+        let mut child = Command::new("sh")
+            .args(["-c", "kill -STOP $$; exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut status = 0;
+        let raw_pid = i32::try_from(pid).unwrap();
+        // SAFETY: `raw_pid` is an owned child and `status` is valid writable storage.
+        let waited = unsafe { libc::waitpid(raw_pid, &raw mut status, libc::WUNTRACED) };
+        assert_eq!(waited, raw_pid);
+        assert!(libc::WIFSTOPPED(status));
+
+        assert_eq!(
+            wait_until_stopped_threads_settled(pid),
+            StopSettleOutcome::Settled
+        );
+
+        // SAFETY: `raw_pid` is still owned and unreaped.
+        let cont = unsafe { libc::kill(raw_pid, libc::SIGCONT) };
+        assert_eq!(cont, 0);
+        let exit = child.wait().unwrap();
+        assert!(exit.success());
+        assert_eq!(
+            wait_until_stopped_threads_settled(pid),
+            StopSettleOutcome::NotStoppedOrExited
         );
     }
 }

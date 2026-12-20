@@ -1,15 +1,29 @@
 use std::cell::RefCell;
+use std::fs::File;
 use std::io;
 use std::marker::PhantomData;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 #[derive(Default)]
-struct State {
+struct Counters {
     first: AtomicI32,
     signals: AtomicUsize,
+}
+
+struct State {
+    counters: Arc<Counters>,
+    handlers: Vec<signal_hook::SigId>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        for handler in self.handlers.drain(..) {
+            signal_hook::low_level::unregister(handler);
+        }
+    }
 }
 
 thread_local! {
@@ -20,7 +34,6 @@ thread_local! {
 /// Nested scopes on the calling thread share the first cancellation cause.
 pub struct CancellationScope {
     state: Arc<State>,
-    handlers: Vec<signal_hook::SigId>,
     thread: PhantomData<Rc<()>>,
 }
 
@@ -33,37 +46,42 @@ impl CancellationScope {
         if let Some(state) = CURRENT.with(|current| current.borrow().upgrade()) {
             return Ok(Self {
                 state,
-                handlers: Vec::new(),
                 thread: PhantomData,
             });
         }
-        let mut scope = Self {
-            state: Arc::new(State::default()),
+        let mut state = State {
+            counters: Arc::new(Counters::default()),
             handlers: Vec::new(),
-            thread: PhantomData,
         };
         for signal in [libc::SIGINT, libc::SIGTERM] {
-            let state = Arc::clone(&scope.state);
+            let counters = Arc::clone(&state.counters);
             // SAFETY: Only lock-free atomic operations run in the handler.
-            // The scope unregisters both handlers on all exit paths.
+            // `State::drop` unregisters installed handlers on partial failure
+            // and when the last `CancellationScope` sharing `state` drops.
             let handler = unsafe {
                 signal_hook::low_level::register(signal, move || {
-                    let _ =
-                        state
-                            .first
-                            .compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
-                    state.signals.fetch_add(1, Ordering::SeqCst);
+                    let _ = counters.first.compare_exchange(
+                        0,
+                        signal,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                    counters.signals.fetch_add(1, Ordering::SeqCst);
                 })
             }?;
-            scope.handlers.push(handler);
+            state.handlers.push(handler);
         }
-        CURRENT.with(|current| *current.borrow_mut() = Arc::downgrade(&scope.state));
-        Ok(scope)
+        let state = Arc::new(state);
+        CURRENT.with(|current| *current.borrow_mut() = Arc::downgrade(&state));
+        Ok(Self {
+            state,
+            thread: PhantomData,
+        })
     }
 
     #[must_use]
     pub fn signal(&self) -> Option<i32> {
-        match self.state.first.load(Ordering::SeqCst) {
+        match self.state.counters.first.load(Ordering::SeqCst) {
             0 => None,
             signal => Some(signal),
         }
@@ -76,22 +94,14 @@ impl CancellationScope {
     }
 
     pub(super) fn repeated(&self) -> bool {
-        self.state.signals.load(Ordering::SeqCst) > 1
-    }
-}
-
-impl Drop for CancellationScope {
-    fn drop(&mut self) {
-        for handler in self.handlers.drain(..) {
-            signal_hook::low_level::unregister(handler);
-        }
+        self.state.counters.signals.load(Ordering::SeqCst) > 1
     }
 }
 
 pub(super) fn signal() -> Option<i32> {
     CURRENT.with(|current| {
         current.borrow().upgrade().and_then(|state| {
-            let signal = state.first.load(Ordering::SeqCst);
+            let signal = state.counters.first.load(Ordering::SeqCst);
             (signal != 0).then_some(signal)
         })
     })
@@ -102,18 +112,8 @@ pub(super) fn repeated() -> bool {
         current
             .borrow()
             .upgrade()
-            .is_some_and(|state| state.signals.load(Ordering::SeqCst) > 1)
+            .is_some_and(|state| state.counters.signals.load(Ordering::SeqCst) > 1)
     })
-}
-
-fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
-    // SAFETY: fcntl validates the source descriptor and returns a new owner.
-    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if copy < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: Successful F_DUPFD_CLOEXEC returned a new, unowned descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(copy) })
 }
 
 struct SignalMask(libc::sigset_t);
@@ -122,17 +122,21 @@ impl SignalMask {
     fn block_ttou() -> io::Result<Self> {
         let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
         let mut previous = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
-        // SAFETY: Both masks are writable, and sigemptyset initializes mask
-        // before it is used by sigaddset and pthread_sigmask.
-        let result = unsafe {
-            libc::sigemptyset(mask.as_mut_ptr());
-            libc::sigaddset(mask.as_mut_ptr(), libc::SIGTTOU);
-            libc::pthread_sigmask(libc::SIG_BLOCK, mask.as_ptr(), previous.as_mut_ptr())
-        };
+        // SAFETY: `mask` is valid writable storage for `sigemptyset` to initialize.
+        if unsafe { libc::sigemptyset(mask.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `mask` was initialized by `sigemptyset` and `SIGTTOU` is a valid signal.
+        if unsafe { libc::sigaddset(mask.as_mut_ptr(), libc::SIGTTOU) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `mask` is initialized and `previous` is valid writable storage.
+        let result =
+            unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, mask.as_ptr(), previous.as_mut_ptr()) };
         if result != 0 {
             return Err(io::Error::from_raw_os_error(result));
         }
-        // SAFETY: Successful pthread_sigmask initialized the previous mask.
+        // SAFETY: Successful `pthread_sigmask` initialized `previous`.
         Ok(Self(unsafe { previous.assume_init() }))
     }
 }
@@ -156,29 +160,32 @@ pub(super) struct TerminalForeground {
 
 impl TerminalForeground {
     pub(super) fn handoff(child: i32) -> io::Result<Option<Self>> {
-        // SAFETY: These queries retain no pointers and validate fd 0.
+        // SAFETY: `getpgrp` takes no arguments and cannot fail.
         let original = unsafe { libc::getpgrp() };
+        // SAFETY: `tcgetpgrp` validates fd 0 and retains no pointers.
         if unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) } != original {
             return Ok(None);
         }
-        let terminal = duplicate(libc::STDIN_FILENO)?;
+        let terminal = io::stdin().as_fd().try_clone_to_owned()?;
         let _mask = SignalMask::block_ttou()?;
         // Recheck after blocking SIGTTOU: never take another group's terminal.
-        // SAFETY: terminal owns a live descriptor throughout these operations.
+        // SAFETY: `terminal` owns a live descriptor throughout these operations.
         if unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) } != original {
             return Ok(None);
         }
         let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
-        // SAFETY: terminal is owned and modes is writable for tcgetattr.
+        // SAFETY: `terminal` is owned and `modes` is writable for `tcgetattr`.
         if unsafe { libc::tcgetattr(terminal.as_raw_fd(), modes.as_mut_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: Successful tcgetattr initialized the saved terminal modes.
+        // SAFETY: Successful `tcgetattr` initialized the saved terminal modes.
         let modes = unsafe { modes.assume_init() };
-        // SAFETY: Recheck ownership immediately before handing off the PTY.
+        // SAFETY: `terminal` is owned; recheck ownership immediately before handoff.
         if unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) } != original {
             return Ok(None);
         }
+        // SAFETY: `terminal` is owned, SIGTTOU is blocked, and `child` is a valid
+        // process group pinned by the unreaped child.
         if unsafe { libc::tcsetpgrp(terminal.as_raw_fd(), child) } < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -211,12 +218,15 @@ impl TerminalForeground {
             {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: Recheck after restoring modes so another owner keeps
-            // foreground if it acquired the terminal during that operation.
-            if unsafe { libc::tcgetpgrp(self.terminal.as_raw_fd()) } == self.child
-                && unsafe { libc::tcsetpgrp(self.terminal.as_raw_fd(), self.original) } < 0
-            {
-                return Err(io::Error::last_os_error());
+            // SAFETY: `self.terminal` is owned; recheck foreground ownership after
+            // restoring modes so another owner keeps foreground if it acquired it.
+            let foreground = unsafe { libc::tcgetpgrp(self.terminal.as_raw_fd()) };
+            if foreground == self.child {
+                // SAFETY: `self.terminal` is owned, SIGTTOU is blocked, and
+                // `self.original` is this process's own process group.
+                if unsafe { libc::tcsetpgrp(self.terminal.as_raw_fd(), self.original) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
         }
         self.active = false;
@@ -232,12 +242,12 @@ impl Drop for TerminalForeground {
 
 /// Cancellation-aware output for the executable's owned stdout/stderr fds.
 /// Arbitrary user-provided `Write` implementations cannot promise this bound.
-pub struct CliWriter(OwnedFd);
+pub struct CliWriter(File);
 
 impl CliWriter {
     #[must_use]
     pub fn new(fd: OwnedFd) -> Self {
-        Self(fd)
+        Self(File::from(fd))
     }
 
     /// Duplicates stdout without changing its file-status flags.
@@ -245,7 +255,7 @@ impl CliWriter {
     /// # Errors
     /// Returns an error if the descriptor cannot be duplicated.
     pub fn stdout() -> io::Result<Self> {
-        duplicate(libc::STDOUT_FILENO).map(Self)
+        io::stdout().as_fd().try_clone_to_owned().map(Self::new)
     }
 
     /// Duplicates stderr without changing its file-status flags.
@@ -253,32 +263,34 @@ impl CliWriter {
     /// # Errors
     /// Returns an error if the descriptor cannot be duplicated.
     pub fn stderr() -> io::Result<Self> {
-        duplicate(libc::STDERR_FILENO).map(Self)
+        io::stderr().as_fd().try_clone_to_owned().map(Self::new)
     }
 }
 
-struct FileFlags {
-    fd: RawFd,
+struct FileFlags<'a> {
+    fd: BorrowedFd<'a>,
     previous: i32,
 }
 
-impl FileFlags {
-    fn nonblocking(fd: RawFd) -> io::Result<Self> {
-        // SAFETY: The caller retains the fd owner until this guard is dropped.
-        let previous = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if previous < 0
-            || unsafe { libc::fcntl(fd, libc::F_SETFL, previous | libc::O_NONBLOCK) } < 0
-        {
+impl<'a> FileFlags<'a> {
+    fn nonblocking(fd: BorrowedFd<'a>) -> io::Result<Self> {
+        // SAFETY: `fd` is a valid borrowed descriptor for `'a`.
+        let previous = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if previous < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` remains valid; setting `O_NONBLOCK` preserves other flags.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, previous | libc::O_NONBLOCK) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(Self { fd, previous })
     }
 }
 
-impl Drop for FileFlags {
+impl Drop for FileFlags<'_> {
     fn drop(&mut self) {
-        // SAFETY: The enclosing write still retains the descriptor's owner.
-        unsafe { libc::fcntl(self.fd, libc::F_SETFL, self.previous) };
+        // SAFETY: `self.fd` remains borrowed and open until this guard drops.
+        unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_SETFL, self.previous) };
     }
 }
 
@@ -300,26 +312,22 @@ impl io::Write for CliWriter {
         let fd = self.0.as_raw_fd();
         // dup shares file-status flags. Change them only during a CLI write,
         // never throughout recording when workloads may inherit stdout.
-        let _flags = FileFlags::nonblocking(fd)?;
+        let _flags = FileFlags::nonblocking(self.0.as_fd())?;
+        let chunk = &bytes[..bytes.len().min(65536)];
         loop {
             check_output_cancellation()?;
-            // SAFETY: bytes remains readable, and this writer owns fd.
-            let count = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len().min(65536)) };
-            if count >= 0 {
-                return usize::try_from(count).map_err(io::Error::other);
-            }
-            let error = io::Error::last_os_error();
-            match error.kind() {
-                io::ErrorKind::Interrupted => continue,
-                io::ErrorKind::WouldBlock => {}
-                _ => return Err(error),
+            match (&self.0).write(chunk) {
+                Ok(count) => return Ok(count),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
             }
             let mut descriptor = libc::pollfd {
                 fd,
                 events: libc::POLLOUT,
                 revents: 0,
             };
-            // SAFETY: poll borrows this initialized descriptor for the call.
+            // SAFETY: `poll` borrows this initialized descriptor for the call.
             if unsafe { libc::poll(&raw mut descriptor, 1, 20) } < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() != io::ErrorKind::Interrupted {

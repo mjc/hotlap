@@ -360,16 +360,17 @@ where
             };
         }
     };
-    if let Some(version) = resolved.version.clone() {
+    if resolved.version.is_some() || runner.probes_on_resolve() {
         return ToolVersion {
             name: resolved.name,
             path: Some(resolved.path),
             source: Some(resolved.source),
-            version: Some(version),
+            version: resolved.version,
             error: None,
         };
     }
-    let output = runner.run(&tool.probe_command(&resolved.path));
+    let probe = tool.probe_command(&resolved.path);
+    let output = runner.run(&probe);
     match output {
         Ok(output) if tool.probe_succeeded(&output) => ToolVersion {
             name: tool.name.to_string(),
@@ -378,13 +379,16 @@ where
             version: tool.reported_version(&output.stdout, &output.stderr),
             error: None,
         },
-        Ok(output) => ToolVersion {
-            name: tool.name.to_string(),
-            path: Some(resolved.path),
-            source: Some(resolved.source),
-            version: None,
-            error: Some(format!("--version exited with {:?}", output.status_code)),
-        },
+        Ok(output) => {
+            let flag = probe.args.join(" ");
+            ToolVersion {
+                name: tool.name.to_string(),
+                path: Some(resolved.path),
+                source: Some(resolved.source),
+                version: None,
+                error: Some(format!("{flag} exited with {:?}", output.status_code)),
+            }
+        }
         Err(error) => ToolVersion {
             name: tool.name.to_string(),
             path: Some(resolved.path),
@@ -542,6 +546,9 @@ pub fn find_executable_on_path(name: &str, path_var: Option<&std::ffi::OsStr>) -
                 };
                 // exec uses effective credentials, including owner/group and
                 // ACL rules; any execute bit alone does not imply permission.
+                // SAFETY: `path` is a valid NUL-terminated CString that outlives
+                // the call, and `AT_FDCWD` with `X_OK | AT_EACCESS` only queries
+                // effective execute permission.
                 unsafe {
                     libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS)
                         == 0

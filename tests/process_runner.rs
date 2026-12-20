@@ -29,10 +29,9 @@ fn session_keeps_one_child_and_reaps_it_when_dropped() {
     let pid = pid.parse::<libc::pid_t>().unwrap();
     drop(session);
     // The session owns and reaps this child; no second waiter can find it.
-    assert_eq!(
-        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-        -1
-    );
+    // SAFETY: `waitpid` with `WNOHANG` and null status pointer only queries child state.
+    let rc = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    assert_eq!(rc, -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ECHILD)
@@ -164,8 +163,10 @@ fn session_cancellation_interrupts_response_and_reaps_its_child() {
     let mut session = command_session("read -r line; sleep 1");
     let sender = std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(100));
+        let pid = i32::try_from(std::process::id()).unwrap();
         // SAFETY: This test process pins its own PID throughout the send.
-        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGINT) }, 0);
+        let rc = unsafe { libc::kill(pid, libc::SIGINT) };
+        assert_eq!(rc, 0);
     });
     let error = session
         .exchange_lines(b"request\n", 2, Duration::from_secs(2))
@@ -215,6 +216,7 @@ fn inherited_file_survives_exec_without_reopening_its_deleted_path() {
     std::fs::write(&path, b"selected bytes").unwrap();
     let file = std::sync::Arc::new(std::fs::File::open(&path).unwrap());
     std::fs::remove_file(path).unwrap();
+    // SAFETY: `file` owns a live descriptor; `F_GETFD` takes no extra arguments.
     let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
     assert_ne!(flags & libc::FD_CLOEXEC, 0);
     let output = RealCommandRunner::default()
@@ -227,10 +229,9 @@ fn inherited_file_survives_exec_without_reopening_its_deleted_path() {
         .unwrap();
     assert_eq!(output.status_code, Some(0));
     assert_eq!(output.stdout, b"selected bytes\naddress protocol");
-    assert_eq!(
-        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) },
-        flags
-    );
+    // SAFETY: `file` remains live; verify its close-on-exec flag was unchanged.
+    let after = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
+    assert_eq!(after, flags);
 }
 
 #[cfg(unix)]
@@ -410,10 +411,8 @@ fn cli_owned_writer_restores_shared_descriptor_flags_after_broken_pipe() {
         std::io::ErrorKind::BrokenPipe
     );
     // SAFETY: output remains live after the failed write through its duplicate.
-    assert_eq!(
-        unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETFL) },
-        flags
-    );
+    let after = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETFL) };
+    assert_eq!(after, flags);
 }
 
 #[cfg(unix)]
@@ -483,12 +482,53 @@ fn run_with_stop_hook_kills_and_reaps_child_when_hook_fails() {
         .unwrap_err();
     assert!(error.to_string().contains("synthetic capture failure"));
     let pid = i32::try_from(stopped_pid.expect("stop hook called")).unwrap();
-    assert_eq!(
-        unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
-        -1
-    );
+    // SAFETY: `waitpid` with `WNOHANG` and null status pointer only checks if the child was reaped.
+    let rc = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    assert_eq!(rc, -1);
     assert_eq!(
         std::io::Error::last_os_error().raw_os_error(),
         Some(libc::ECHILD)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_cancellation_scope_keeps_handlers_when_outer_drops_first() {
+    use hotlap::process::CancellationScope;
+
+    let outer = CancellationScope::enter().unwrap();
+    let inner = CancellationScope::enter().unwrap();
+    drop(outer);
+    // SAFETY: `inner` still holds the shared cancellation state, so the signal
+    // handlers remain registered while `raise` targets this thread.
+    let rc = unsafe { libc::raise(libc::SIGINT) };
+    assert_eq!(rc, 0);
+    assert_eq!(inner.signal(), Some(libc::SIGINT));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancellation_resumes_and_terminates_sigstopped_child() {
+    use hotlap::process::CancellationScope;
+    use std::time::Duration;
+
+    let scope = CancellationScope::enter().unwrap();
+    let sender = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(80));
+        let pid = i32::try_from(std::process::id()).unwrap();
+        // SAFETY: This test process pins its own PID throughout the send.
+        let rc = unsafe { libc::kill(pid, libc::SIGINT) };
+        assert_eq!(rc, 0);
+    });
+    let output = RealCommandRunner::default()
+        .run(
+            &CommandSpec::new("sh")
+                .args(["-c", "kill -STOP $$; sleep 10"])
+                .interactive()
+                .capture_output(),
+        )
+        .unwrap();
+    sender.join().unwrap();
+    assert_eq!(scope.signal(), Some(libc::SIGINT));
+    assert!(output.status_code.is_some());
 }
