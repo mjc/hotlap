@@ -534,15 +534,42 @@ fn dispatch_async_profile(
         .unwrap_or(cli::AsyncBackendChoice::Auto);
     let mut fallback_reason = None;
     let mut result = match choice {
-        cli::AsyncBackendChoice::TokioConsole => run_tokio_console(request)?,
+        cli::AsyncBackendChoice::TokioConsole => {
+            if offcpu_choice.is_some() {
+                return Err(
+                    "--offcpu-method cannot be combined with --async-backend tokio-console".into(),
+                );
+            }
+            run_tokio_console(request)?
+        }
         cli::AsyncBackendChoice::OsThreads => {
             run_async_os_threads(request, offcpu_choice, runner, platform)?
         }
         cli::AsyncBackendChoice::Auto => {
+            if let Some(raw_addr) = request.tokio_console_addr.as_deref() {
+                let endpoint = backends::async_runtime::AsyncEndpoint::parse(raw_addr)?;
+                if !request.command.is_empty()
+                    && matches!(
+                        endpoint,
+                        backends::async_runtime::AsyncEndpoint::UnixSocket(_)
+                    )
+                {
+                    return Err(
+                        "Unix socket endpoints are supported for attach mode only; use http://host:port when launching a command"
+                            .into(),
+                    );
+                }
+            }
             match backends::async_runtime::probe_tokio_console(request) {
                 backends::async_runtime::AsyncProbeResult::Available { .. }
                     if cfg!(feature = "tokio-console") =>
                 {
+                    if offcpu_choice.is_some() {
+                        return Err(
+                            "--offcpu-method cannot be combined with Tokio console profiling"
+                                .into(),
+                        );
+                    }
                     run_tokio_console(request)?
                 }
                 backends::async_runtime::AsyncProbeResult::Available { .. } => {
@@ -623,6 +650,20 @@ fn validate_profile_target(
             return Err(
                 "--tokio-console-addr cannot be combined with --async-backend os-threads".into(),
             );
+        }
+        if let Some(raw_addr) = invocation.tokio_console_addr.as_deref() {
+            let endpoint = backends::async_runtime::AsyncEndpoint::parse(raw_addr)?;
+            if !invocation.command.is_empty()
+                && matches!(
+                    endpoint,
+                    backends::async_runtime::AsyncEndpoint::UnixSocket(_)
+                )
+            {
+                return Err(
+                    "Unix socket endpoints are supported for attach mode only; use http://host:port when launching a command"
+                        .into(),
+                );
+            }
         }
     }
     if invocation.async_backend == Some(cli::AsyncBackendChoice::TokioConsole)

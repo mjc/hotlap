@@ -131,6 +131,11 @@ fn async_endpoint_parses_tcp_and_unix_uris() {
     assert!(AsyncEndpoint::parse("").is_err());
     assert!(AsyncEndpoint::parse("file://relative.sock").is_err());
     assert!(AsyncEndpoint::parse("ftp://127.0.0.1:6669").is_err());
+    assert!(
+        AsyncEndpoint::parse("https://127.0.0.1:6669")
+            .unwrap_err()
+            .contains("TLS")
+    );
 }
 
 #[test]
@@ -147,11 +152,53 @@ fn detects_tokio_unstable_in_rustflags_and_encoded_rustflags() {
         None,
         Some("--cfg\x1ftokio_unstable")
     ));
+    // CARGO_ENCODED_RUSTFLAGS overrides RUSTFLAGS entirely per Cargo precedence.
+    assert!(!env_enables_tokio_unstable(
+        Some("--cfg tokio_unstable"),
+        Some("")
+    ));
+    assert!(!env_enables_tokio_unstable(
+        Some("--cfg tokio_unstable"),
+        Some("-C\x1fopt-level=2")
+    ));
     assert!(!env_enables_tokio_unstable(
         Some("--cfg tokio_stable"),
         None
     ));
     assert!(!env_enables_tokio_unstable(None, None));
+}
+
+#[test]
+fn cargo_config_rustflags_ignores_comments_and_other_targets_and_walks_ancestors() {
+    let root = tempfile::tempdir().unwrap();
+    let member = root.path().join("crates/app");
+    std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(
+        root.path().join(".cargo/config.toml"),
+        "# rustflags = [\"--cfg\", \"tokio_unstable\"]\n[target.wasm32-unknown-unknown]\nrustflags = [\"--cfg\", \"tokio_unstable\"]\n",
+    )
+    .unwrap();
+    assert!(
+        !hotlap::backends::async_runtime::config_enables_tokio_unstable_for_target(
+            &member,
+            Some("x86_64-unknown-linux-gnu"),
+        )
+    );
+    assert!(
+        hotlap::backends::async_runtime::config_enables_tokio_unstable_for_target(
+            &member,
+            Some("wasm32-unknown-unknown"),
+        )
+    );
+    std::fs::write(
+        root.path().join(".cargo/config.toml"),
+        "[build]\nrustflags = [\n  \"--cfg\",\n  \"tokio_unstable\",\n]\n",
+    )
+    .unwrap();
+    assert!(
+        hotlap::backends::async_runtime::config_enables_tokio_unstable_for_target(&member, None,)
+    );
 }
 
 #[test]
@@ -320,6 +367,28 @@ fn cli_rejects_async_flags_on_non_async_kind_and_conflicting_options() {
     let error = hotlap::run_parsed_cli_with_runner_on_platform(conflict_cli, &runner, "linux")
         .expect_err("conflicting async options must fail");
     assert!(error.to_string().contains("--tokio-console-addr"));
+
+    let uds_launch = Cli::parse_from([
+        "hotlap",
+        "async",
+        "--tokio-console-addr",
+        "file://localhost/tmp/console.sock",
+        "--",
+        "true",
+    ]);
+    let error = hotlap::run_parsed_cli_with_runner_on_platform(uds_launch, &runner, "linux")
+        .expect_err("unix socket launch must fail");
+    assert!(error.to_string().contains("attach mode only"));
+
+    let bad_uri = Cli::parse_from([
+        "hotlap",
+        "async",
+        "--tokio-console-addr",
+        "https://127.0.0.1:6669",
+    ]);
+    let error = hotlap::run_parsed_cli_with_runner_on_platform(bad_uri, &runner, "linux")
+        .expect_err("https attach must fail");
+    assert!(error.to_string().contains("TLS"));
     assert!(runner.programs().is_empty());
 }
 

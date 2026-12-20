@@ -180,9 +180,10 @@ exit successfully with `"workload_outcome": "duration_limited"` in
 For async applications, `hotlap async` defaults to `--async-backend auto`.
 When no task-level source is configured or Hot Lap was built without
 `--features tokio-console`, it falls back to the OS worker-thread recorders
-above and records `scope: "os_threads"` plus a `fallback_reason` in `run.json`.
-That fallback does not attribute waits to individual futures, tasks, or
-executor queues.
+above, records `scope: "os_threads"` in `summary.json`, and records
+`fallback_reason` plus a scope line in `run.json` `diagnostics`. That
+fallback does not attribute waits to individual futures, tasks, or executor
+queues.
 
 ```sh
 hotlap async --out hotlap-runs/workers -- ./indexer data/
@@ -231,12 +232,13 @@ RUSTFLAGS="--cfg tokio_unstable" cargo hotlap async --out hotlap-runs/tokio-carg
 
 Task-level captures record `scope: "tasks"` in `summary.json` with per-task
 polls, busy, scheduled, and idle nanoseconds, wake and self-wake counts,
-resource summaries, lint warnings, and raw update metadata in
+resource poll-op counts, lint warnings, and raw update metadata in
 `profile.raw.tokio-console.jsonl`. Do not sum task durations with OS
-worker-thread waits. Because Tokio drives `block_on` with a `ParkThread`
-waker that emits no `tokio::task::waker` events, `console-subscriber` folds
-inter-poll idle time into `block_on`'s `scheduled_ns`; Hot Lap flags that row
-and ranks it by `busy_ns`.
+worker-thread waits. Attaching reports lifetime cumulative counters for
+retained tasks. Because Tokio drives `block_on` with a `ParkThread` waker that
+emits no `tokio::task::waker` events, `console-subscriber` folds inter-poll
+idle time into `block_on`'s `scheduled_ns`; Hot Lap flags that row and ranks
+it by `busy_ns`.
 
 ## Compare a change
 

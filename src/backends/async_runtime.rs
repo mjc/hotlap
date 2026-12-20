@@ -37,8 +37,9 @@ pub enum AsyncEndpoint {
 impl AsyncEndpoint {
     /// Parses a `tokio-console` / `TOKIO_CONSOLE_BIND` endpoint URI or address.
     ///
-    /// Accepts `http://host:port`, `https://host:port`, `host:port`, or
-    /// `file://localhost/path/to.sock` / `file:///path/to.sock` / absolute Unix path.
+    /// Accepts `http://host:port`, `host:port`, or `file://localhost/path/to.sock` /
+    /// `file:///path/to.sock` / absolute Unix path. `https://` is rejected because
+    /// Hot Lap builds `tonic` without TLS support.
     ///
     /// # Errors
     ///
@@ -60,12 +61,17 @@ impl AsyncEndpoint {
         if trimmed.starts_with('/') {
             return Ok(Self::UnixSocket(PathBuf::from(trimmed)));
         }
-        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        if trimmed.starts_with("https://") {
+            return Err(format!(
+                "unsupported TLS endpoint '{trimmed}'; Hot Lap's tokio-console client does not enable TLS (use http:// or file://localhost/...)"
+            ));
+        }
+        if trimmed.starts_with("http://") {
             return Ok(Self::Tcp(trimmed.to_owned()));
         }
         if trimmed.contains("://") {
             return Err(format!(
-                "unsupported async endpoint scheme in '{trimmed}'; expected http://, https://, host:port, or file://localhost/..."
+                "unsupported async endpoint scheme in '{trimmed}'; expected http://, host:port, or file://localhost/..."
             ));
         }
         Ok(Self::Tcp(format!("http://{trimmed}")))
@@ -232,9 +238,8 @@ impl AsyncTaskSummary {
         });
         self.resources.sort_by(|left, right| {
             right
-                .busy_ns
-                .cmp(&left.busy_ns)
-                .then_with(|| right.total_ops.cmp(&left.total_ops))
+                .total_ops
+                .cmp(&left.total_ops)
                 .then_with(|| left.id.cmp(&right.id))
         });
         self.total_tasks_observed = self.tasks.len();
@@ -337,7 +342,7 @@ impl AsyncTaskSummary {
             }
         }
         if !self.resources.is_empty() {
-            out.push_str("\nTop resources by busy duration\n");
+            out.push_str("\nTop resources by observed poll ops\n");
             for resource in self.resources.iter().take(15) {
                 let label = resource
                     .concrete_type
@@ -346,8 +351,8 @@ impl AsyncTaskSummary {
                     .unwrap_or("unknown");
                 let _ = writeln!(
                     out,
-                    "resource {:>6} [{}] ops={:>6} busy={}ns  {}",
-                    resource.id, resource.kind, resource.total_ops, resource.busy_ns, label
+                    "resource {:>6} [{}] ops={:>6}  {}",
+                    resource.id, resource.kind, resource.total_ops, label
                 );
             }
         }
@@ -429,24 +434,109 @@ pub fn env_enables_tokio_unstable(
             .any(|w| w[0] == "--cfg" && w[1] == "tokio_unstable")
             || parts.contains(&"--cfg=tokio_unstable")
     };
-    encoded_rustflags.is_some_and(|flags| contains_flag(flags, '\x1f'))
-        || rustflags.is_some_and(|flags| contains_flag(flags, ' '))
+    // Match Cargo precedence: CARGO_ENCODED_RUSTFLAGS overrides RUSTFLAGS entirely.
+    if let Some(encoded) = encoded_rustflags {
+        return contains_flag(encoded, '\x1f');
+    }
+    rustflags.is_some_and(|flags| contains_flag(flags, ' '))
+}
+
+/// Walks `crate_root` and its ancestors for `.cargo/config.toml` / `.cargo/config`,
+/// ignoring comments and checking only `[build] rustflags` (and `[target.<triple>]`
+/// when `target` is given).
+#[must_use]
+pub fn config_enables_tokio_unstable(crate_root: &Path) -> bool {
+    config_enables_tokio_unstable_for_target(crate_root, None)
 }
 
 #[must_use]
-pub fn config_enables_tokio_unstable(crate_root: &Path) -> bool {
-    for candidate in [
-        crate_root.join(".cargo/config.toml"),
-        crate_root.join(".cargo/config"),
-    ] {
-        let Ok(contents) = std::fs::read_to_string(candidate) else {
-            continue;
-        };
-        if contents.contains("tokio_unstable") {
-            return true;
+pub fn config_enables_tokio_unstable_for_target(crate_root: &Path, target: Option<&str>) -> bool {
+    let active_target_section = target.map(|t| format!("[target.{t}]"));
+    for dir in crate_root.ancestors() {
+        for candidate in [dir.join(".cargo/config.toml"), dir.join(".cargo/config")] {
+            let Ok(contents) = std::fs::read_to_string(candidate) else {
+                continue;
+            };
+            if cargo_config_rustflags_contain_tokio_unstable(
+                &contents,
+                active_target_section.as_deref(),
+            ) {
+                return true;
+            }
         }
     }
     false
+}
+
+fn cargo_config_rustflags_contain_tokio_unstable(
+    contents: &str,
+    active_target_section: Option<&str>,
+) -> bool {
+    let mut section = String::new();
+    let mut in_rustflags_array = false;
+    let mut array_buf = String::new();
+    for raw_line in contents.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !in_rustflags_array && line.starts_with('[') && line.ends_with(']') {
+            line.clone_into(&mut section);
+            continue;
+        }
+        let section_matches = section == "[build]"
+            || active_target_section.is_some_and(|expected| section == expected);
+        if !section_matches {
+            continue;
+        }
+        if in_rustflags_array {
+            array_buf.push(' ');
+            array_buf.push_str(line);
+            if line.contains(']') {
+                in_rustflags_array = false;
+                if rustflags_value_enables_tokio_unstable(&array_buf) {
+                    return true;
+                }
+                array_buf.clear();
+            }
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "rustflags"
+        {
+            let value = value.trim();
+            if value.starts_with('[') && !value.contains(']') {
+                in_rustflags_array = true;
+                value.clone_into(&mut array_buf);
+            } else if rustflags_value_enables_tokio_unstable(value) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rustflags_value_enables_tokio_unstable(raw: &str) -> bool {
+    let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    let tokens: Vec<&str> = inner
+        .split([',', ' ', '\t'])
+        .map(|s| s.trim().trim_matches(['"', '\'']))
+        .filter(|s| !s.is_empty())
+        .collect();
+    tokens
+        .windows(2)
+        .any(|w| w[0] == "--cfg" && w[1] == "tokio_unstable")
+        || tokens.contains(&"--cfg=tokio_unstable")
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CargoPrereqQuery<'a> {
+    pub manifest_path: Option<&'a Path>,
+    pub package: Option<&'a str>,
+    pub features: Option<&'a str>,
+    pub no_default_features: bool,
+    pub target: Option<&'a str>,
+    pub include_dev_deps: bool,
 }
 
 /// Checks whether a Cargo target appears to depend on `tokio` and `console-subscriber`
@@ -456,23 +546,52 @@ pub fn inspect_tokio_console_prereqs_in_cargo(
     manifest_path: Option<&Path>,
     package: Option<&str>,
 ) -> Option<TokioPrereqReport> {
+    inspect_tokio_console_prereqs_for_query(&CargoPrereqQuery {
+        manifest_path,
+        package,
+        ..CargoPrereqQuery::default()
+    })
+}
+
+/// Checks Tokio console prerequisites using the selected package, features, target, and dep kinds.
+#[must_use]
+pub fn inspect_tokio_console_prereqs_for_query(
+    query: &CargoPrereqQuery<'_>,
+) -> Option<TokioPrereqReport> {
     let mut command = cargo_metadata::MetadataCommand::new();
-    if let Some(path) = manifest_path {
+    if let Some(path) = query.manifest_path {
         command.manifest_path(path);
     }
-    let metadata = command.exec().ok()?;
-    let target_pkg = metadata.packages.iter().find(|pkg| {
-        if let Some(name) = package {
-            pkg.name.as_str() == name
-        } else {
-            true
+    if query.no_default_features {
+        command.features(cargo_metadata::CargoOpt::NoDefaultFeatures);
+    }
+    if let Some(features) = query.features {
+        let parsed: Vec<String> = features
+            .split([',', ' '])
+            .filter(|f| !f.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if !parsed.is_empty() {
+            command.features(cargo_metadata::CargoOpt::SomeFeatures(parsed));
         }
-    })?;
+    }
+    if let Some(target) = query.target {
+        command.other_options(vec!["--filter-platform".to_owned(), target.to_owned()]);
+    }
+    let metadata = command.exec().ok()?;
+    let target_pkg = if let Some(name) = query.package {
+        metadata
+            .packages
+            .iter()
+            .find(|pkg| metadata.workspace_members.contains(&pkg.id) && pkg.name.as_str() == name)?
+    } else {
+        metadata.root_package()?
+    };
+
     let mut has_tokio = false;
     let mut has_console_subscriber = false;
     if let Some(resolve) = &metadata.resolve {
-        let pkg_id = &target_pkg.id;
-        let mut stack = vec![pkg_id];
+        let mut stack = vec![&target_pkg.id];
         let mut visited = std::collections::BTreeSet::new();
         while let Some(id) = stack.pop() {
             if !visited.insert(id) {
@@ -486,13 +605,26 @@ pub fn inspect_tokio_console_prereqs_in_cargo(
                 }
             }
             if let Some(node) = resolve.nodes.iter().find(|n| &n.id == id) {
-                for dep in &node.dependencies {
-                    stack.push(dep);
+                for dep in &node.deps {
+                    let allowed = dep.dep_kinds.iter().any(|info| {
+                        info.kind == cargo_metadata::DependencyKind::Normal
+                            || (query.include_dev_deps
+                                && info.kind == cargo_metadata::DependencyKind::Development)
+                    });
+                    if allowed {
+                        stack.push(&dep.pkg);
+                    }
                 }
             }
         }
     } else {
         for dep in &target_pkg.dependencies {
+            let allowed = dep.kind == cargo_metadata::DependencyKind::Normal
+                || (query.include_dev_deps
+                    && dep.kind == cargo_metadata::DependencyKind::Development);
+            if !allowed {
+                continue;
+            }
             if dep.name == "tokio" {
                 has_tokio = true;
             } else if dep.name == "console-subscriber" {
@@ -501,16 +633,20 @@ pub fn inspect_tokio_console_prereqs_in_cargo(
         }
     }
 
-    let rustflags = std::env::var("RUSTFLAGS").ok();
     let encoded_rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
-    let root = manifest_path
+    let rustflags = std::env::var("RUSTFLAGS").ok();
+    let root = query
+        .manifest_path
         .and_then(Path::parent)
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .or_else(|| std::env::current_dir().ok());
-    let tokio_unstable_enabled =
+    let tokio_unstable_enabled = if encoded_rustflags.is_some() || rustflags.is_some() {
         env_enables_tokio_unstable(rustflags.as_deref(), encoded_rustflags.as_deref())
-            || root.as_deref().is_some_and(config_enables_tokio_unstable);
+    } else {
+        root.as_deref()
+            .is_some_and(|dir| config_enables_tokio_unstable_for_target(dir, query.target))
+    };
 
     Some(TokioPrereqReport {
         has_tokio,
@@ -570,11 +706,21 @@ pub fn probe_tokio_console(request: &ProfileRequest) -> AsyncProbeResult {
 
     if let Some(raw_addr) = request.tokio_console_addr.as_deref() {
         return match AsyncEndpoint::parse(raw_addr) {
-            Ok(endpoint) => AsyncProbeResult::Available {
-                runtime: AsyncRuntimeKind::Tokio,
-                endpoint: Some(endpoint),
-                reason: format!("explicit --tokio-console-addr {raw_addr}"),
-            },
+            Ok(endpoint) => {
+                if !request.command.is_empty()
+                    && matches!(endpoint, AsyncEndpoint::UnixSocket(_))
+                {
+                    return AsyncProbeResult::Unavailable {
+                        reason: "Unix socket endpoints are supported for attach mode only; stock console-subscriber parses TOKIO_CONSOLE_BIND as HOST:PORT".to_owned(),
+                        remediation: "use an http://host:port address when launching a command, or attach without a command".to_owned(),
+                    };
+                }
+                AsyncProbeResult::Available {
+                    runtime: AsyncRuntimeKind::Tokio,
+                    endpoint: Some(endpoint),
+                    reason: format!("explicit --tokio-console-addr {raw_addr}"),
+                }
+            }
             Err(error) => AsyncProbeResult::Unavailable {
                 reason: error,
                 remediation: "pass a valid URI such as http://127.0.0.1:6669 or file://localhost/path/to/console.sock".to_owned(),

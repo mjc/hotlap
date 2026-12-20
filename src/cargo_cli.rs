@@ -88,6 +88,8 @@ impl CargoHotlapCommand {
         };
 
         let target_kind = auto_select_target(&mut args)?;
+        let artifacts = build(&args, &target_kind, runner)?;
+        let command = workload(&args, &artifacts)?;
         let mut async_backend = args.async_backend;
         if kind == ProfileKind::Async
             && matches!(
@@ -95,24 +97,36 @@ impl CargoHotlapCommand {
                 None | Some(crate::cli::AsyncBackendChoice::Auto)
             )
             && args.tokio_console_addr.is_none()
-            && let Some(prereqs) =
-                crate::backends::async_runtime::inspect_tokio_console_prereqs_in_cargo(
-                    args.manifest_path.as_deref(),
-                    args.package.as_deref(),
-                )
         {
-            if cfg!(feature = "tokio-console") && prereqs.ready_for_auto() {
-                async_backend = Some(crate::cli::AsyncBackendChoice::TokioConsole);
-            } else if prereqs.has_console_subscriber
-                && let Some(remediation) = prereqs.remediation()
+            let selected_package =
+                selected_artifact_package(&args, &artifacts).or(args.package.as_deref());
+            let include_dev_deps = args.test.is_some()
+                || args.unit_test.is_some()
+                || args.bench.is_some()
+                || args.unit_bench.is_some();
+            if let Some(prereqs) =
+                crate::backends::async_runtime::inspect_tokio_console_prereqs_for_query(
+                    &crate::backends::async_runtime::CargoPrereqQuery {
+                        manifest_path: args.manifest_path.as_deref(),
+                        package: selected_package,
+                        features: args.features.as_deref(),
+                        no_default_features: args.no_default_features,
+                        target: args.target.as_deref(),
+                        include_dev_deps,
+                    },
+                )
             {
-                eprintln!(
-                    "note: console-subscriber detected but Tokio task profiling not enabled ({remediation}); falling back to OS worker-thread profiling"
-                );
+                if cfg!(feature = "tokio-console") && prereqs.ready_for_auto() {
+                    async_backend = Some(crate::cli::AsyncBackendChoice::TokioConsole);
+                } else if prereqs.has_console_subscriber
+                    && let Some(remediation) = prereqs.remediation()
+                {
+                    eprintln!(
+                        "note: console-subscriber detected but Tokio task profiling not enabled ({remediation}); falling back to OS worker-thread profiling"
+                    );
+                }
             }
         }
-        let artifacts = build(&args, &target_kind, runner)?;
-        let command = workload(&args, &artifacts)?;
 
         Ok(ProfileInvocation {
             offcpu_method: args.offcpu_method,
@@ -519,6 +533,60 @@ where
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(Into::into)
+}
+
+fn selected_artifact_package<'a>(
+    args: &CargoRunArgs,
+    artifacts: &'a [Artifact],
+) -> Option<&'a str> {
+    let (kind, target): (&[TargetKind], &str) = match args {
+        CargoRunArgs {
+            bin: Some(target), ..
+        } => (&[TargetKind::Bin], target),
+        CargoRunArgs {
+            example: Some(target),
+            ..
+        } => (&[TargetKind::Example], target),
+        CargoRunArgs {
+            test: Some(target), ..
+        } => (&[TargetKind::Test], target),
+        CargoRunArgs {
+            bench: Some(target),
+            ..
+        } => (&[TargetKind::Bench], target),
+        CargoRunArgs {
+            unit_test: Some(Some(target)),
+            ..
+        }
+        | CargoRunArgs {
+            unit_bench: Some(Some(target)),
+            ..
+        } => (
+            &[TargetKind::Lib, TargetKind::RLib, TargetKind::Bin],
+            target,
+        ),
+        _ => return None,
+    };
+    let pkg_id = artifacts.iter().find_map(|artifact| {
+        artifact.executable.as_deref()?;
+        if artifact.target.name == target
+            && artifact
+                .target
+                .kind
+                .iter()
+                .any(|artifact_kind| kind.contains(artifact_kind))
+        {
+            Some(artifact.package_id.repr.as_str())
+        } else {
+            None
+        }
+    })?;
+    // Cargo PackageId repr format is "<path>+<url>#<name>@<version>" or "<name> <version> (...)".
+    pkg_id
+        .rsplit('#')
+        .next()
+        .and_then(|s| s.split('@').next())
+        .or_else(|| pkg_id.split_whitespace().next())
 }
 
 fn workload(args: &CargoRunArgs, artifacts: &[Artifact]) -> BackendResult<Vec<String>> {

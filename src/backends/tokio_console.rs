@@ -26,6 +26,97 @@ use crate::manifest::{BackendName, NativeMeasurement, RunManifest};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const KILL_GRACE_TIMEOUT: Duration = Duration::from_millis(150);
+
+struct OwnedChild {
+    child: tokio::process::Child,
+    pgid: Option<i32>,
+    exited: bool,
+    exit_code: Option<i32>,
+}
+
+impl OwnedChild {
+    fn new(child: tokio::process::Child) -> Self {
+        #[cfg(unix)]
+        let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
+        #[cfg(not(unix))]
+        let pgid = None;
+        Self {
+            child,
+            pgid,
+            exited: false,
+            exit_code: None,
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if self.exited {
+            return Ok(None);
+        }
+        if let Some(status) = self.child.try_wait()? {
+            self.exited = true;
+            self.exit_code = status.code();
+            return Ok(Some(status));
+        }
+        Ok(None)
+    }
+
+    fn signal_group(&self, sig: i32) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid
+            && pgid > 0
+        {
+            // SAFETY: child was spawned into its own process group via process_group(0).
+            unsafe {
+                let _ = libc::kill(-pgid, sig);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = sig;
+    }
+
+    async fn terminate_and_wait(&mut self) {
+        if self.exited {
+            return;
+        }
+        #[cfg(unix)]
+        self.signal_group(libc::SIGTERM);
+        if !self.exited {
+            match tokio::time::timeout(KILL_GRACE_TIMEOUT, self.child.wait()).await {
+                Ok(Ok(status)) => {
+                    self.exited = true;
+                    self.exit_code = status.code();
+                    return;
+                }
+                Ok(Err(_)) => {
+                    self.exited = true;
+                    return;
+                }
+                Err(_) => {}
+            }
+        }
+        #[cfg(unix)]
+        self.signal_group(libc::SIGKILL);
+        let _ = self.child.start_kill();
+        if let Ok(Ok(status)) = tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, self.child.wait()).await
+        {
+            self.exit_code = status.code();
+        }
+        self.exited = true;
+    }
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        if !self.exited {
+            #[cfg(unix)]
+            self.signal_group(libc::SIGKILL);
+            let _ = self.child.start_kill();
+        }
+    }
+}
 
 pub struct TokioConsoleBackend;
 
@@ -60,9 +151,12 @@ impl TokioConsoleBackend {
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
         let launching = !request.command.is_empty();
-        let (endpoint, bind_env) = resolve_endpoint(request, launching)?;
         if request.duration_secs == 0 {
             return Err("--duration-secs must be positive for tokio-console profiling".into());
+        }
+        let (endpoint, bind_env) = resolve_endpoint(request, launching)?;
+        if launching {
+            ensure_tcp_endpoint_available(&endpoint)?;
         }
 
         layout.prepare()?;
@@ -81,7 +175,7 @@ impl TokioConsoleBackend {
 
         let (mut child, mut stdout_handle, mut stderr_handle) =
             spawn_target(request, launching, bind_env.as_deref())?;
-        let mut client = wait_for_client(
+        let client_res = wait_for_client(
             &endpoint,
             deadline,
             &layout,
@@ -89,16 +183,19 @@ impl TokioConsoleBackend {
             &mut stdout_handle,
             &mut stderr_handle,
         )
-        .await?;
-        let mut stream = open_update_stream(
+        .await;
+        let mut client = abort_child_on_err(&mut child, client_res).await?;
+        let stream_res = open_update_stream(
             &mut client,
             &endpoint,
+            deadline,
             &layout,
             &mut child,
             &mut stdout_handle,
             &mut stderr_handle,
         )
-        .await?;
+        .await;
+        let mut stream = abort_child_on_err(&mut child, stream_res).await?;
 
         let outcome = stream_updates(
             &mut stream,
@@ -107,10 +204,29 @@ impl TokioConsoleBackend {
             &mut aggregator,
             &mut raw_file,
         )
+        .await;
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                terminate_if_present(&mut child).await;
+                let _ = take_output(&mut stdout_handle).await;
+                let _ = take_output(&mut stderr_handle).await;
+                return Err(error);
+            }
+        };
+        if let Err(error) = raw_file.flush() {
+            terminate_if_present(&mut child).await;
+            return Err(error.into());
+        }
+        let child_exit_status = finish_child(
+            child,
+            deadline,
+            outcome.duration_limited,
+            outcome.cancellation_signal.is_some(),
+            outcome.stream_error.is_some(),
+            outcome.exit_status,
+        )
         .await?;
-        raw_file.flush()?;
-        let child_exit_status =
-            finish_child(child, outcome.duration_limited, outcome.exit_status).await?;
         let stdout = take_output(&mut stdout_handle).await;
         let stderr = take_output(&mut stderr_handle).await;
 
@@ -124,7 +240,7 @@ impl TokioConsoleBackend {
             started_at_unix_ms,
             capture_window_ms,
             aggregator,
-            outcome,
+            &outcome,
             child_exit_status,
             &stdout,
             &stderr,
@@ -132,14 +248,31 @@ impl TokioConsoleBackend {
     }
 }
 
+async fn terminate_if_present(child: &mut Option<OwnedChild>) {
+    if let Some(mut c) = child.take() {
+        c.terminate_and_wait().await;
+    }
+}
+
+async fn abort_child_on_err<T>(
+    child: &mut Option<OwnedChild>,
+    result: BackendResult<T>,
+) -> BackendResult<T> {
+    if result.is_err() {
+        terminate_if_present(child).await;
+    }
+    result
+}
+
 struct StreamOutcome {
     stream_error: Option<String>,
     duration_limited: bool,
+    cancellation_signal: Option<i32>,
     exit_status: Option<i32>,
 }
 
 type SpawnedTarget = (
-    Option<tokio::process::Child>,
+    Option<OwnedChild>,
     Option<tokio::task::JoinHandle<Vec<u8>>>,
     Option<tokio::task::JoinHandle<Vec<u8>>>,
 );
@@ -155,7 +288,10 @@ fn spawn_target(
     let mut cmd = tokio::process::Command::new(&request.command[0]);
     cmd.args(&request.command[1..])
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     if let Some(bind_value) = bind_env {
         cmd.env(TOKIO_CONSOLE_BIND_ENV, bind_value);
     }
@@ -179,23 +315,84 @@ fn spawn_target(
             buf
         })
     });
-    Ok((Some(child), stdout_handle, stderr_handle))
+    Ok((Some(OwnedChild::new(child)), stdout_handle, stderr_handle))
+}
+
+async fn run_cancellable<T>(
+    deadline: Instant,
+    mut future: impl std::future::Future<Output = T> + Unpin,
+) -> Result<(T, Option<i32>), CancelOrTimeout> {
+    loop {
+        if let Some(sig) = crate::process::cancellation_signal() {
+            return Err(CancelOrTimeout::Cancelled(sig));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(CancelOrTimeout::TimedOut);
+        }
+        let step = remaining.min(CANCEL_POLL_INTERVAL);
+        if let Ok(value) = tokio::time::timeout(step, &mut future).await {
+            return Ok((value, crate::process::cancellation_signal()));
+        }
+    }
+}
+
+enum CancelOrTimeout {
+    Cancelled(i32),
+    TimedOut,
 }
 
 async fn wait_for_client(
     endpoint: &AsyncEndpoint,
     deadline: Instant,
     layout: &ArtifactLayout,
-    child: &mut Option<tokio::process::Child>,
+    child: &mut Option<OwnedChild>,
     stdout_handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
     stderr_handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
 ) -> BackendResult<InstrumentClient<Channel>> {
     let connect_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
     loop {
-        let connect_err = match connect_client(endpoint).await {
-            Ok(client) => return Ok(client),
-            Err(error) => error.to_string(),
-        };
+        if let Some(sig) = crate::process::cancellation_signal() {
+            if let Some(mut c) = child.take() {
+                c.terminate_and_wait().await;
+            }
+            let stdout = take_output(stdout_handle).await;
+            let stderr = take_output(stderr_handle).await;
+            let message = format!("tokio-console capture cancelled by signal {sig}");
+            write_failure_logs(layout, &stdout, &stderr, &message)?;
+            return Err(message.into());
+        }
+        let connect_err =
+            match run_cancellable(connect_deadline, Box::pin(connect_client(endpoint))).await {
+                Ok((Ok(client), _)) => {
+                    // Reject a connection answered by another process after the child already exited.
+                    if let Some(c) = child.as_mut()
+                        && c.try_wait()?.is_some()
+                    {
+                        let stdout = take_output(stdout_handle).await;
+                        let stderr = take_output(stderr_handle).await;
+                        let message = format!(
+                            "launched workload exited before owning console-subscriber endpoint {}",
+                            endpoint.uri()
+                        );
+                        write_failure_logs(layout, &stdout, &stderr, &message)?;
+                        return Err(message.into());
+                    }
+                    return Ok(client);
+                }
+                Ok((Err(error), _)) => error.to_string(),
+                Err(CancelOrTimeout::Cancelled(sig)) => {
+                    if let Some(mut c) = child.take() {
+                        c.terminate_and_wait().await;
+                    }
+                    let stdout = take_output(stdout_handle).await;
+                    let stderr = take_output(stderr_handle).await;
+                    let message = format!("tokio-console capture cancelled by signal {sig}");
+                    write_failure_logs(layout, &stdout, &stderr, &message)?;
+                    return Err(message.into());
+                }
+                Err(CancelOrTimeout::TimedOut) => "connect timed out".to_owned(),
+            };
         let exited = if let Some(c) = child.as_mut() {
             c.try_wait()?.is_some()
         } else {
@@ -204,8 +401,7 @@ async fn wait_for_client(
         let timed_out = Instant::now() >= connect_deadline;
         if exited || timed_out {
             if timed_out && let Some(mut c) = child.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
+                c.terminate_and_wait().await;
             }
             let stdout = take_output(stdout_handle).await;
             let stderr = take_output(stderr_handle).await;
@@ -226,21 +422,42 @@ async fn wait_for_client(
 async fn open_update_stream(
     client: &mut InstrumentClient<Channel>,
     endpoint: &AsyncEndpoint,
+    deadline: Instant,
     layout: &ArtifactLayout,
-    child: &mut Option<tokio::process::Child>,
+    child: &mut Option<OwnedChild>,
     stdout_handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
     stderr_handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
 ) -> BackendResult<tonic::Streaming<Update>> {
-    match client.watch_updates(InstrumentRequest {}).await {
-        Ok(response) => Ok(response.into_inner()),
-        Err(status) => {
+    let call = Box::pin(client.watch_updates(InstrumentRequest {}));
+    match run_cancellable(deadline, call).await {
+        Ok((Ok(response), _)) => Ok(response.into_inner()),
+        Ok((Err(status), _)) => {
             if let Some(mut c) = child.take() {
-                let _ = c.kill().await;
-                let _ = c.wait().await;
+                c.terminate_and_wait().await;
             }
             let stdout = take_output(stdout_handle).await;
             let stderr = take_output(stderr_handle).await;
             let message = classify_tokio_failure(&status.to_string(), &endpoint.uri(), false);
+            write_failure_logs(layout, &stdout, &stderr, &message)?;
+            Err(message.into())
+        }
+        Err(CancelOrTimeout::Cancelled(sig)) => {
+            if let Some(mut c) = child.take() {
+                c.terminate_and_wait().await;
+            }
+            let stdout = take_output(stdout_handle).await;
+            let stderr = take_output(stderr_handle).await;
+            let message = format!("tokio-console capture cancelled by signal {sig}");
+            write_failure_logs(layout, &stdout, &stderr, &message)?;
+            Err(message.into())
+        }
+        Err(CancelOrTimeout::TimedOut) => {
+            if let Some(mut c) = child.take() {
+                c.terminate_and_wait().await;
+            }
+            let stdout = take_output(stdout_handle).await;
+            let stderr = take_output(stderr_handle).await;
+            let message = classify_tokio_failure("", &endpoint.uri(), true);
             write_failure_logs(layout, &stdout, &stderr, &message)?;
             Err(message.into())
         }
@@ -249,21 +466,26 @@ async fn open_update_stream(
 
 async fn stream_updates(
     stream: &mut tonic::Streaming<Update>,
-    child: &mut Option<tokio::process::Child>,
+    child: &mut Option<OwnedChild>,
     deadline: Instant,
     aggregator: &mut ConsoleAggregator,
     raw_file: &mut std::fs::File,
 ) -> BackendResult<StreamOutcome> {
     let mut stream_error = None;
     let mut duration_limited = false;
+    let mut cancellation_signal = None;
     let mut exit_status = None;
     loop {
+        if let Some(sig) = crate::process::cancellation_signal() {
+            cancellation_signal = Some(sig);
+            break;
+        }
         if let Some(c) = child.as_mut()
             && let Some(status) = c.try_wait()?
         {
             exit_status = status.code();
             if let Ok(Ok(Some(update))) =
-                tokio::time::timeout(Duration::from_millis(250), stream.message()).await
+                tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, stream.message()).await
             {
                 record_update(aggregator, raw_file, &update)?;
             }
@@ -274,7 +496,7 @@ async fn stream_updates(
             duration_limited = true;
             break;
         }
-        let poll_window = remaining.min(Duration::from_millis(100));
+        let poll_window = remaining.min(CANCEL_POLL_INTERVAL);
         match tokio::time::timeout(poll_window, stream.message()).await {
             Ok(Ok(Some(update))) => record_update(aggregator, raw_file, &update)?,
             Ok(Ok(None)) => break,
@@ -307,26 +529,49 @@ async fn stream_updates(
     Ok(StreamOutcome {
         stream_error,
         duration_limited,
+        cancellation_signal,
         exit_status,
     })
 }
 
 async fn finish_child(
-    child: Option<tokio::process::Child>,
+    child: Option<OwnedChild>,
+    deadline: Instant,
     duration_limited: bool,
+    cancelled: bool,
+    stream_failed: bool,
     observed: Option<i32>,
 ) -> BackendResult<Option<i32>> {
     let Some(mut c) = child else {
         return Ok(observed);
     };
     if let Some(status) = c.try_wait()? {
-        Ok(status.code())
-    } else if duration_limited {
-        let _ = c.kill().await;
-        let _ = c.wait().await;
-        Ok(None)
-    } else {
-        Ok(c.wait().await?.code())
+        return Ok(status.code());
+    }
+    if duration_limited || cancelled || stream_failed {
+        c.terminate_and_wait().await;
+        return Ok(c.exit_code);
+    }
+    loop {
+        if crate::process::cancellation_signal().is_some() || Instant::now() >= deadline {
+            c.terminate_and_wait().await;
+            return Ok(c.exit_code);
+        }
+        let step = deadline
+            .saturating_duration_since(Instant::now())
+            .min(CANCEL_POLL_INTERVAL);
+        match tokio::time::timeout(step, c.child.wait()).await {
+            Ok(Ok(status)) => {
+                c.exited = true;
+                c.exit_code = status.code();
+                return Ok(status.code());
+            }
+            Ok(Err(error)) => {
+                c.exited = true;
+                return Err(error.into());
+            }
+            Err(_) => {}
+        }
     }
 }
 
@@ -340,22 +585,14 @@ fn write_capture_result(
     started_at_unix_ms: u128,
     capture_window_ms: u64,
     aggregator: ConsoleAggregator,
-    outcome: StreamOutcome,
+    outcome: &StreamOutcome,
     child_exit_status: Option<i32>,
     stdout: &[u8],
     stderr: &[u8],
 ) -> BackendResult<ProfileResult> {
     let mut summary = aggregator.finish(capture_window_ms);
-    if let Some(err) = &outcome.stream_error {
-        summary
-            .diagnostics
-            .push(format!("gRPC stream ended with status: {err}"));
-    }
-    if outcome.duration_limited {
-        summary
-            .diagnostics
-            .push("capture reached --duration-secs limit".to_owned());
-    }
+    let zero_updates = summary.updates_received == 0;
+    let tool_error = record_outcome_diagnostics(&mut summary, outcome, zero_updates);
     std::fs::write(layout.stdout_log(), stdout)?;
     std::fs::write(layout.stderr_log(), stderr)?;
     std::fs::write(layout.summary_txt(), summary.text())?;
@@ -363,29 +600,10 @@ fn write_capture_result(
         layout.summary_json(),
         format!("{}\n", serde_json::to_string_pretty(&summary)?),
     )?;
-    std::fs::write(
-        layout.tool_errors_log(),
-        outcome.stream_error.unwrap_or_default(),
-    )?;
+    std::fs::write(layout.tool_errors_log(), tool_error.unwrap_or_default())?;
 
-    let workload = if !launching {
-        if outcome.duration_limited {
-            WorkloadOutcome::DurationLimited
-        } else {
-            WorkloadOutcome::Completed(0)
-        }
-    } else if let Some(code) = child_exit_status {
-        WorkloadOutcome::Completed(code)
-    } else if outcome.duration_limited {
-        WorkloadOutcome::DurationLimited
-    } else {
-        WorkloadOutcome::Incomplete
-    };
-    let completion = ProfileCompletion {
-        recorder_status: Some(0),
-        workload,
-        cancellation_signal: None,
-    };
+    let (completion, manifest_exit_status) =
+        build_capture_completion(launching, outcome, zero_updates, child_exit_status);
     let mut artifacts = layout.standard_manifest_artifacts();
     artifacts.push(raw_path.to_path_buf());
     let mut diagnostics = vec![
@@ -408,7 +626,7 @@ fn write_capture_result(
         platform: std::env::consts::OS.to_owned(),
         started_at_unix_ms,
         ended_at_unix_ms: Some(unix_ms_now()),
-        exit_status: workload.exit_status(),
+        exit_status: manifest_exit_status,
         requested_controls: request.requested_controls(),
         measurement: Some(NativeMeasurement::AsyncRuntime {
             runtime: AsyncRuntimeKind::Tokio.as_str().to_owned(),
@@ -431,12 +649,86 @@ fn write_capture_result(
     })
 }
 
+fn record_outcome_diagnostics(
+    summary: &mut AsyncTaskSummary,
+    outcome: &StreamOutcome,
+    zero_updates: bool,
+) -> Option<String> {
+    let mut tool_error = outcome.stream_error.clone();
+    if let Some(err) = &outcome.stream_error {
+        summary
+            .diagnostics
+            .push(format!("gRPC stream ended with status: {err}"));
+    }
+    if zero_updates && outcome.cancellation_signal.is_none() {
+        let msg = "console-subscriber stream closed before emitting any updates".to_owned();
+        summary.diagnostics.push(msg.clone());
+        if tool_error.is_none() {
+            tool_error = Some(msg);
+        }
+    }
+    if outcome.duration_limited {
+        summary
+            .diagnostics
+            .push("capture reached --duration-secs limit".to_owned());
+    }
+    if let Some(sig) = outcome.cancellation_signal {
+        summary
+            .diagnostics
+            .push(format!("capture interrupted by signal {sig}"));
+    }
+    tool_error
+}
+
+fn build_capture_completion(
+    launching: bool,
+    outcome: &StreamOutcome,
+    zero_updates: bool,
+    child_exit_status: Option<i32>,
+) -> (ProfileCompletion, Option<i32>) {
+    let recorder_failed = outcome.stream_error.is_some() || zero_updates;
+    let workload = if outcome.cancellation_signal.is_some() {
+        WorkloadOutcome::Interrupted
+    } else if recorder_failed {
+        WorkloadOutcome::Incomplete
+    } else if !launching {
+        if outcome.duration_limited {
+            WorkloadOutcome::DurationLimited
+        } else {
+            WorkloadOutcome::Unobserved
+        }
+    } else if let Some(code) = child_exit_status {
+        WorkloadOutcome::Completed(code)
+    } else if outcome.duration_limited {
+        WorkloadOutcome::DurationLimited
+    } else {
+        WorkloadOutcome::Incomplete
+    };
+    let completion = ProfileCompletion {
+        recorder_status: Some(i32::from(recorder_failed)),
+        workload,
+        cancellation_signal: outcome.cancellation_signal,
+    };
+    let manifest_exit_status = if launching {
+        child_exit_status.or_else(|| workload.exit_status())
+    } else {
+        None
+    };
+    (completion, manifest_exit_status)
+}
+
 fn resolve_endpoint(
     request: &ProfileRequest,
     launching: bool,
 ) -> BackendResult<(AsyncEndpoint, Option<String>)> {
     if let Some(raw) = request.tokio_console_addr.as_deref() {
         let endpoint = AsyncEndpoint::parse(raw)?;
+        if launching && matches!(endpoint, AsyncEndpoint::UnixSocket(_)) {
+            return Err(
+                "Unix socket endpoints are supported for attach mode only; stock console-subscriber parses TOKIO_CONSOLE_BIND as HOST:PORT"
+                    .into(),
+            );
+        }
         let bind_env = if launching {
             Some(bind_env_value(&endpoint))
         } else {
@@ -448,6 +740,12 @@ fn resolve_endpoint(
         && !bind.trim().is_empty()
     {
         let endpoint = AsyncEndpoint::parse(&bind)?;
+        if launching && matches!(endpoint, AsyncEndpoint::UnixSocket(_)) {
+            return Err(
+                "Unix socket endpoints are supported for attach mode only; stock console-subscriber parses TOKIO_CONSOLE_BIND as HOST:PORT"
+                    .into(),
+            );
+        }
         return Ok((endpoint, None));
     }
     if launching {
@@ -463,13 +761,25 @@ fn resolve_endpoint(
     ))
 }
 
+fn ensure_tcp_endpoint_available(endpoint: &AsyncEndpoint) -> BackendResult<()> {
+    let AsyncEndpoint::Tcp(url) = endpoint else {
+        return Ok(());
+    };
+    let host_port = url.strip_prefix("http://").unwrap_or(url);
+    if let Ok(addr) = host_port.parse::<std::net::SocketAddr>()
+        && std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok()
+    {
+        return Err(format!(
+            "endpoint {url} is already accepting connections; refusing to launch a command against an endpoint owned by another process (use attach mode without `-- <command>` or choose a free address)"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn bind_env_value(endpoint: &AsyncEndpoint) -> String {
     match endpoint {
-        AsyncEndpoint::Tcp(url) => url
-            .strip_prefix("http://")
-            .or_else(|| url.strip_prefix("https://"))
-            .unwrap_or(url)
-            .to_owned(),
+        AsyncEndpoint::Tcp(url) => url.strip_prefix("http://").unwrap_or(url).to_owned(),
         AsyncEndpoint::UnixSocket(path) => path.display().to_string(),
     }
 }
@@ -500,9 +810,13 @@ async fn connect_client(endpoint: &AsyncEndpoint) -> BackendResult<InstrumentCli
 }
 
 async fn take_output(handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    if let Some(h) = handle.take() {
-        h.await.unwrap_or_default()
+    let Some(mut h) = handle.take() else {
+        return Vec::new();
+    };
+    if let Ok(result) = tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, &mut h).await {
+        result.unwrap_or_default()
     } else {
+        h.abort();
         Vec::new()
     }
 }
@@ -564,6 +878,14 @@ fn record_update(
     Ok(())
 }
 
+#[derive(Default)]
+struct TaskTimeBounds {
+    created_at: Option<u64>,
+    dropped_at: Option<u64>,
+    last_poll_started: Option<u64>,
+    last_poll_ended: Option<u64>,
+}
+
 /// Accumulates streaming `console-api` `Update` deltas into a normalized `AsyncTaskSummary`.
 #[derive(Default)]
 pub struct ConsoleAggregator {
@@ -572,6 +894,7 @@ pub struct ConsoleAggregator {
     dropped_events: u64,
     metadata: BTreeMap<u64, Metadata>,
     tasks: BTreeMap<u64, AsyncTaskEntry>,
+    task_bounds: BTreeMap<u64, TaskTimeBounds>,
     resources: BTreeMap<u64, AsyncResourceSummary>,
     latest_now_ns: Option<u64>,
 }
@@ -626,6 +949,12 @@ impl ConsoleAggregator {
                     entry.total_ops = entry.total_ops.saturating_add(1);
                 }
             }
+        }
+
+        if let Some(async_op_update) = &update.async_op_update {
+            self.dropped_events = self
+                .dropped_events
+                .saturating_add(async_op_update.dropped_events);
         }
     }
 
@@ -696,13 +1025,12 @@ impl ConsoleAggregator {
             entry.last_poll_ns = last_poll_ended_ns.or(last_poll_started_ns);
         }
 
-        if let (Some(created), Some(end)) = (created_ns, dropped_ns.or(now_ns)) {
-            entry.total_ns = end.saturating_sub(created);
-            entry.idle_ns = entry
-                .total_ns
-                .saturating_sub(entry.busy_ns)
-                .saturating_sub(entry.scheduled_ns);
-        }
+        let bounds = self.task_bounds.entry(id).or_default();
+        bounds.created_at = created_ns.or(bounds.created_at);
+        bounds.dropped_at = dropped_ns.or(bounds.dropped_at);
+        bounds.last_poll_started = last_poll_started_ns.or(bounds.last_poll_started);
+        bounds.last_poll_ended = last_poll_ended_ns.or(bounds.last_poll_ended);
+        recompute_task_durations(entry, bounds, dropped_ns.or(now_ns));
 
         entry.state = if dropped_ns.is_some() {
             AsyncTaskState::Completed
@@ -751,7 +1079,14 @@ impl ConsoleAggregator {
     }
 
     #[must_use]
-    pub fn finish(self, capture_window_ms: u64) -> AsyncTaskSummary {
+    pub fn finish(mut self, capture_window_ms: u64) -> AsyncTaskSummary {
+        if let Some(latest_now) = self.latest_now_ns {
+            for (id, entry) in &mut self.tasks {
+                if let Some(bounds) = self.task_bounds.get(id) {
+                    recompute_task_durations(entry, bounds, bounds.dropped_at.or(Some(latest_now)));
+                }
+            }
+        }
         let mut summary = AsyncTaskSummary {
             runtime: AsyncRuntimeKind::Tokio,
             source: "console_subscriber".to_owned(),
@@ -830,6 +1165,27 @@ fn unix_ms_now() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or_default()
+}
+
+fn recompute_task_durations(
+    entry: &mut AsyncTaskEntry,
+    bounds: &TaskTimeBounds,
+    end_ns: Option<u64>,
+) {
+    let (Some(created), Some(end)) = (bounds.created_at, end_ns) else {
+        return;
+    };
+    entry.total_ns = end.saturating_sub(created);
+    let active_poll_ns = match (bounds.last_poll_started, bounds.last_poll_ended) {
+        (Some(started), Some(ended)) if started > ended => end.saturating_sub(started),
+        (Some(started), None) => end.saturating_sub(started),
+        _ => 0,
+    };
+    entry.idle_ns = entry
+        .total_ns
+        .saturating_sub(entry.busy_ns)
+        .saturating_sub(active_poll_ns)
+        .saturating_sub(entry.scheduled_ns);
 }
 
 #[cfg(test)]
@@ -1116,6 +1472,8 @@ mod tests {
         assert_eq!(result.manifest.actual_backend, BackendName::TokioConsole);
         assert_eq!(result.manifest.fallback_reason, None);
         assert_eq!(result.manifest.record_target, "endpoint");
+        assert_eq!(result.manifest.exit_status, None);
+        assert_eq!(result.completion.exit_code().unwrap(), 0);
         assert!(out.join("profile.raw.tokio-console.jsonl").is_file());
 
         let summary_json: serde_json::Value =
@@ -1129,5 +1487,89 @@ mod tests {
         let summary_txt = std::fs::read_to_string(out.join("summary.txt")).unwrap();
         assert!(summary_txt.contains("http_handler"));
         assert!(summary_txt.contains("src/worker.rs:42:5"));
+    }
+
+    #[test]
+    fn unchanged_idle_task_advances_idle_ns_and_counts_async_op_drops() {
+        let mut agg = ConsoleAggregator::new("http://127.0.0.1:6669".to_owned());
+        agg.apply(&sample_update());
+        agg.apply(&Update {
+            now: Some(ts(112, 0)),
+            task_update: None,
+            resource_update: None,
+            async_op_update: Some(console_api::async_ops::AsyncOpUpdate {
+                new_async_ops: Vec::new(),
+                stats_update: HashMap::new(),
+                dropped_events: 5,
+            }),
+            new_metadata: None,
+        });
+        let summary = agg.finish(10_000);
+        assert_eq!(summary.dropped_events, 9);
+        assert_eq!(summary.tasks[0].total_ns, 12_000_000_000);
+        assert_eq!(summary.tasks[0].idle_ns, 11_700_000_000);
+    }
+
+    #[test]
+    fn zero_update_attach_exits_nonzero_with_unobserved_exit_status() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+
+        let server_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let tokio_listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let incoming = tonic::transport::server::TcpIncoming::from(tokio_listener);
+                let service = FakeInstrument(Vec::new());
+                Server::builder()
+                    .add_service(InstrumentServer::new(service))
+                    .serve_with_incoming_shutdown(incoming, async move {
+                        while rx.try_recv().is_err() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+            });
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let request = ProfileRequest {
+            kind: crate::cli::ProfileKind::Async,
+            command: Vec::new(),
+            out_dir: root.path().join("empty-tokio-run"),
+            name: None,
+            json: false,
+            symbols: true,
+            symbolizer: crate::symbols::SymbolizerKind::RustAddr2line,
+            frequency: 997,
+            event: crate::cli::PerfEvent::Default,
+            call_graph: crate::cli::PerfCallGraph::Dwarf,
+            pid: None,
+            tids: Vec::new(),
+            threads_of_pid: None,
+            duration_secs: 5,
+            offcpu_method: None,
+            async_backend: Some(crate::cli::AsyncBackendChoice::TokioConsole),
+            tokio_console_addr: Some(format!("http://{addr}")),
+        };
+
+        let result = TokioConsoleBackend::new().profile(&request).unwrap();
+        let _ = tx.send(());
+        server_thread.join().unwrap();
+
+        assert_eq!(result.manifest.exit_status, None);
+        assert_eq!(result.completion.exit_code().unwrap(), 1);
+        assert!(
+            !std::fs::read_to_string(result.layout.tool_errors_log())
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
     }
 }
