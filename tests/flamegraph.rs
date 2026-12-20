@@ -1,5 +1,47 @@
-use hotlap::flamegraph::{FlamegraphRenderer, FlamegraphRequest, InfernoFlamegraphRenderer};
+use hotlap::flamegraph::analysis::parse_flamegraph;
+use hotlap::flamegraph::{
+    BuiltinFlamegraphRenderer, FlamegraphRenderer, FlamegraphRequest, InfernoFlamegraphRenderer,
+};
 use hotlap::process::{CommandOutput, CommandRunner, CommandSpec};
+
+#[test]
+fn builtin_renderer_writes_analyzable_interactive_svg() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let output = root.path().join("flamegraph.svg");
+    let result = BuiltinFlamegraphRenderer
+        .render(&FlamegraphRequest {
+            title: "CPU profile".to_string(),
+            folded_stacks: "app;work 70\napp;__x64_sys_read 30\n".to_string(),
+            output: output.clone(),
+        })
+        .expect("builtin render");
+    assert!(result.stderr.is_empty());
+
+    let svg = std::fs::read_to_string(&output).expect("read svg");
+    assert!(svg.contains("<text id=\"title\""));
+    assert!(svg.contains("CPU profile"));
+    assert!(svg.contains("id=\"unzoom\""));
+    assert!(svg.contains("id=\"search\""));
+
+    let profile = parse_flamegraph(&svg).expect("parse rendered svg");
+    assert_eq!(profile.total_samples, 100);
+    assert_eq!(profile.any_syscall_samples, 30);
+}
+
+#[test]
+fn builtin_renderer_rejects_empty_folded_input_without_writing_output() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let output = root.path().join("flamegraph.svg");
+    let error = BuiltinFlamegraphRenderer
+        .render(&FlamegraphRequest {
+            title: "CPU profile".to_string(),
+            folded_stacks: "# comment only\n\n".to_string(),
+            output: output.clone(),
+        })
+        .expect_err("empty folded stacks should fail");
+    assert!(error.to_string().contains("No stack counts found"));
+    assert!(!output.exists());
+}
 
 #[test]
 fn inferno_renderer_rejects_nonzero_exit_status() {

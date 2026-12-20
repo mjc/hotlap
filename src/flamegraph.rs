@@ -5,6 +5,7 @@ use crate::process::{CommandRunner, CommandSpec};
 use crate::tools::{INFERNO_FLAMEGRAPH, ToolSpec};
 
 pub mod analysis;
+pub mod render;
 
 pub const INFERNO_DEFAULT_TITLE: &str = "Flame Graph";
 
@@ -42,16 +43,18 @@ pub trait FlamegraphRenderer {
     fn render(&self, request: &FlamegraphRequest) -> BackendResult<FlamegraphRenderResult>;
 }
 
-/// Renders in process using the Inferno library bundled with Hot Lap.
+/// Renders folded stacks to SVG in process using Hot Lap's native renderer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuiltinFlamegraphRenderer;
 
 impl FlamegraphRenderer for BuiltinFlamegraphRenderer {
     fn render(&self, request: &FlamegraphRequest) -> BackendResult<FlamegraphRenderResult> {
-        let mut options = inferno::flamegraph::Options::default();
-        options.title.clone_from(&request.title);
+        let options = render::RenderOptions {
+            title: request.title.clone(),
+            ..render::RenderOptions::default()
+        };
         let mut svg = Vec::new();
-        inferno::flamegraph::from_reader(&mut options, request.folded_stacks.as_bytes(), &mut svg)?;
+        render::render_flamegraph_from_str(&options, &request.folded_stacks, &mut svg)?;
         std::fs::write(&request.output, svg)?;
         Ok(FlamegraphRenderResult { stderr: Vec::new() })
     }

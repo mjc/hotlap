@@ -408,11 +408,13 @@ fn write_flamegraph_svg(
     title: &str,
     output: &Path,
 ) -> BackendResult<()> {
-    let mut options = inferno::flamegraph::Options::default();
-    count_name.clone_into(&mut options.count_name);
-    title.clone_into(&mut options.title);
+    let options = crate::flamegraph::render::RenderOptions {
+        title: title.to_owned(),
+        count_name: count_name.to_owned(),
+        ..crate::flamegraph::render::RenderOptions::default()
+    };
     let mut svg = Vec::new();
-    inferno::flamegraph::from_reader(&mut options, folded.as_bytes(), &mut svg)?;
+    crate::flamegraph::render::render_flamegraph_from_str(&options, folded, &mut svg)?;
     std::fs::write(output, svg)?;
     Ok(())
 }
