@@ -307,14 +307,18 @@ mod tests {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
-            // SAFETY: valid rlimit pointers; limits change only in this child.
-            unsafe {
-                assert_eq!(libc::setrlimit(libc::RLIMIT_CORE, &raw const limit), 0);
-                assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit), 0);
-                assert!(limit.rlim_max >= 64);
-                limit.rlim_cur = 64;
-                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit), 0);
-            }
+            // SAFETY: `limit` is a valid initialized `rlimit`; suppressing core
+            // dumps affects only this isolated test child.
+            let set_core = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) };
+            assert_eq!(set_core, 0);
+            // SAFETY: `limit` is valid writable storage for `getrlimit`.
+            let get_nofile = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+            assert_eq!(get_nofile, 0);
+            assert!(limit.rlim_max >= 64);
+            limit.rlim_cur = 64;
+            // SAFETY: `limit` is a valid `rlimit` within `rlim_max` in this isolated child.
+            let set_nofile = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
+            assert_eq!(set_nofile, 0);
             let root = std::path::PathBuf::from(std::env::var_os(ROOT).unwrap());
             test(&root);
             println!("\n{SUCCESS}:{name}");
@@ -377,7 +381,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn low_fd_limit_reads(root: &Path, soft: libc::rlim_t) {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
         struct RestoreDescriptors {
             limit: libc::rlimit,
@@ -386,12 +390,12 @@ mod tests {
         }
         impl Drop for RestoreDescriptors {
             fn drop(&mut self) {
-                // SAFETY: the saved descriptors and original limit stay valid.
-                unsafe {
-                    libc::setrlimit(libc::RLIMIT_NOFILE, &raw const self.limit);
-                    libc::dup2(self.stdin.as_raw_fd(), 0);
-                    libc::dup2(self.stdout.as_raw_fd(), 1);
-                }
+                // SAFETY: `self.limit` is the saved valid `rlimit` for this isolated child.
+                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const self.limit) };
+                // SAFETY: `self.stdin` owns a live descriptor; restoring fd 0 happens only in this single-threaded child.
+                unsafe { libc::dup2(self.stdin.as_raw_fd(), 0) };
+                // SAFETY: `self.stdout` owns a live descriptor; restoring fd 1 happens only in this single-threaded child.
+                unsafe { libc::dup2(self.stdout.as_raw_fd(), 1) };
             }
         }
 
@@ -402,28 +406,24 @@ mod tests {
             rlim_cur: 0,
             rlim_max: 0,
         };
-        // SAFETY: getrlimit writes a valid rlimit; dup returns owned descriptors.
-        let restore = unsafe {
-            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit), 0);
-            let stdin = libc::dup(0);
-            assert!(stdin >= 0);
-            let stdin = OwnedFd::from_raw_fd(stdin);
-            let stdout = libc::dup(1);
-            assert!(stdout >= 0);
-            RestoreDescriptors {
-                limit,
-                stdin,
-                stdout: OwnedFd::from_raw_fd(stdout),
-            }
+        // SAFETY: `limit` is valid writable storage for `getrlimit`.
+        let get_nofile = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+        assert_eq!(get_nofile, 0);
+        let restore = RestoreDescriptors {
+            limit,
+            stdin: std::io::stdin().as_fd().try_clone_to_owned().unwrap(),
+            stdout: std::io::stdout().as_fd().try_clone_to_owned().unwrap(),
         };
         limit.rlim_cur = soft;
-        // SAFETY: these changes affect only the isolated child. FD 2 retains
-        // the log, and the saved descriptors remain valid above the new limit.
-        unsafe {
-            assert_eq!(libc::close(0), 0);
-            assert_eq!(libc::close(1), 0);
-            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit), 0);
-        }
+        // SAFETY: This isolated single-threaded child already saved fd 0 in `restore.stdin`.
+        let close_stdin = unsafe { libc::close(0) };
+        assert_eq!(close_stdin, 0);
+        // SAFETY: This isolated single-threaded child already saved fd 1 in `restore.stdout`.
+        let close_stdout = unsafe { libc::close(1) };
+        assert_eq!(close_stdout, 0);
+        // SAFETY: `limit` is a valid `rlimit`; FD 2 retains the log and saved descriptors remain valid above `soft`.
+        let set_nofile = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) };
+        assert_eq!(set_nofile, 0);
         let control = open_regular_object(&path).expect("opening must succeed at the low limit");
         let mut word = [0; 8];
         assert_eq!(read_file_at(&control, 0, &mut word).unwrap(), 8);

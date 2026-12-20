@@ -10134,7 +10134,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("object.fifo");
         let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        // SAFETY: `name` is a valid NUL-terminated C string for a new path inside the test tempdir.
+        let rc = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
         // A finite ELF and finite writer lifetime make the old read safe to exercise.
         let mut writer = std::fs::OpenOptions::new()
             .read(true)
@@ -10143,9 +10145,9 @@ mod tests {
             .open(&path)
             .unwrap();
         let bytes = regression_elf_with_build_id();
-        let capacity =
-            usize::try_from(unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ) })
-                .expect("FIFO capacity must be nonnegative");
+        // SAFETY: `writer` owns a live FIFO descriptor; `F_GETPIPE_SZ` takes no extra arguments.
+        let raw_capacity = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETPIPE_SZ) };
+        let capacity = usize::try_from(raw_capacity).expect("FIFO capacity must be nonnegative");
         assert!(capacity > 0 && bytes.len() <= capacity);
         let offset = object::File::parse(bytes.as_slice())
             .unwrap()
@@ -10672,7 +10674,9 @@ mod tests {
         let dwp = path.with_extension("dwp");
         if fifo {
             let name = std::ffi::CString::new(dwp.as_os_str().as_bytes()).unwrap();
-            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            // SAFETY: `name` is a valid NUL-terminated C string for a new path inside the test tempdir.
+            let rc = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+            assert_eq!(rc, 0);
         } else {
             // Optional parse errors must not hide a valid main-file symbol.
             std::fs::write(&dwp, b"not a DWARF package").unwrap();
@@ -16558,11 +16562,10 @@ mod tests {
                     rlim_cur: 0,
                     rlim_max: 0,
                 };
-                // This process is an isolated worker; suppress abort core files.
-                assert_eq!(
-                    unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) },
-                    0
-                );
+                // SAFETY: `limit` is a valid initialized `rlimit`; suppressing
+                // abort core files affects only this isolated test worker.
+                let rc = unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const limit) };
+                assert_eq!(rc, 0);
             }
             let bytes = pyroc50_raw_nested_dwarf(depth, unnamed_inline);
             pyroc50_assert_raw_layout(&bytes, depth, unnamed_inline);

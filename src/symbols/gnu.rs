@@ -44,6 +44,8 @@ impl SelectedGnuObject {
 fn selected_input(bytes: &[u8]) -> std::io::Result<File> {
     // GNU keeps the original logical name for debug-file discovery. The FD
     // supplies the already-selected bytes, never a relocated -e pathname.
+    // SAFETY: The name is a valid static NUL-terminated C string and the flags
+    // are valid `memfd_create` options.
     let fd = unsafe {
         libc::memfd_create(
             c"hotlap-gnu-primary".as_ptr(),
@@ -53,10 +55,14 @@ fn selected_input(bytes: &[u8]) -> std::io::Result<File> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `memfd_create` succeeded (`fd >= 0`) and returned a fresh,
+    // unowned file descriptor.
     let mut file = unsafe { File::from_raw_fd(fd) };
     file.write_all(bytes)?;
     file.rewind()?;
     let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    // SAFETY: `file` owns a live memfd created with `MFD_ALLOW_SEALING` and
+    // `F_ADD_SEALS` accepts the integer seal bitmask directly.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -107,6 +113,7 @@ mod tests {
     #[test]
     fn selected_gnu_input_rejects_writes_and_size_changes() {
         let mut file = selected_input(b"selected bytes").unwrap();
+        // SAFETY: `file` owns a live memfd descriptor; `F_GET_SEALS` takes no extra arguments.
         let seals = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS) };
         let expected =
             libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
@@ -138,9 +145,11 @@ mod tests {
             assert_eq!(metadata.nlink(), 0);
             assert_eq!(metadata.mode() & 0o777, 0o400);
             assert_eq!(metadata.len(), bytes.len() as u64);
+            // SAFETY: `file` owns a live descriptor; `F_GETFL` takes no extra arguments.
             let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
             assert!(flags >= 0);
             assert_eq!(flags & libc::O_ACCMODE, libc::O_RDONLY);
+            // SAFETY: `file` owns a live descriptor; `F_GETFD` takes no extra arguments.
             let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD) };
             assert!(flags >= 0);
             assert_ne!(flags & libc::FD_CLOEXEC, 0);

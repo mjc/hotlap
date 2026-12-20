@@ -252,11 +252,9 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let mut available: libc::c_int = 0;
-            // SAFETY: stdout owns the live descriptor; available is writable.
-            assert_eq!(
-                unsafe { libc::ioctl(stdout.as_raw_fd(), libc::FIONREAD, &mut available) },
-                0
-            );
+            // SAFETY: `stdout` owns the live descriptor; `available` is writable.
+            let rc = unsafe { libc::ioctl(stdout.as_raw_fd(), libc::FIONREAD, &raw mut available) };
+            assert_eq!(rc, 0);
             if usize::try_from(available).unwrap() >= bytes {
                 return;
             }
