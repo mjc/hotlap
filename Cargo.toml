@@ -4,6 +4,22 @@ version = "0.1.0"
 edition = "2024"
 default-run = "hotlap"
 license = "Apache-2.0 OR MIT"
+description = "Profile applications with native tools and inspect the results with flamegraphs and summaries."
+repository = "https://github.com/mjc/hotlap"
+readme = "README.md"
+documentation = "https://docs.rs/hotlap"
+keywords = ["profiling", "flamegraph", "performance", "perf", "tracing"]
+categories = ["development-tools::profiling", "command-line-utilities"]
+exclude = [
+    ".beads/**",
+    ".githooks/**",
+    ".github/**",
+    "AGENTS.md",
+    "devenv.*",
+    "flake.*",
+    "nix/**",
+    "skills/**",
+]
 
 [[bin]]
 name = "hotlap"
