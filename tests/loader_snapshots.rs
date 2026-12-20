@@ -208,26 +208,22 @@ fn package(parts: &DwarfParts, id: u64) -> Arc<Vec<u8>> {
 
 type OpenedPaths = Arc<Mutex<Vec<PathBuf>>>;
 
-fn loader(
-    main: &Path,
-    supplementary: Option<&Path>,
+fn loader_arena(
     files: Vec<(PathBuf, Arc<Vec<u8>>)>,
-) -> (retained_loader::Loader, OpenedPaths) {
+) -> (retained_loader::LoaderArena, OpenedPaths) {
     let files = files.into_iter().collect::<BTreeMap<_, _>>();
     let opened = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&opened);
-    let loader =
-        retained_loader::Loader::new_with_sup_and_opener(main, supplementary, move |path| {
-            recorded.lock().unwrap().push(path.to_path_buf());
-            files.get(path).cloned().ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "fixture callback miss").into()
-            })
+    let arena = retained_loader::LoaderArena::with_opener(move |path| {
+        recorded.lock().unwrap().push(path.to_path_buf());
+        files.get(path).cloned().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "fixture callback miss").into()
         })
-        .unwrap();
-    (loader, opened)
+    });
+    (arena, opened)
 }
 
-fn frame_names(loader: &retained_loader::Loader, probe: u64) -> Vec<String> {
+fn frame_names(loader: &retained_loader::Loader<'_>, probe: u64) -> Vec<String> {
     let mut frames = loader.find_frames(probe).unwrap();
     let mut names = Vec::new();
     while let Some(frame) = frames.next().unwrap() {
@@ -246,14 +242,11 @@ fn loader_retains_main_arc_and_supplementary_names() {
     let sup_range = sup.as_ptr_range();
     let main_path = Path::new("snapshot-main.so");
     let sup_path = Path::new("snapshot-main.sup");
-    let (loader, opened) = loader(
-        main_path,
-        Some(sup_path),
-        vec![
-            (main_path.into(), Arc::clone(&main)),
-            (sup_path.into(), sup),
-        ],
-    );
+    let (arena, opened) = loader_arena(vec![
+        (main_path.into(), Arc::clone(&main)),
+        (sup_path.into(), sup),
+    ]);
+    let loader = retained_loader::Loader::new_with_sup(main_path, Some(sup_path), &arena).unwrap();
     // Caller, retained callback table, and arena share exactly this allocation.
     assert_eq!(Arc::strong_count(&main), 3);
     assert_eq!(frame_names(&loader, BASE + 1), ["supplementary_name"]);
@@ -271,6 +264,7 @@ fn loader_retains_main_arc_and_supplementary_names() {
         [main_path, sup_path, Path::new("snapshot-main.so.dwp")]
     );
     drop(loader);
+    drop(arena);
     assert_eq!(Arc::strong_count(&main), 1);
 }
 
@@ -282,17 +276,14 @@ fn loader_retains_opener_for_lazy_dwo_and_checks_id() {
     ] {
         let main_path = Path::new("snapshot-main.so");
         let dwo_path = Path::new("snapshot-dir/unit.dwo");
-        let (loader, opened) = loader(
-            main_path,
-            None,
-            vec![
-                (main_path.into(), dwarf_elf(&skeleton(), false)),
-                (
-                    dwo_path.into(),
-                    dwarf_elf(&dwarf_parts("dwo_name", BASE, Some(id), false), true),
-                ),
-            ],
-        );
+        let (arena, opened) = loader_arena(vec![
+            (main_path.into(), dwarf_elf(&skeleton(), false)),
+            (
+                dwo_path.into(),
+                dwarf_elf(&dwarf_parts("dwo_name", BASE, Some(id), false), true),
+            ),
+        ]);
+        let loader = retained_loader::Loader::new(main_path, &arena).unwrap();
         assert_eq!(
             *opened.lock().unwrap(),
             [main_path, Path::new("snapshot-main.so.dwp")]
@@ -311,21 +302,18 @@ fn loader_dwp_precedes_valid_dwo() {
     let dwp_path = Path::new("snapshot-main.so.dwp");
     let dwo_path = Path::new("snapshot-dir/unit.dwo");
     for (id, expected) in [(DWO_ID, "package_name"), (DWO_ID + 1, "dwo_name")] {
-        let (loader, opened) = loader(
-            main_path,
-            None,
-            vec![
-                (main_path.into(), dwarf_elf(&skeleton(), false)),
-                (
-                    dwp_path.into(),
-                    package(&dwarf_parts("package_name", BASE, Some(id), false), id),
-                ),
-                (
-                    dwo_path.into(),
-                    dwarf_elf(&dwarf_parts("dwo_name", BASE, Some(DWO_ID), false), true),
-                ),
-            ],
-        );
+        let (arena, opened) = loader_arena(vec![
+            (main_path.into(), dwarf_elf(&skeleton(), false)),
+            (
+                dwp_path.into(),
+                package(&dwarf_parts("package_name", BASE, Some(id), false), id),
+            ),
+            (
+                dwo_path.into(),
+                dwarf_elf(&dwarf_parts("dwo_name", BASE, Some(DWO_ID), false), true),
+            ),
+        ]);
+        let loader = retained_loader::Loader::new(main_path, &arena).unwrap();
         assert_eq!(frame_names(&loader, BASE + 1), [expected]);
         if id == DWO_ID {
             assert_eq!(*opened.lock().unwrap(), [main_path, dwp_path]);
@@ -338,24 +326,17 @@ fn loader_dwp_precedes_valid_dwo() {
 #[test]
 fn loader_required_callback_errors_propagate() {
     let error = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "opener rejected");
-    assert!(
-        retained_loader::Loader::new_with_opener("main", move |_| Err(error().into())).is_err()
-    );
+    let arena = retained_loader::LoaderArena::with_opener(move |_| Err(error().into()));
+    assert!(retained_loader::Loader::new("main", &arena).is_err());
     let bytes = elf(&[]);
-    assert!(
-        retained_loader::Loader::new_with_sup_and_opener(
-            "main",
-            Some(Path::new("sup")),
-            move |path| {
-                if path == Path::new("main") {
-                    Ok(Arc::clone(&bytes))
-                } else {
-                    Err(error().into())
-                }
-            }
-        )
-        .is_err()
-    );
+    let arena = retained_loader::LoaderArena::with_opener(move |path| {
+        if path == Path::new("main") {
+            Ok(Arc::clone(&bytes))
+        } else {
+            Err(error().into())
+        }
+    });
+    assert!(retained_loader::Loader::new_with_sup("main", Some(Path::new("sup")), &arena).is_err());
 }
 
 fn word(bytes: &mut Vec<u8>, value: u32) {
@@ -500,27 +481,21 @@ fn loader_dsym_callback_requires_matching_uuid() {
         &[],
     );
     {
-        let (loader, opened) = loader(
-            &main_path,
-            None,
-            vec![
-                (main_path.clone(), Arc::clone(&main)),
-                (wrong_path.clone(), Arc::clone(&wrong)),
-            ],
-        );
+        let (arena, opened) = loader_arena(vec![
+            (main_path.clone(), Arc::clone(&main)),
+            (wrong_path.clone(), Arc::clone(&wrong)),
+        ]);
+        let loader = retained_loader::Loader::new(&main_path, &arena).unwrap();
         assert!(frame_names(&loader, BASE + 1).is_empty());
         assert!(opened.lock().unwrap().contains(&wrong_path));
     }
     std::fs::write(&right_path, b"not an object either").unwrap();
-    let (loader, opened) = loader(
-        &main_path,
-        None,
-        vec![
-            (main_path.clone(), main),
-            (wrong_path, wrong),
-            (right_path.clone(), right),
-        ],
-    );
+    let (arena, opened) = loader_arena(vec![
+        (main_path.clone(), main),
+        (wrong_path, wrong),
+        (right_path.clone(), right),
+    ]);
+    let loader = retained_loader::Loader::new(&main_path, &arena).unwrap();
     assert_eq!(frame_names(&loader, BASE + 1), ["matching_uuid"]);
     assert!(opened.lock().unwrap().contains(&right_path));
 }
@@ -654,11 +629,9 @@ fn loader_lazy_macho_object_and_archive_member_relocations() {
         } else {
             member
         };
-        let (loader, opened) = loader(
-            main_path,
-            None,
-            vec![(main_path.into(), main), (object_path.into(), data)],
-        );
+        let (arena, opened) =
+            loader_arena(vec![(main_path.into(), main), (object_path.into(), data)]);
+        let loader = retained_loader::Loader::new(main_path, &arena).unwrap();
         assert!(!opened.lock().unwrap().contains(&object_path.to_path_buf()));
         assert_eq!(frame_names(&loader, BASE + 1), ["relocated_member"]);
         assert_eq!(opened.lock().unwrap().last().unwrap(), object_path);
@@ -681,7 +654,8 @@ fn loader_default_constructor_still_loads_regular_dwarf() {
         dwarf_elf(&dwarf_parts("default_name", BASE, None, false), false).as_slice(),
     )
     .unwrap();
-    let loader = retained_loader::Loader::new(&path).unwrap();
+    let arena = retained_loader::LoaderArena::default();
+    let loader = retained_loader::Loader::new(&path, &arena).unwrap();
     // Owned bytes remain valid even if the on-disk file is truncated or removed.
     std::fs::write(&path, b"").unwrap();
     assert_eq!(frame_names(&loader, BASE + 1), ["default_name"]);
@@ -691,7 +665,8 @@ fn loader_default_constructor_still_loads_regular_dwarf() {
 fn loader_find_location_range_handles_inverted_and_saturating_bounds() {
     let main_path = Path::new("snapshot-main.so");
     let main = dwarf_elf(&dwarf_parts("range_fn", BASE, None, false), false);
-    let (loader, _) = loader(main_path, None, vec![(main_path.into(), main)]);
+    let (arena, _) = loader_arena(vec![(main_path.into(), main)]);
+    let loader = retained_loader::Loader::new(main_path, &arena).unwrap();
     assert_eq!(
         loader.find_location_range(BASE + 16, BASE).unwrap().count(),
         0

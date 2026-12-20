@@ -33,7 +33,7 @@ type Result<T> = std::result::Result<T, Error>;
 type Opener = dyn Fn(&Path) -> Result<Arc<Vec<u8>>> + Send + Sync;
 
 #[derive(Default)]
-struct LoaderArena {
+pub struct LoaderArena {
     data: Arena<Vec<u8>>,
     input: Arena<Arc<Vec<u8>>>,
     relocation: Arena<LoaderRelocationMap>,
@@ -41,6 +41,22 @@ struct LoaderArena {
 }
 
 impl LoaderArena {
+    /// Create an arena with a custom opener retained for the primary and
+    /// auxiliary object inputs.
+    ///
+    /// Returned bytes are retained without copying. Sharing a read buffer via
+    /// `Arc::new(vec)` avoids the buffer copy required to convert a `Vec<u8>`
+    /// to `Arc<[u8]>`.
+    pub fn with_opener<F>(opener: F) -> Self
+    where
+        F: Fn(&Path) -> Result<Arc<Vec<u8>>> + Send + Sync + 'static,
+    {
+        Self {
+            opener: Some(Box::new(opener)),
+            ..Self::default()
+        }
+    }
+
     fn open(&self, path: &Path) -> Result<Arc<Vec<u8>>> {
         if let Some(opener) = &self.opener {
             opener(path)
@@ -57,149 +73,16 @@ impl LoaderArena {
 
 /// A loader for the DWARF data required for a `Context`.
 ///
-/// For performance reasons, a [`Context`] normally borrows the input data.
-/// However, that means the input data must outlive the `Context`, which
-/// is inconvenient for long-lived `Context`s.
-/// This loader uses an arena to store the input data, together with the
-/// `Context` itself. This ensures that the input data lives as long as
-/// the `Context`.
+/// The loader borrows backing allocations from a caller-owned [`LoaderArena`]
+/// so all parsed `object`, `gimli`, and `addr2line` views stay zero-copy
+/// without self-referential lifetime erasure.
 ///
 /// The loader performs some additional tasks:
 /// - Loads the symbol table from the executable file (see [`Self::find_symbol`]).
 /// - Loads Mach-O dSYM files that are located next to the executable file.
 /// - Locates and loads split DWARF files (DWO and DWP).
-pub struct Loader {
-    // Field declaration order is load-bearing: `internal` borrows heap-stable
-    // allocations owned by `arena`, so `internal` must be declared first so
-    // Rust drops it before `arena`.
-    internal: LoaderInternal<'static>,
-    arena: LoaderArena,
-}
-
-impl Loader {
-    /// Load the DWARF data for an executable file and create a `Context`.
-    #[inline]
-    pub fn new(path: impl AsRef<Path>) -> Result<Self> {
-        Self::with_arena(path.as_ref(), None, LoaderArena::default())
-    }
-
-    /// Load executable data using an opener retained for all auxiliary files.
-    ///
-    /// The opener is called for the main executable, dSYM candidates, DWP files,
-    /// and lazily loaded DWO and Mach-O object/archive files. Returned bytes are
-    /// retained without copying. Sharing a read buffer via `Arc::new(vec)` also
-    /// avoids the buffer copy required to convert a `Vec<u8>` to `Arc<[u8]>`.
-    /// Directory discovery still uses the filesystem.
-    /// Optional-file errors are ignored in the same cases as [`Self::new`].
-    pub fn new_with_opener<F>(path: impl AsRef<Path>, opener: F) -> Result<Self>
-    where
-        F: Fn(&Path) -> Result<Arc<Vec<u8>>> + Send + Sync + 'static,
-    {
-        Self::new_with_sup_and_opener(path, None::<&Path>, opener)
-    }
-
-    /// Like [`Self::new_with_opener`], also using a supplementary object file.
-    ///
-    /// Main and explicitly requested supplementary file errors are propagated.
-    pub fn new_with_sup_and_opener<F>(
-        path: impl AsRef<Path>,
-        sup_path: Option<&Path>,
-        opener: F,
-    ) -> Result<Self>
-    where
-        F: Fn(&Path) -> Result<Arc<Vec<u8>>> + Send + Sync + 'static,
-    {
-        let arena = LoaderArena {
-            opener: Some(Box::new(opener)),
-            ..LoaderArena::default()
-        };
-        Self::with_arena(path.as_ref(), sup_path, arena)
-    }
-
-    fn with_arena(path: &Path, sup_path: Option<&Path>, arena: LoaderArena) -> Result<Self> {
-        let internal = LoaderInternal::new(path, sup_path, &arena)?;
-        // SAFETY: Every borrowed reference inside `internal` points exclusively
-        // to heap-stable allocations owned by `arena` (backing buffers of
-        // `Arc<Vec<u8>>`/`Vec<u8>` or elements inside `typed_arena::Arena` heap
-        // chunks, which never relocate when `Loader` or `LoaderArena` is moved).
-        // `internal` is declared before `arena` on `Loader`, so Rust drops
-        // `internal` completely before `arena` frees those allocations.
-        // `internal` is private and only accessed through `borrow_internal`,
-        // which re-ties the erased lifetime to `&'a self`.
-        let internal = unsafe {
-            core::mem::transmute::<LoaderInternal<'_>, LoaderInternal<'static>>(internal)
-        };
-        Ok(Loader { internal, arena })
-    }
-
-    fn borrow_internal<'a, F, T>(&'a self, f: F) -> T
-    where
-        F: FnOnce(&'a LoaderInternal<'a>, &'a LoaderArena) -> T,
-    {
-        // SAFETY: `self.internal` borrows only from `self.arena`, which outlives
-        // `self.internal` and stays alive for all of `'a`. Shortening the erased
-        // `'static` lifetime to `'a` prevents any returned reference from
-        // outliving `&'a self`. Although `LoaderInternal` is invariant in its
-        // lifetime due to `OnceCell<Option<ObjectContext<'a>>>`, `objects` is
-        // private and only populated via `ObjectContext::new` using `self.arena`,
-        // preserving the invariant that all stored references come from `self.arena`.
-        let internal = unsafe {
-            core::mem::transmute::<&LoaderInternal<'static>, &'a LoaderInternal<'a>>(&self.internal)
-        };
-        f(internal, &self.arena)
-    }
-
-    /// Get the base address used for relative virtual addresses.
-    ///
-    /// Currently this is only non-zero for PE.
-    pub fn relative_address_base(&self) -> u64 {
-        self.borrow_internal(|i, _arena| i.relative_address_base)
-    }
-
-    /// Find the source file and line corresponding to the given virtual memory address.
-    ///
-    /// This calls [`Context::find_location`] with the given address.
-    pub fn find_location(&self, probe: u64) -> Result<Option<Location<'_>>> {
-        self.borrow_internal(|i, arena| i.find_location(probe, arena))
-    }
-
-    /// Return source file and lines for a range of addresses.
-    ///
-    /// This calls [`Context::find_location_range`] with the given range.
-    pub fn find_location_range(
-        &self,
-        probe_low: u64,
-        probe_high: u64,
-    ) -> Result<LocationRangeIter<'_, impl gimli::Reader + '_>> {
-        self.borrow_internal(|i, arena| i.find_location_range(probe_low, probe_high, arena))
-    }
-
-    /// Return an iterator for the function frames corresponding to the given virtual
-    /// memory address.
-    ///
-    /// This calls [`Context::find_frames`] with the given address.
-    pub fn find_frames(&self, probe: u64) -> Result<FrameIter<'_, impl gimli::Reader + '_>> {
-        self.borrow_internal(|i, arena| i.find_frames(probe, arena))
-    }
-
-    /// Find the symbol table entry corresponding to the given virtual memory address.
-    /// Return the symbol name.
-    pub fn find_symbol(&self, probe: u64) -> Option<&str> {
-        self.find_symbol_info(probe).map(|symbol| symbol.name)
-    }
-
-    /// Find the symbol table entry corresponding to the given virtual memory address.
-    pub fn find_symbol_info(&self, probe: u64) -> Option<Symbol<'_>> {
-        self.borrow_internal(|i, _arena| i.find_symbol_info(probe))
-    }
-
-    /// Get the address of a section
-    pub fn get_section_range(&self, section_name: &[u8]) -> Option<gimli::Range> {
-        self.borrow_internal(|i, _arena| i.get_section_range(section_name))
-    }
-}
-
-struct LoaderInternal<'a> {
+pub struct Loader<'a> {
+    arena: &'a LoaderArena,
     ctx: Context<LoaderReader<'a>>,
     object: object::File<'a>,
     relative_address_base: u64,
@@ -211,8 +94,25 @@ struct LoaderInternal<'a> {
     objects: Vec<OnceCell<Option<ObjectContext<'a>>>>,
 }
 
-impl<'a> LoaderInternal<'a> {
-    fn new(path: &Path, sup_path: Option<&Path>, arena: &'a LoaderArena) -> Result<Self> {
+impl<'a> Loader<'a> {
+    /// Load the DWARF data for an executable file and create a `Context`
+    /// backed by `arena`.
+    #[inline]
+    pub fn new(path: impl AsRef<Path>, arena: &'a LoaderArena) -> Result<Self> {
+        Self::new_with_sup(path.as_ref(), None, arena)
+    }
+
+    /// Load executable data using `arena`, also loading a supplementary object
+    /// file when provided.
+    ///
+    /// Main and explicitly requested supplementary file errors are propagated.
+    /// Optional-file errors are ignored in the same cases as [`Self::new`].
+    pub fn new_with_sup(
+        path: impl AsRef<Path>,
+        sup_path: Option<&Path>,
+        arena: &'a LoaderArena,
+    ) -> Result<Self> {
+        let path = path.as_ref();
         let object = object::File::parse(arena.load(path)?)?;
 
         let relative_address_base = object.relative_address_base();
@@ -303,7 +203,8 @@ impl<'a> LoaderInternal<'a> {
             .ok()
         })();
 
-        Ok(LoaderInternal {
+        Ok(Loader {
+            arena,
             ctx,
             object,
             relative_address_base,
@@ -314,32 +215,43 @@ impl<'a> LoaderInternal<'a> {
         })
     }
 
-    fn ctx(&self, probe: u64, arena: &'a LoaderArena) -> (&Context<LoaderReader<'a>>, u64) {
-        self.object_ctx(probe, arena).unwrap_or((&self.ctx, probe))
+    /// Get the base address used for relative virtual addresses.
+    ///
+    /// Currently this is only non-zero for PE.
+    pub fn relative_address_base(&self) -> u64 {
+        self.relative_address_base
     }
 
-    fn object_ctx(
-        &self,
-        probe: u64,
-        arena: &'a LoaderArena,
-    ) -> Option<(&Context<LoaderReader<'a>>, u64)> {
+    fn ctx(&self, probe: u64) -> (&Context<LoaderReader<'a>>, u64) {
+        self.object_ctx(probe).unwrap_or((&self.ctx, probe))
+    }
+
+    fn object_ctx(&self, probe: u64) -> Option<(&Context<LoaderReader<'a>>, u64)> {
         let symbol = self.object_map.get(probe)?;
         let object_context = self
             .objects
             .get(symbol.object_index())?
-            .get_or_init(|| ObjectContext::new(symbol.object(&self.object_map), arena))
+            .get_or_init(|| ObjectContext::new(symbol.object(&self.object_map), self.arena))
             .as_ref()?;
         object_context.ctx(symbol.name(), probe.checked_sub(symbol.address())?)
     }
 
-    fn find_symbol_info(&self, probe: u64) -> Option<Symbol<'a>> {
+    /// Find the symbol table entry corresponding to the given virtual memory address.
+    /// Return the symbol name.
+    pub fn find_symbol(&self, probe: u64) -> Option<&str> {
+        self.find_symbol_info(probe).map(|symbol| symbol.name)
+    }
+
+    /// Find the symbol table entry corresponding to the given virtual memory address.
+    pub fn find_symbol_info(&self, probe: u64) -> Option<Symbol<'a>> {
         self.symbols.containing(probe).map(|x| Symbol {
             name: x.name(),
             address: x.address(),
         })
     }
 
-    fn get_section_range(&self, section_name: &[u8]) -> Option<gimli::Range> {
+    /// Get the address of a section
+    pub fn get_section_range(&self, section_name: &[u8]) -> Option<gimli::Range> {
         self.object
             .section_by_name_bytes(section_name)
             .and_then(|section| {
@@ -349,29 +261,34 @@ impl<'a> LoaderInternal<'a> {
             })
     }
 
-    fn find_location(&'a self, probe: u64, arena: &'a LoaderArena) -> Result<Option<Location<'a>>> {
-        let (ctx, probe) = self.ctx(probe, arena);
+    /// Find the source file and line corresponding to the given virtual memory address.
+    ///
+    /// This calls [`Context::find_location`] with the given address.
+    pub fn find_location(&self, probe: u64) -> Result<Option<Location<'_>>> {
+        let (ctx, probe) = self.ctx(probe);
         Ok(ctx.find_location(probe)?)
     }
 
-    fn find_location_range(
+    /// Return source file and lines for a range of addresses.
+    ///
+    /// This calls [`Context::find_location_range`] with the given range.
+    pub fn find_location_range(
         &self,
         probe_low: u64,
         probe_high: u64,
-        arena: &'a LoaderArena,
-    ) -> Result<LocationRangeIter<'_, LoaderReader<'a>>> {
-        let (ctx, probe) = self.ctx(probe_low, arena);
+    ) -> Result<LocationRangeIter<'_, impl gimli::Reader + '_>> {
+        let (ctx, probe) = self.ctx(probe_low);
         // TODO: handle ranges that cover multiple objects
         let probe_high = probe.saturating_add(probe_high.saturating_sub(probe_low));
         Ok(ctx.find_location_range(probe, probe_high)?)
     }
 
-    fn find_frames(
-        &self,
-        probe: u64,
-        arena: &'a LoaderArena,
-    ) -> Result<FrameIter<'_, LoaderReader<'a>>> {
-        let (ctx, probe) = self.ctx(probe, arena);
+    /// Return an iterator for the function frames corresponding to the given virtual
+    /// memory address.
+    ///
+    /// This calls [`Context::find_frames`] with the given address.
+    pub fn find_frames(&self, probe: u64) -> Result<FrameIter<'_, impl gimli::Reader + '_>> {
+        let (ctx, probe) = self.ctx(probe);
         let mut frames = ctx.find_frames(probe);
         loop {
             let (load, continuation) = match frames {
@@ -379,7 +296,7 @@ impl<'a> LoaderInternal<'a> {
                 LookupResult::Load { load, continuation } => (load, continuation),
             };
 
-            let r = self.load_dwo(&load, arena)?;
+            let r = self.load_dwo(&load)?;
             frames = continuation.resume(r);
         }
     }
@@ -387,7 +304,6 @@ impl<'a> LoaderInternal<'a> {
     fn load_dwo(
         &self,
         load: &SplitDwarfLoad<LoaderReader<'a>>,
-        arena: &'a LoaderArena,
     ) -> Result<Option<Arc<gimli::Dwarf<LoaderReader<'a>>>>> {
         // Load the DWO file from the DWARF package, if available.
         if let Some(dwp) = self.dwarf_package.as_ref()
@@ -408,14 +324,14 @@ impl<'a> LoaderInternal<'a> {
 
         // Load the DWO file, ignoring errors.
         let dwo = (|| {
-            let object = object::File::parse(arena.load(&path).ok()?).ok()?;
+            let object = object::File::parse(self.arena.load(&path).ok()?).ok()?;
             let endian = if object.is_little_endian() {
                 gimli::RunTimeEndian::Little
             } else {
                 gimli::RunTimeEndian::Big
             };
             let mut dwo_dwarf =
-                gimli::Dwarf::load(|id| load_section(id.dwo_name(), &object, endian, arena))
+                gimli::Dwarf::load(|id| load_section(id.dwo_name(), &object, endian, self.arena))
                     .ok()?;
             let dwo_unit_header = dwo_dwarf.units().next().ok()??;
             let dwo_unit = dwo_dwarf.unit(dwo_unit_header).ok()?;

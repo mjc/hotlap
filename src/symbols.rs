@@ -5251,7 +5251,7 @@ impl SymbolResolver for RustAddr2lineResolver {
             };
             let main_path = path.to_path_buf();
             let main_bytes = Arc::clone(&object_metadata.object_bytes);
-            let Ok(loader) = retained_loader::Loader::new_with_opener(path, move |requested| {
+            let arena = retained_loader::LoaderArena::with_opener(move |requested| {
                 if requested == main_path {
                     return Ok(Arc::clone(&main_bytes));
                 }
@@ -5265,7 +5265,8 @@ impl SymbolResolver for RustAddr2lineResolver {
                     )
                     .into()
                 })
-            }) else {
+            });
+            let Ok(loader) = retained_loader::Loader::new(path, &arena) else {
                 continue;
             };
             for index in indexes {
@@ -7004,12 +7005,12 @@ fn symbol_candidate_from_object_symbol(
     }
 }
 
-fn rust_addr2line_frame_name(loader: &retained_loader::Loader, address: u64) -> Option<String> {
+fn rust_addr2line_frame_name(loader: &retained_loader::Loader<'_>, address: u64) -> Option<String> {
     rust_addr2line_frame_names(loader, address).and_then(|frames| frames.into_iter().last())
 }
 
 fn rust_addr2line_frame_names(
-    loader: &retained_loader::Loader,
+    loader: &retained_loader::Loader<'_>,
     address: u64,
 ) -> Option<Vec<String>> {
     let mut frames = loader.find_frames(address).ok()?;
