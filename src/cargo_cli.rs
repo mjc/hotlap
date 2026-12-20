@@ -87,20 +87,38 @@ impl CargoHotlapCommand {
             Self::Async(args) => (ProfileKind::Async, args),
         };
 
-        let target_kind = auto_select_target(&mut args)?;
-        let artifacts = build(&args, &target_kind, runner)?;
-        let command = workload(&args, &artifacts)?;
+        let attach_only = kind == ProfileKind::Async
+            && args.tokio_console_addr.is_some()
+            && args.package.is_none()
+            && args.manifest_path.is_none()
+            && args.bin.is_none()
+            && args.example.is_none()
+            && args.test.is_none()
+            && args.bench.is_none()
+            && args.unit_test.is_none()
+            && args.unit_bench.is_none()
+            && args.trailing_arguments.is_empty();
+        let (artifacts, command) = if attach_only {
+            (Vec::new(), Vec::new())
+        } else {
+            let target_kind = auto_select_target(&mut args)?;
+            let artifacts = build(&args, &target_kind, runner)?;
+            let command = workload(&args, &artifacts)?;
+            (artifacts, command)
+        };
         let mut async_backend = args.async_backend;
         if kind == ProfileKind::Async
+            && !attach_only
             && matches!(
                 async_backend,
                 None | Some(crate::cli::AsyncBackendChoice::Auto)
             )
             && args.tokio_console_addr.is_none()
+            && args.offcpu_method.is_none()
         {
-            let selected_package =
-                selected_artifact_package(&args, &artifacts).or(args.package.as_deref());
-            let include_dev_deps = args.test.is_some()
+            let selected_package_id = selected_artifact_package(&args, &artifacts);
+            let include_dev_deps = args.example.is_some()
+                || args.test.is_some()
                 || args.unit_test.is_some()
                 || args.bench.is_some()
                 || args.unit_bench.is_some();
@@ -108,7 +126,8 @@ impl CargoHotlapCommand {
                 crate::backends::async_runtime::inspect_tokio_console_prereqs_for_query(
                     &crate::backends::async_runtime::CargoPrereqQuery {
                         manifest_path: args.manifest_path.as_deref(),
-                        package: selected_package,
+                        package_id: selected_package_id,
+                        package: args.package.as_deref(),
                         features: args.features.as_deref(),
                         no_default_features: args.no_default_features,
                         target: args.target.as_deref(),
@@ -538,7 +557,7 @@ where
 fn selected_artifact_package<'a>(
     args: &CargoRunArgs,
     artifacts: &'a [Artifact],
-) -> Option<&'a str> {
+) -> Option<&'a cargo_metadata::PackageId> {
     let (kind, target): (&[TargetKind], &str) = match args {
         CargoRunArgs {
             bin: Some(target), ..
@@ -567,7 +586,7 @@ fn selected_artifact_package<'a>(
         ),
         _ => return None,
     };
-    let pkg_id = artifacts.iter().find_map(|artifact| {
+    artifacts.iter().find_map(|artifact| {
         artifact.executable.as_deref()?;
         if artifact.target.name == target
             && artifact
@@ -576,17 +595,11 @@ fn selected_artifact_package<'a>(
                 .iter()
                 .any(|artifact_kind| kind.contains(artifact_kind))
         {
-            Some(artifact.package_id.repr.as_str())
+            Some(&artifact.package_id)
         } else {
             None
         }
-    })?;
-    // Cargo PackageId repr format is "<path>+<url>#<name>@<version>" or "<name> <version> (...)".
-    pkg_id
-        .rsplit('#')
-        .next()
-        .and_then(|s| s.split('@').next())
-        .or_else(|| pkg_id.split_whitespace().next())
+    })
 }
 
 fn workload(args: &CargoRunArgs, artifacts: &[Artifact]) -> BackendResult<Vec<String>> {

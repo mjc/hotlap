@@ -33,12 +33,18 @@ const KILL_GRACE_TIMEOUT: Duration = Duration::from_millis(150);
 struct OwnedChild {
     child: tokio::process::Child,
     pgid: Option<i32>,
-    exited: bool,
+    leader_exited: bool,
+    reaped: bool,
     exit_code: Option<i32>,
+    #[cfg(unix)]
+    terminal: Option<crate::process::TerminalForeground>,
 }
 
 impl OwnedChild {
-    fn new(child: tokio::process::Child) -> Self {
+    fn new(
+        child: tokio::process::Child,
+        #[cfg(unix)] terminal: Option<crate::process::TerminalForeground>,
+    ) -> Self {
         #[cfg(unix)]
         let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
         #[cfg(not(unix))]
@@ -46,29 +52,84 @@ impl OwnedChild {
         Self {
             child,
             pgid,
-            exited: false,
+            leader_exited: false,
+            reaped: false,
             exit_code: None,
+            #[cfg(unix)]
+            terminal,
         }
     }
 
-    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
-        if self.exited {
-            return Ok(None);
+    fn pgid(&self) -> Option<i32> {
+        self.pgid
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<bool> {
+        if self.leader_exited {
+            return Ok(false);
         }
-        if let Some(status) = self.child.try_wait()? {
-            self.exited = true;
-            self.exit_code = status.code();
-            return Ok(Some(status));
+        #[cfg(unix)]
+        {
+            if let Some(pid) = self.child.id() {
+                let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+                loop {
+                    // SAFETY: P_PID checks our unreaped child without reaping it (WNOWAIT),
+                    // keeping the process group ID pinned until terminate_and_wait cleans up.
+                    let rc = unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            pid as libc::id_t,
+                            info.as_mut_ptr(),
+                            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                        )
+                    };
+                    if rc == 0 {
+                        break;
+                    }
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                // SAFETY: waitid returned 0, initializing info.
+                let info = unsafe { info.assume_init() };
+                // SAFETY: reading si_pid on a zeroed/populated siginfo_t is safe.
+                if unsafe { info.si_pid() } == 0 {
+                    return Ok(false);
+                }
+                self.leader_exited = true;
+                // SAFETY: si_pid != 0 means waitid populated si_code and si_status.
+                let code = if info.si_code == libc::CLD_EXITED {
+                    Some(unsafe { info.si_status() })
+                } else {
+                    None
+                };
+                self.exit_code = code;
+                return Ok(true);
+            }
+            Ok(false)
         }
-        Ok(None)
+        #[cfg(not(unix))]
+        {
+            if let Some(status) = self.child.try_wait()? {
+                self.leader_exited = true;
+                self.reaped = true;
+                self.exit_code = status.code();
+                return Ok(true);
+            }
+            Ok(false)
+        }
     }
 
     fn signal_group(&self, sig: i32) {
         #[cfg(unix)]
-        if let Some(pgid) = self.pgid
+        if !self.reaped
+            && let Some(pgid) = self.pgid
             && pgid > 0
         {
-            // SAFETY: child was spawned into its own process group via process_group(0).
+            // SAFETY: child was spawned into its own process group via process_group(0)
+            // and the leader has not been reaped yet, pinning pgid.
             unsafe {
                 let _ = libc::kill(-pgid, sig);
             }
@@ -78,43 +139,49 @@ impl OwnedChild {
     }
 
     async fn terminate_and_wait(&mut self) {
-        if self.exited {
+        if self.reaped {
             return;
         }
         #[cfg(unix)]
-        self.signal_group(libc::SIGTERM);
-        if !self.exited {
-            match tokio::time::timeout(KILL_GRACE_TIMEOUT, self.child.wait()).await {
-                Ok(Ok(status)) => {
-                    self.exited = true;
-                    self.exit_code = status.code();
-                    return;
+        if !self.leader_exited {
+            self.signal_group(libc::SIGTERM);
+            let grace_deadline = Instant::now() + KILL_GRACE_TIMEOUT;
+            while !self.leader_exited && Instant::now() < grace_deadline {
+                if self.try_wait().unwrap_or(false) {
+                    break;
                 }
-                Ok(Err(_)) => {
-                    self.exited = true;
-                    return;
-                }
-                Err(_) => {}
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
+        // Always SIGKILL the entire group while the leader is still unreaped so
+        // descendants that outlived the leader or ignored SIGTERM cannot survive.
         #[cfg(unix)]
         self.signal_group(libc::SIGKILL);
-        let _ = self.child.start_kill();
+        if !self.leader_exited {
+            let _ = self.child.start_kill();
+        }
         if let Ok(Ok(status)) = tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, self.child.wait()).await
+            && self.exit_code.is_none()
         {
             self.exit_code = status.code();
         }
-        self.exited = true;
+        self.leader_exited = true;
+        self.reaped = true;
+        #[cfg(unix)]
+        drop(self.terminal.take());
     }
 }
 
 impl Drop for OwnedChild {
     fn drop(&mut self) {
-        if !self.exited {
+        if !self.reaped {
             #[cfg(unix)]
             self.signal_group(libc::SIGKILL);
             let _ = self.child.start_kill();
+            self.reaped = true;
         }
+        #[cfg(unix)]
+        drop(self.terminal.take());
     }
 }
 
@@ -205,7 +272,7 @@ impl TokioConsoleBackend {
             &mut raw_file,
         )
         .await;
-        let outcome = match outcome {
+        let mut outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
                 terminate_if_present(&mut child).await;
@@ -218,15 +285,7 @@ impl TokioConsoleBackend {
             terminate_if_present(&mut child).await;
             return Err(error.into());
         }
-        let child_exit_status = finish_child(
-            child,
-            deadline,
-            outcome.duration_limited,
-            outcome.cancellation_signal.is_some(),
-            outcome.stream_error.is_some(),
-            outcome.exit_status,
-        )
-        .await?;
+        let child_exit_status = finish_child(child, deadline, &mut outcome).await?;
         let stdout = take_output(&mut stdout_handle).await;
         let stderr = take_output(&mut stderr_handle).await;
 
@@ -301,6 +360,21 @@ fn spawn_target(
             request.command[0]
         )
     })?;
+    #[cfg(unix)]
+    let terminal = if let Some(pgid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
+        let term = rustix::process::Pid::from_raw(pgid)
+            .and_then(|pid| crate::process::TerminalForeground::handoff(pid).ok().flatten());
+        if term.is_some() {
+            // Resume if the child read from the terminal before foreground handoff (SIGTTIN).
+            // SAFETY: child has not been waited on yet, pinning pgid.
+            unsafe {
+                let _ = libc::kill(pgid, libc::SIGCONT);
+            }
+        }
+        term
+    } else {
+        None
+    };
     let stdout_handle = child.stdout.take().map(|mut out| {
         tokio::spawn(async move {
             let mut buf = Vec::new();
@@ -315,7 +389,15 @@ fn spawn_target(
             buf
         })
     });
-    Ok((Some(OwnedChild::new(child)), stdout_handle, stderr_handle))
+    Ok((
+        Some(OwnedChild::new(
+            child,
+            #[cfg(unix)]
+            terminal,
+        )),
+        stdout_handle,
+        stderr_handle,
+    ))
 }
 
 async fn run_cancellable<T>(
@@ -362,13 +444,17 @@ async fn wait_for_client(
             write_failure_logs(layout, &stdout, &stderr, &message)?;
             return Err(message.into());
         }
-        let connect_err =
-            match run_cancellable(connect_deadline, Box::pin(connect_client(endpoint))).await {
-                Ok((Ok(client), _)) => {
-                    // Reject a connection answered by another process after the child already exited.
-                    if let Some(c) = child.as_mut()
-                        && c.try_wait()?.is_some()
-                    {
+        let connect_err = match run_cancellable(
+            connect_deadline,
+            Box::pin(connect_client(endpoint)),
+        )
+        .await
+        {
+            Ok((Ok(client), _)) => {
+                // Reject a connection answered by another process after the child exited or
+                // (on Linux) whose listening socket does not belong to the child's group.
+                if let Some(c) = child.as_mut() {
+                    if c.try_wait()? {
                         let stdout = take_output(stdout_handle).await;
                         let stderr = take_output(stderr_handle).await;
                         let message = format!(
@@ -378,23 +464,32 @@ async fn wait_for_client(
                         write_failure_logs(layout, &stdout, &stderr, &message)?;
                         return Err(message.into());
                     }
-                    return Ok(client);
-                }
-                Ok((Err(error), _)) => error.to_string(),
-                Err(CancelOrTimeout::Cancelled(sig)) => {
-                    if let Some(mut c) = child.take() {
-                        c.terminate_and_wait().await;
+                    if let Some(pgid) = c.pgid()
+                        && let Err(message) = verify_tcp_endpoint_owned_by_group(endpoint, pgid)
+                    {
+                        let stdout = take_output(stdout_handle).await;
+                        let stderr = take_output(stderr_handle).await;
+                        write_failure_logs(layout, &stdout, &stderr, &message)?;
+                        return Err(message.into());
                     }
-                    let stdout = take_output(stdout_handle).await;
-                    let stderr = take_output(stderr_handle).await;
-                    let message = format!("tokio-console capture cancelled by signal {sig}");
-                    write_failure_logs(layout, &stdout, &stderr, &message)?;
-                    return Err(message.into());
                 }
-                Err(CancelOrTimeout::TimedOut) => "connect timed out".to_owned(),
-            };
+                return Ok(client);
+            }
+            Ok((Err(error), _)) => error.to_string(),
+            Err(CancelOrTimeout::Cancelled(sig)) => {
+                if let Some(mut c) = child.take() {
+                    c.terminate_and_wait().await;
+                }
+                let stdout = take_output(stdout_handle).await;
+                let stderr = take_output(stderr_handle).await;
+                let message = format!("tokio-console capture cancelled by signal {sig}");
+                write_failure_logs(layout, &stdout, &stderr, &message)?;
+                return Err(message.into());
+            }
+            Err(CancelOrTimeout::TimedOut) => "connect timed out".to_owned(),
+        };
         let exited = if let Some(c) = child.as_mut() {
-            c.try_wait()?.is_some()
+            c.try_wait()?
         } else {
             false
         };
@@ -481,9 +576,9 @@ async fn stream_updates(
             break;
         }
         if let Some(c) = child.as_mut()
-            && let Some(status) = c.try_wait()?
+            && c.try_wait()?
         {
-            exit_status = status.code();
+            exit_status = c.exit_code;
             if let Ok(Ok(Some(update))) =
                 tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, stream.message()).await
             {
@@ -502,22 +597,22 @@ async fn stream_updates(
             Ok(Ok(None)) => break,
             Ok(Err(status)) => {
                 let child_exited = if let Some(c) = child.as_mut()
-                    && let Some(exit) = c.try_wait()?
+                    && c.try_wait()?
                 {
-                    exit_status = exit.code();
+                    exit_status = c.exit_code;
                     true
                 } else {
                     false
                 };
                 let status_text = status.to_string();
                 let lowered = status_text.to_ascii_lowercase();
-                let clean_disconnect = aggregator.updates_received > 0
-                    && (child_exited
-                        || (child.is_none()
-                            && (lowered.contains("broken pipe")
-                                || lowered.contains("connection reset")
-                                || lowered.contains("h2 protocol error")
-                                || lowered.contains("unexpected eof"))));
+                let clean_disconnect = is_clean_stream_disconnect(
+                    aggregator.updates_received,
+                    status.code(),
+                    &lowered,
+                    child_exited,
+                    child.is_none(),
+                );
                 if !clean_disconnect {
                     stream_error = Some(status_text);
                 }
@@ -534,44 +629,66 @@ async fn stream_updates(
     })
 }
 
+fn is_clean_stream_disconnect(
+    updates_received: u64,
+    code: tonic::Code,
+    lowered_status: &str,
+    child_exited: bool,
+    attaching: bool,
+) -> bool {
+    if updates_received == 0 {
+        return false;
+    }
+    if !matches!(
+        code,
+        tonic::Code::Unavailable | tonic::Code::Cancelled | tonic::Code::Unknown
+    ) {
+        return false;
+    }
+    let transport_disconnect = lowered_status.contains("broken pipe")
+        || lowered_status.contains("connection reset")
+        || lowered_status.contains("unexpected eof");
+    if child_exited {
+        return code == tonic::Code::Unavailable || transport_disconnect;
+    }
+    attaching && transport_disconnect
+}
+
 async fn finish_child(
     child: Option<OwnedChild>,
     deadline: Instant,
-    duration_limited: bool,
-    cancelled: bool,
-    stream_failed: bool,
-    observed: Option<i32>,
+    outcome: &mut StreamOutcome,
 ) -> BackendResult<Option<i32>> {
     let Some(mut c) = child else {
-        return Ok(observed);
+        return Ok(outcome.exit_status);
     };
-    if let Some(status) = c.try_wait()? {
-        return Ok(status.code());
-    }
-    if duration_limited || cancelled || stream_failed {
+    let should_stop = outcome.duration_limited
+        || outcome.cancellation_signal.is_some()
+        || outcome.stream_error.is_some();
+    if should_stop || c.leader_exited {
         c.terminate_and_wait().await;
         return Ok(c.exit_code);
     }
     loop {
-        if crate::process::cancellation_signal().is_some() || Instant::now() >= deadline {
+        if c.try_wait()? {
+            c.terminate_and_wait().await;
+            return Ok(c.exit_code);
+        }
+        if let Some(sig) = crate::process::cancellation_signal() {
+            outcome.cancellation_signal = Some(sig);
+            c.terminate_and_wait().await;
+            return Ok(c.exit_code);
+        }
+        if Instant::now() >= deadline {
+            outcome.duration_limited = true;
             c.terminate_and_wait().await;
             return Ok(c.exit_code);
         }
         let step = deadline
             .saturating_duration_since(Instant::now())
-            .min(CANCEL_POLL_INTERVAL);
-        match tokio::time::timeout(step, c.child.wait()).await {
-            Ok(Ok(status)) => {
-                c.exited = true;
-                c.exit_code = status.code();
-                return Ok(status.code());
-            }
-            Ok(Err(error)) => {
-                c.exited = true;
-                return Err(error.into());
-            }
-            Err(_) => {}
-        }
+            .min(CANCEL_POLL_INTERVAL)
+            .min(Duration::from_millis(20));
+        tokio::time::sleep(step).await;
     }
 }
 
@@ -697,10 +814,10 @@ fn build_capture_completion(
         } else {
             WorkloadOutcome::Unobserved
         }
-    } else if let Some(code) = child_exit_status {
-        WorkloadOutcome::Completed(code)
     } else if outcome.duration_limited {
         WorkloadOutcome::DurationLimited
+    } else if let Some(code) = child_exit_status {
+        WorkloadOutcome::Completed(code)
     } else {
         WorkloadOutcome::Incomplete
     };
@@ -761,19 +878,119 @@ fn resolve_endpoint(
     ))
 }
 
+fn endpoint_port_and_addrs(endpoint: &AsyncEndpoint) -> Option<(u16, Vec<std::net::SocketAddr>)> {
+    let AsyncEndpoint::Tcp(url) = endpoint else {
+        return None;
+    };
+    let uri = url.parse::<Uri>().ok()?;
+    let authority = uri.authority()?;
+    let host_port = authority.as_str();
+    let addrs: Vec<std::net::SocketAddr> = std::net::ToSocketAddrs::to_socket_addrs(host_port)
+        .ok()?
+        .collect();
+    let port = uri
+        .port_u16()
+        .or_else(|| addrs.first().map(std::net::SocketAddr::port))?;
+    Some((port, addrs))
+}
+
 fn ensure_tcp_endpoint_available(endpoint: &AsyncEndpoint) -> BackendResult<()> {
     let AsyncEndpoint::Tcp(url) = endpoint else {
         return Ok(());
     };
-    let host_port = url.strip_prefix("http://").unwrap_or(url);
-    if let Ok(addr) = host_port.parse::<std::net::SocketAddr>()
-        && std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok()
-    {
-        return Err(format!(
-            "endpoint {url} is already accepting connections; refusing to launch a command against an endpoint owned by another process (use attach mode without `-- <command>` or choose a free address)"
-        )
-        .into());
+    let Some((_, addrs)) = endpoint_port_and_addrs(endpoint) else {
+        return Ok(());
+    };
+    for addr in addrs {
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+            return Err(format!(
+                "endpoint {url} is already accepting connections; refusing to launch a command against an endpoint owned by another process (use attach mode without `-- <command>` or choose a free address)"
+            )
+            .into());
+        }
+        if let Err(err) = std::net::TcpListener::bind(addr)
+            && err.kind() == std::io::ErrorKind::AddrInUse
+        {
+            return Err(format!(
+                "endpoint {url} ({addr}) is already in use; refusing to launch a command against an endpoint owned by another process (use attach mode without `-- <command>` or choose a free address)"
+            )
+            .into());
+        }
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_tcp_endpoint_owned_by_group(endpoint: &AsyncEndpoint, pgid: i32) -> Result<(), String> {
+    let AsyncEndpoint::Tcp(url) = endpoint else {
+        return Ok(());
+    };
+    let Some((port, _)) = endpoint_port_and_addrs(endpoint) else {
+        return Ok(());
+    };
+    let mut inodes = std::collections::BTreeSet::new();
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(contents) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in contents.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 10 || cols[3] != "0A" {
+                continue;
+            }
+            let Some((_, port_hex)) = cols[1].rsplit_once(':') else {
+                continue;
+            };
+            if u16::from_str_radix(port_hex, 16).ok() == Some(port) && cols[9] != "0" {
+                inodes.insert(format!("socket:[{}]", cols[9]));
+            }
+        }
+    }
+    if inodes.is_empty() {
+        return Ok(());
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid_str) = file_name.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        let Some((_, after_comm)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = after_comm.split_whitespace();
+        let _state = fields.next();
+        let _ppid = fields.next();
+        if fields.next().and_then(|s| s.parse::<i32>().ok()) != Some(pgid) {
+            continue;
+        }
+        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Ok(target) = std::fs::read_link(fd.path())
+                && target.to_str().is_some_and(|s| inodes.contains(s))
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!(
+        "endpoint {url} is owned by another process outside the launched workload's process group; refusing to attribute its tasks"
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)]
+fn verify_tcp_endpoint_owned_by_group(_endpoint: &AsyncEndpoint, _pgid: i32) -> Result<(), String> {
     Ok(())
 }
 
@@ -1074,7 +1291,7 @@ impl ConsoleAggregator {
                 concrete_type,
                 location,
                 total_ops: 0,
-                busy_ns: 0,
+                busy_ns: None,
             });
     }
 
@@ -1571,5 +1788,109 @@ mod tests {
                 .trim()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn disconnect_classifier_rejects_protocol_and_internal_errors() {
+        assert!(!is_clean_stream_disconnect(
+            1,
+            tonic::Code::Internal,
+            "connection reset",
+            true,
+            false
+        ));
+        assert!(!is_clean_stream_disconnect(
+            1,
+            tonic::Code::Unknown,
+            "h2 protocol error: error reading a body from connection",
+            false,
+            true
+        ));
+        assert!(!is_clean_stream_disconnect(
+            0,
+            tonic::Code::Unavailable,
+            "broken pipe",
+            true,
+            false
+        ));
+        assert!(is_clean_stream_disconnect(
+            2,
+            tonic::Code::Unknown,
+            "broken pipe",
+            false,
+            true
+        ));
+        assert!(is_clean_stream_disconnect(
+            2,
+            tonic::Code::Unavailable,
+            "stream closed",
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn duration_limited_launch_overrides_zero_exit_code() {
+        let outcome = StreamOutcome {
+            stream_error: None,
+            duration_limited: true,
+            cancellation_signal: None,
+            exit_status: None,
+        };
+        let (completion, exit_status) = build_capture_completion(true, &outcome, false, Some(0));
+        assert_eq!(completion.workload, WorkloadOutcome::DurationLimited);
+        assert_eq!(exit_status, Some(0));
+    }
+
+    #[test]
+    fn endpoint_check_rejects_occupied_localhost_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = AsyncEndpoint::Tcp(format!("http://localhost:{port}"));
+        let err = ensure_tcp_endpoint_available(&endpoint).expect_err("occupied port must fail");
+        assert!(err.to_string().contains("already"));
+        drop(listener);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_child_kills_descendant_after_leader_exits() {
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("child.pid");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut cmd = tokio::process::Command::new("sh");
+            cmd.args([
+                "-c",
+                "sleep 30 & echo $! > \"$1\"; exit 0",
+                "sh",
+                pid_file.to_str().unwrap(),
+            ])
+            .process_group(0)
+            .kill_on_drop(true);
+            let child = cmd.spawn().unwrap();
+            let mut owned = OwnedChild::new(child, None);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !owned.try_wait().unwrap() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            while !pid_file.exists() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(owned.leader_exited, "leader should have exited");
+            let descendant_pid: i32 = std::fs::read_to_string(&pid_file)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            owned.terminate_and_wait().await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // SAFETY: kill(pid, 0) checks liveness without sending a signal.
+            let alive = unsafe { libc::kill(descendant_pid, 0) } == 0;
+            assert!(!alive, "descendant pid {descendant_pid} survived cleanup");
+        });
     }
 }

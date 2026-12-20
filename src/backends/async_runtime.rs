@@ -189,7 +189,8 @@ pub struct AsyncResourceSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
     pub total_ops: u64,
-    pub busy_ns: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_ns: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -452,29 +453,49 @@ pub fn config_enables_tokio_unstable(crate_root: &Path) -> bool {
 #[must_use]
 pub fn config_enables_tokio_unstable_for_target(crate_root: &Path, target: Option<&str>) -> bool {
     let active_target_section = target.map(|t| format!("[target.{t}]"));
+    let mut target_rustflags: Option<String> = None;
+    let mut build_rustflags: Option<String> = None;
     for dir in crate_root.ancestors() {
         for candidate in [dir.join(".cargo/config.toml"), dir.join(".cargo/config")] {
             let Ok(contents) = std::fs::read_to_string(candidate) else {
                 continue;
             };
-            if cargo_config_rustflags_contain_tokio_unstable(
-                &contents,
-                active_target_section.as_deref(),
-            ) {
-                return true;
+            let (file_target, file_build) =
+                extract_cargo_config_rustflags(&contents, active_target_section.as_deref());
+            if target_rustflags.is_none() {
+                target_rustflags = file_target;
+            }
+            if build_rustflags.is_none() {
+                build_rustflags = file_build;
             }
         }
     }
-    false
+    // Match Cargo precedence: [target.<triple>].rustflags overrides [build].rustflags.
+    target_rustflags
+        .or(build_rustflags)
+        .is_some_and(|raw| rustflags_value_enables_tokio_unstable(&raw))
 }
 
-fn cargo_config_rustflags_contain_tokio_unstable(
+fn extract_cargo_config_rustflags(
     contents: &str,
     active_target_section: Option<&str>,
-) -> bool {
+) -> (Option<String>, Option<String>) {
+    let mut target_rustflags: Option<String> = None;
+    let mut build_rustflags: Option<String> = None;
     let mut section = String::new();
     let mut in_rustflags_array = false;
+    let mut array_section = String::new();
     let mut array_buf = String::new();
+    let record = |sec: &str,
+                  val: String,
+                  target_out: &mut Option<String>,
+                  build_out: &mut Option<String>| {
+        if active_target_section.is_some_and(|expected| sec == expected) {
+            *target_out = Some(val);
+        } else if sec == "[build]" {
+            *build_out = Some(val);
+        }
+    };
     for raw_line in contents.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -494,10 +515,12 @@ fn cargo_config_rustflags_contain_tokio_unstable(
             array_buf.push_str(line);
             if line.contains(']') {
                 in_rustflags_array = false;
-                if rustflags_value_enables_tokio_unstable(&array_buf) {
-                    return true;
-                }
-                array_buf.clear();
+                record(
+                    &array_section,
+                    std::mem::take(&mut array_buf),
+                    &mut target_rustflags,
+                    &mut build_rustflags,
+                );
             }
             continue;
         }
@@ -507,13 +530,19 @@ fn cargo_config_rustflags_contain_tokio_unstable(
             let value = value.trim();
             if value.starts_with('[') && !value.contains(']') {
                 in_rustflags_array = true;
+                section.clone_into(&mut array_section);
                 value.clone_into(&mut array_buf);
-            } else if rustflags_value_enables_tokio_unstable(value) {
-                return true;
+            } else {
+                record(
+                    &section,
+                    value.to_owned(),
+                    &mut target_rustflags,
+                    &mut build_rustflags,
+                );
             }
         }
     }
-    false
+    (target_rustflags, build_rustflags)
 }
 
 fn rustflags_value_enables_tokio_unstable(raw: &str) -> bool {
@@ -532,11 +561,26 @@ fn rustflags_value_enables_tokio_unstable(raw: &str) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct CargoPrereqQuery<'a> {
     pub manifest_path: Option<&'a Path>,
+    pub package_id: Option<&'a cargo_metadata::PackageId>,
     pub package: Option<&'a str>,
     pub features: Option<&'a str>,
     pub no_default_features: bool,
     pub target: Option<&'a str>,
     pub include_dev_deps: bool,
+}
+
+fn host_target_triple() -> Option<String> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = std::process::Command::new(rustc).arg("-vV").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("host: ").map(str::trim))
+        .filter(|triple| !triple.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 /// Checks whether a Cargo target appears to depend on `tokio` and `console-subscriber`
@@ -575,11 +619,17 @@ pub fn inspect_tokio_console_prereqs_for_query(
             command.features(cargo_metadata::CargoOpt::SomeFeatures(parsed));
         }
     }
-    if let Some(target) = query.target {
+    let resolved_target = query
+        .target
+        .map(ToOwned::to_owned)
+        .or_else(host_target_triple);
+    if let Some(target) = resolved_target.as_deref() {
         command.other_options(vec!["--filter-platform".to_owned(), target.to_owned()]);
     }
     let metadata = command.exec().ok()?;
-    let target_pkg = if let Some(name) = query.package {
+    let target_pkg = if let Some(id) = query.package_id {
+        metadata.packages.iter().find(|pkg| &pkg.id == id)?
+    } else if let Some(name) = query.package {
         metadata
             .packages
             .iter()
@@ -635,17 +685,14 @@ pub fn inspect_tokio_console_prereqs_for_query(
 
     let encoded_rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
     let rustflags = std::env::var("RUSTFLAGS").ok();
-    let root = query
-        .manifest_path
-        .and_then(Path::parent)
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::current_dir().ok());
+    // Cargo searches for `.cargo/config.toml` from its invocation directory, not `--manifest-path`.
+    let root = std::env::current_dir().ok();
     let tokio_unstable_enabled = if encoded_rustflags.is_some() || rustflags.is_some() {
         env_enables_tokio_unstable(rustflags.as_deref(), encoded_rustflags.as_deref())
     } else {
-        root.as_deref()
-            .is_some_and(|dir| config_enables_tokio_unstable_for_target(dir, query.target))
+        root.as_deref().is_some_and(|dir| {
+            config_enables_tokio_unstable_for_target(dir, resolved_target.as_deref())
+        })
     };
 
     Some(TokioPrereqReport {

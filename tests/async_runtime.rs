@@ -199,6 +199,24 @@ fn cargo_config_rustflags_ignores_comments_and_other_targets_and_walks_ancestors
     assert!(
         hotlap::backends::async_runtime::config_enables_tokio_unstable_for_target(&member, None,)
     );
+    // Target-specific rustflags override [build].rustflags instead of OR-ing with it.
+    std::fs::write(
+        root.path().join(".cargo/config.toml"),
+        "[build]\nrustflags = [\"--cfg\", \"tokio_unstable\"]\n[target.x86_64-unknown-linux-gnu]\nrustflags = [\"-C\", \"opt-level=2\"]\n",
+    )
+    .unwrap();
+    assert!(
+        !hotlap::backends::async_runtime::config_enables_tokio_unstable_for_target(
+            &member,
+            Some("x86_64-unknown-linux-gnu"),
+        )
+    );
+    assert!(
+        hotlap::backends::async_runtime::config_enables_tokio_unstable_for_target(
+            &member,
+            Some("aarch64-apple-darwin"),
+        )
+    );
 }
 
 #[test]
@@ -392,8 +410,30 @@ fn cli_rejects_async_flags_on_non_async_kind_and_conflicting_options() {
     assert!(runner.programs().is_empty());
 }
 
+fn run_isolated_without_tokio_console_bind(test_name: &str) -> bool {
+    if std::env::var_os("HOTLAP_TEST_NO_TOKIO_BIND").is_some() {
+        return false;
+    }
+    let exe = std::env::current_exe().expect("current test exe");
+    let status = std::process::Command::new(exe)
+        .args(["--exact", test_name, "--nocapture"])
+        .env("HOTLAP_TEST_NO_TOKIO_BIND", "1")
+        .env_remove("TOKIO_CONSOLE_BIND")
+        .status()
+        .expect("spawn isolated test");
+    assert!(status.success(), "isolated test {test_name} failed");
+    true
+}
+
 #[test]
 fn linux_async_auto_falls_back_with_os_threads_scope_and_fallback_reason() {
+    if std::env::var_os("TOKIO_CONSOLE_BIND").is_some()
+        && run_isolated_without_tokio_console_bind(
+            "linux_async_auto_falls_back_with_os_threads_scope_and_fallback_reason",
+        )
+    {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let out = root.path().join("async-linux");
     let runner = RecordingAsyncRunner::default();
@@ -429,6 +469,13 @@ fn linux_async_auto_falls_back_with_os_threads_scope_and_fallback_reason() {
 
 #[test]
 fn macos_async_auto_falls_back_with_os_threads_scope_and_fallback_reason() {
+    if std::env::var_os("TOKIO_CONSOLE_BIND").is_some()
+        && run_isolated_without_tokio_console_bind(
+            "macos_async_auto_falls_back_with_os_threads_scope_and_fallback_reason",
+        )
+    {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let out = root.path().join("async-macos");
     let runner = RecordingAsyncRunner::default();
@@ -632,4 +679,43 @@ fn block_on_root_task_excludes_unreliable_scheduled_time_from_ranking() {
     assert!(text.contains("(includes idle; no task waker)"));
     // Duplicate `at <location>` must not appear for unnamed block_on task.
     assert_eq!(text.matches("src/main.rs:36:13").count(), 1);
+}
+
+#[test]
+fn cargo_async_tokio_console_addr_attaches_without_building() {
+    let cargo_cli = <hotlap::cargo_cli::CargoCli as clap::Parser>::try_parse_from([
+        "cargo",
+        "hotlap",
+        "async",
+        "--tokio-console-addr",
+        "http://127.0.0.1:6669",
+    ])
+    .expect("parse cargo hotlap async attach");
+    let cmd = cargo_cli.command.hotlap_command();
+    let runner = RecordingAsyncRunner::default();
+    let invocation = cmd
+        .into_profile_invocation(&runner)
+        .expect("attach invocation");
+    assert_eq!(invocation.kind, ProfileKind::Async);
+    assert!(invocation.command.is_empty());
+    assert_eq!(
+        invocation.tokio_console_addr.as_deref(),
+        Some("http://127.0.0.1:6669")
+    );
+    assert!(runner.programs().is_empty());
+}
+
+#[test]
+fn resource_json_omits_unmeasured_busy_ns() {
+    let res = hotlap::backends::async_runtime::AsyncResourceSummary {
+        id: 1,
+        kind: "timer".to_owned(),
+        concrete_type: None,
+        location: None,
+        total_ops: 5,
+        busy_ns: None,
+    };
+    let value: serde_json::Value = serde_json::to_value(res).unwrap();
+    assert!(value.get("busy_ns").is_none());
+    assert_eq!(value["total_ops"], 5);
 }

@@ -224,10 +224,12 @@ hotlap async --tokio-console-addr http://127.0.0.1:6669 --duration-secs 30 --out
 With `cargo hotlap async`, Hot Lap inspects `cargo metadata` and
 `RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS`/`.cargo/config.toml` and selects
 `tokio-console` automatically when `console-subscriber` and `tokio_unstable`
-are both enabled:
+are both enabled. Passing `--tokio-console-addr <URI>` without target or
+trailing command flags attaches directly without building or launching:
 
 ```sh
 RUSTFLAGS="--cfg tokio_unstable" cargo hotlap async --out hotlap-runs/tokio-cargo
+cargo hotlap async --tokio-console-addr http://127.0.0.1:6669 --out hotlap-runs/tokio-live
 ```
 
 Task-level captures record `scope: "tasks"` in `summary.json` with per-task
@@ -507,7 +509,8 @@ environment before recording.
 | CPU | `perf` | Xcode `xctrace`, CPU Profiler |
 | Memory | `heaptrack`, `heaptrack_print` | `leaks`, `malloc_history` |
 | System calls | `strace` | Xcode `xctrace`, System Trace |
-| Off-CPU and async | `perf sched` or `bpftrace` (plus optional `--features tokio-console`) | Xcode `xctrace`, System Trace (plus optional `--features tokio-console`) |
+| Off-CPU (and `async` OS-thread fallback) | `perf sched` or `bpftrace` | Xcode `xctrace`, System Trace |
+| Async (Tokio tasks) | Hot Lap built with `--features tokio-console`; target instrumented with `console-subscriber` and `RUSTFLAGS="--cfg tokio_unstable"` | Same as Linux (does not require `perf sched`, `bpftrace`, or Xcode) |
 
 ### Linux
 

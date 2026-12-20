@@ -6,6 +6,8 @@ use crate::tools::{ResolvedTool, ResolverContext, SystemToolResolver, ToolSpec, 
 mod cancellation;
 #[cfg(unix)]
 mod session;
+#[cfg(all(unix, feature = "tokio-console"))]
+pub(crate) use cancellation::TerminalForeground;
 #[cfg(unix)]
 pub use cancellation::{CancellationScope, CliWriter};
 #[cfg(unix)]

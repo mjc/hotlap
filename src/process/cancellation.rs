@@ -150,7 +150,7 @@ impl Drop for SignalMask {
     }
 }
 
-pub(super) struct TerminalForeground {
+pub(crate) struct TerminalForeground {
     terminal: OwnedFd,
     original: rustix::process::Pid,
     child: rustix::process::Pid,
@@ -159,7 +159,7 @@ pub(super) struct TerminalForeground {
 }
 
 impl TerminalForeground {
-    pub(super) fn handoff(child: rustix::process::Pid) -> io::Result<Option<Self>> {
+    pub(crate) fn handoff(child: rustix::process::Pid) -> io::Result<Option<Self>> {
         use rustix::termios::{tcgetattr, tcgetpgrp, tcsetpgrp};
 
         let original = rustix::process::getpgrp();
@@ -186,7 +186,7 @@ impl TerminalForeground {
         }))
     }
 
-    pub(super) fn restore(&mut self) -> io::Result<()> {
+    pub(crate) fn restore(&mut self) -> io::Result<()> {
         use rustix::termios::{OptionalActions, tcgetpgrp, tcsetattr, tcsetpgrp};
 
         if !self.active {
