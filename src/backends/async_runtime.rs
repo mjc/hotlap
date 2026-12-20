@@ -508,9 +508,25 @@ fn config_build_target(crate_root: &Path) -> Option<String> {
                     && let Some((key, value)) = line.split_once('=')
                     && key.trim() == "target"
                 {
-                    let trimmed = value.trim().trim_matches(['"', '\'']);
-                    if !trimmed.is_empty() && !trimmed.starts_with('[') {
-                        return Some(trimmed.to_owned());
+                    let trimmed = value.trim();
+                    if trimmed.starts_with('[') {
+                        if let Some(inner) =
+                            trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                        {
+                            let items: Vec<&str> = inner
+                                .split(',')
+                                .map(|s| s.trim().trim_matches(['"', '\'']))
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if items.len() == 1 {
+                                return Some(items[0].to_owned());
+                            }
+                        }
+                    } else {
+                        let scalar = trimmed.trim_matches(['"', '\'']);
+                        if !scalar.is_empty() {
+                            return Some(scalar.to_owned());
+                        }
                     }
                 }
             }
