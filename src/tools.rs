@@ -17,15 +17,12 @@ pub enum ToolKind {
 pub enum ToolSource {
     Path,
     InDevenv,
-    EphemeralNix,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ToolSpec {
     pub name: &'static str,
     pub kind: ToolKind,
-    nix_package: Option<&'static str>,
-    allow_ephemeral_nix: bool,
 }
 
 impl ToolSpec {
@@ -34,19 +31,12 @@ impl ToolSpec {
         Self {
             name,
             kind: ToolKind::NixManaged,
-            nix_package: None,
-            allow_ephemeral_nix: false,
         }
     }
 
     #[must_use]
-    pub const fn nix_utility(name: &'static str, nix_package: &'static str) -> Self {
-        Self {
-            name,
-            kind: ToolKind::NixManaged,
-            nix_package: Some(nix_package),
-            allow_ephemeral_nix: true,
-        }
+    pub const fn nix_utility(name: &'static str, _nix_package: &'static str) -> Self {
+        Self::nix_managed(name)
     }
 
     #[must_use]
@@ -54,8 +44,6 @@ impl ToolSpec {
         Self {
             name,
             kind: ToolKind::AppleProvided,
-            nix_package: None,
-            allow_ephemeral_nix: false,
         }
     }
 
@@ -223,14 +211,9 @@ where
         }
 
         let mut attempts = Vec::new();
-        let resolved = if self.context.in_devenv {
-            self.resolve_from_path(tool, true, &mut attempts)
-        } else {
-            self.resolve_from_path(tool, false, &mut attempts)
-        }
-        .or_else(|| self.resolve_from_ephemeral_nix(tool, &mut attempts));
-        let resolved =
-            resolved.ok_or_else(|| resolution_error(tool, &attempts, &self.context.cwd))?;
+        let resolved = self
+            .resolve_from_path(tool, self.context.in_devenv, &mut attempts)
+            .ok_or_else(|| resolution_error(tool, &attempts, &self.context.cwd))?;
         self.cache.insert(tool.name, resolved.clone());
         Ok(resolved)
     }
@@ -291,88 +274,6 @@ where
                 None
             }
         }
-    }
-
-    fn resolve_from_ephemeral_nix(
-        &self,
-        tool: &ToolSpec,
-        attempts: &mut Vec<String>,
-    ) -> Option<ResolvedTool> {
-        if !tool.allow_ephemeral_nix {
-            attempts.push("ephemeral nix shell: skipped because this tool is not allowed to come from nixpkgs on demand".to_string());
-            return None;
-        }
-        let Some(nix) = find_executable_on_path("nix", self.context.path.as_deref()) else {
-            attempts.push(
-                "ephemeral nix shell: skipped because `nix` was not found on PATH".to_string(),
-            );
-            return None;
-        };
-        let package = tool
-            .nix_package
-            .expect("ephemeral nix tools must declare a nix package");
-        match self.probe_ephemeral_nix_tool(&nix, tool) {
-            Ok(resolved) => {
-                attempts.push(format!(
-                    "ephemeral nix shell via `nix shell nixpkgs#{} --command {}`: found {}",
-                    package, tool.name, resolved.path
-                ));
-                Some(resolved)
-            }
-            Err(error) => {
-                attempts.push(format!(
-                    "ephemeral nix shell via `nix shell nixpkgs#{} --command {}`: failed: {}",
-                    package, tool.name, error
-                ));
-                None
-            }
-        }
-    }
-
-    fn probe_ephemeral_nix_tool(
-        &self,
-        nix: &Path,
-        tool: &ToolSpec,
-    ) -> std::io::Result<ResolvedTool> {
-        let Some(package) = tool.nix_package else {
-            return Err(std::io::Error::other(tool.missing_tool_error()));
-        };
-        let launch_program = nix.to_string_lossy().into_owned();
-        let package_ref = format!("nixpkgs#{package}");
-        let launch_args = vec![
-            "--extra-experimental-features".to_string(),
-            "nix-command flakes".to_string(),
-            "shell".to_string(),
-            package_ref.clone(),
-            "--command".to_string(),
-            tool.name.to_string(),
-        ];
-        let probe = CommandSpec::new(launch_program.clone()).args([
-            "--extra-experimental-features".to_string(),
-            "nix-command flakes".to_string(),
-            "shell".to_string(),
-            package_ref,
-            "--command".to_string(),
-            "sh".to_string(),
-            "-c".to_string(),
-            format!("command -v {}", tool.name),
-        ]);
-        let output = self.runner.run(&probe)?;
-        if output.status_code != Some(0) {
-            return Err(command_probe_error("nix shell probe failed", &output));
-        }
-        let path = last_output_line(&output.stdout).ok_or_else(|| {
-            probe_output_error("nix shell probe did not report a tool path on stdout")
-        })?;
-        let version = self.probe_tool_version(tool, &path)?;
-        Ok(ResolvedTool {
-            name: tool.name.to_string(),
-            path,
-            source: ToolSource::EphemeralNix,
-            version,
-            launch_program,
-            launch_args,
-        })
     }
 
     fn probe_tool_version(
@@ -578,30 +479,22 @@ pub const LEAKS: ToolSpec = ToolSpec::apple_provided("leaks");
 pub const MALLOC_HISTORY: ToolSpec = ToolSpec::apple_provided("malloc_history");
 pub const XCTRACE: ToolSpec = ToolSpec::apple_provided("xctrace");
 
-const COMMON_TOOLS: &[ToolSpec] = &[
-    INFERNO_FLAMEGRAPH,
-    INFERNO_COLLAPSE_PERF,
-    TOKIO_CONSOLE,
-    ADDR2LINE,
-];
+const COMMON_TOOLS: &[ToolSpec] = &[INFERNO_FLAMEGRAPH, INFERNO_COLLAPSE_PERF, ADDR2LINE];
 
 const LINUX_TOOLS: &[ToolSpec] = &[
     INFERNO_FLAMEGRAPH,
     INFERNO_COLLAPSE_PERF,
-    TOKIO_CONSOLE,
     ADDR2LINE,
     PERF,
     HEAPTRACK,
     HEAPTRACK_PRINT,
     STRACE,
     BPFTRACE,
-    VALGRIND,
 ];
 
 const MACOS_TOOLS: &[ToolSpec] = &[
     INFERNO_FLAMEGRAPH,
     INFERNO_COLLAPSE_PERF,
-    TOKIO_CONSOLE,
     ADDR2LINE,
     XCTRACE,
     LEAKS,

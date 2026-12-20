@@ -17,10 +17,10 @@ fn strace_backend_writes_syscall_summary_artifacts() {
         name: None,
         json: false,
         symbols: false,
-        symbolizer: SymbolizerKind::Addr2line,
+        symbolizer: SymbolizerKind::RustAddr2line,
         frequency: 997,
-        event: PerfEvent::CpuClock,
-        call_graph: PerfCallGraph::Fp,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
         pid: None,
         tids: Vec::new(),
         threads_of_pid: None,
@@ -31,6 +31,8 @@ fn strace_backend_writes_syscall_summary_artifacts() {
     let result = StraceBackend::new(&runner)
         .profile(&request)
         .expect("strace profile");
+
+    assert!(runner.first_strace_capture_output());
 
     assert!(result.layout.raw_profile("strace").is_file());
     assert_eq!(
@@ -61,6 +63,170 @@ fn strace_backend_writes_syscall_summary_artifacts() {
     );
 }
 
+#[test]
+fn strace_backend_preserves_artifacts_and_exit_status_on_nonzero_with_trace() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let out = root.path().join("latency");
+    let runner = NonzeroStraceRunner {
+        status_code: Some(9),
+        write_trace: true,
+        stderr: b"strace warning\n".to_vec(),
+    };
+    let request = ProfileRequest {
+        kind: ProfileKind::Latency,
+        command: vec!["false".to_string()],
+        out_dir: out.clone(),
+        name: None,
+        json: false,
+        symbols: false,
+        symbolizer: SymbolizerKind::RustAddr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 3600,
+        offcpu_method: None,
+    };
+
+    let result = StraceBackend::new(&runner)
+        .profile(&request)
+        .expect("preserve artifacts");
+    assert_eq!(result.manifest.exit_status, Some(9));
+    assert_eq!(result.completion.exit_code().unwrap(), 9);
+    assert!(result.layout.summary_json().is_file());
+    assert!(result.layout.run_json().is_file());
+    assert_eq!(
+        std::fs::read_to_string(result.layout.tool_errors_log()).expect("tool errors"),
+        "strace exited with Some(9): strace warning\n"
+    );
+}
+
+#[test]
+fn strace_backend_fails_on_nonzero_without_trace() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let out = root.path().join("latency");
+    let runner = NonzeroStraceRunner {
+        status_code: Some(1),
+        write_trace: false,
+        stderr: b"ptrace denied".to_vec(),
+    };
+    let request = ProfileRequest {
+        kind: ProfileKind::Latency,
+        command: vec!["true".to_string()],
+        out_dir: out.clone(),
+        name: None,
+        json: false,
+        symbols: false,
+        symbolizer: SymbolizerKind::RustAddr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 3600,
+        offcpu_method: None,
+    };
+
+    let error = StraceBackend::new(&runner)
+        .profile(&request)
+        .expect_err("missing trace");
+    assert!(error.to_string().contains("strace exited with Some(1)"));
+    assert_eq!(
+        std::fs::read_to_string(out.join("tool-errors.log")).expect("tool errors"),
+        "strace exited with Some(1): ptrace denied\n"
+    );
+}
+
+#[test]
+fn strace_backend_rejects_unsupported_controls_and_preserves_existing_artifacts() {
+    type ControlCase = (&'static str, fn(&mut ProfileRequest));
+    let runner = RecordingStraceRunner::default();
+    let cases: [ControlCase; 7] = [
+        ("--frequency", |r| r.frequency = 99),
+        ("--event", |r| r.event = PerfEvent::Cycles),
+        ("--call-graph", |r| r.call_graph = PerfCallGraph::Fp),
+        ("--symbols", |r| r.symbols = true),
+        ("--symbolizer", |r| {
+            r.symbolizer = SymbolizerKind::Addr2line;
+        }),
+        ("--duration-secs", |r| r.duration_secs = 15),
+        ("--offcpu-method", |r| {
+            r.offcpu_method = Some(hotlap::backends::offcpu::OffcpuMethod::Bpftrace);
+        }),
+    ];
+    for (flag, mutate) in cases {
+        let root = tempfile::tempdir().expect("tempdir");
+        let out = root.path().join("latency");
+        std::fs::create_dir_all(&out).expect("out dir");
+        std::fs::write(out.join("run.json"), "previous run").expect("previous run.json");
+        let mut request = ProfileRequest {
+            kind: ProfileKind::Latency,
+            command: vec!["true".to_string()],
+            out_dir: out.clone(),
+            name: None,
+            json: false,
+            symbols: false,
+            symbolizer: SymbolizerKind::RustAddr2line,
+            frequency: 997,
+            event: PerfEvent::Default,
+            call_graph: PerfCallGraph::Dwarf,
+            pid: None,
+            tids: Vec::new(),
+            threads_of_pid: None,
+            duration_secs: 3600,
+            offcpu_method: None,
+        };
+        mutate(&mut request);
+        let error = StraceBackend::new(&runner)
+            .profile(&request)
+            .expect_err("unsupported control");
+        assert!(error.to_string().contains(flag), "{flag}: {error}");
+        assert_eq!(
+            std::fs::read_to_string(out.join("run.json")).expect("preserved"),
+            "previous run"
+        );
+    }
+    assert!(runner.programs().is_empty());
+}
+
+struct NonzeroStraceRunner {
+    status_code: Option<i32>,
+    write_trace: bool,
+    stderr: Vec<u8>,
+}
+
+impl CommandRunner for NonzeroStraceRunner {
+    fn run(&self, command: &CommandSpec) -> std::io::Result<CommandOutput> {
+        if command.args == ["--version"] {
+            return Ok(CommandOutput {
+                status_code: Some(0),
+                stdout: b"strace fake version\n".to_vec(),
+                stderr: Vec::new(),
+            });
+        }
+        if command.program == "strace" && self.write_trace {
+            let output_path = command
+                .args
+                .windows(2)
+                .find(|window| window[0] == "-o")
+                .map(|window| window[1].as_str())
+                .expect("strace output");
+            std::fs::write(
+                output_path,
+                "123 12:00:00.000000 read(3, \"abc\", 3) = 3 <0.001000>\n",
+            )?;
+        }
+        Ok(CommandOutput {
+            status_code: self.status_code,
+            stdout: Vec::new(),
+            stderr: self.stderr.clone(),
+        })
+    }
+}
+
 #[derive(Default)]
 struct RecordingStraceRunner {
     commands: Mutex<Vec<CommandSpec>>,
@@ -74,6 +240,15 @@ impl RecordingStraceRunner {
             .iter()
             .map(|command| command.program.clone())
             .collect()
+    }
+
+    fn first_strace_capture_output(&self) -> bool {
+        self.commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|command| command.program == "strace")
+            .is_some_and(|command| command.capture_output)
     }
 }
 

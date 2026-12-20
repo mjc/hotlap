@@ -6,7 +6,10 @@ use serde::Serialize;
 use crate::artifacts::ArtifactLayout;
 use crate::backends::linux_perf::{PerfRecordTarget, build_perf_record_command};
 use crate::backends::{BackendResult, ProfileRequest, ProfileResult, ProfilerBackend};
-use crate::cli::PerfEvent;
+use crate::cli::{
+    DEFAULT_PROFILE_DURATION_SECS, DEFAULT_SAMPLE_FREQUENCY, PerfCallGraph, PerfEvent, ProfileKind,
+    SymbolizerKind,
+};
 use crate::flamegraph::{BuiltinFlamegraphRenderer, FlamegraphRenderer, FlamegraphRequest};
 use crate::manifest::{BackendName, RunManifest};
 use crate::parsers::bpftrace::collapse_offcpu;
@@ -189,27 +192,17 @@ where
     R: CommandRunner,
 {
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
-        ensure_command_workflow(request)?;
-        if request.offcpu_method == Some(OffcpuMethod::PerfCpuClock) {
-            return Err(
-                "cpu-clock measures on-CPU execution; use perf-sched or bpftrace for off-CPU waits"
-                    .into(),
-            );
-        }
+        let method = validate_controls(request)?;
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
+        let tool_versions = resolve_required_tools(self.runner, &offcpu_tool_specs(method))?;
         layout.prepare()?;
-        let tool_versions = resolve_required_tools(
-            self.runner,
-            &offcpu_tool_specs(request.offcpu_method.unwrap_or(OffcpuMethod::PerfSched)),
-        )?;
 
         std::fs::write(
             layout.command_txt(),
             format!("{}\n", request.command.join(" ")),
         )?;
 
-        let method = request.offcpu_method.unwrap_or(OffcpuMethod::PerfSched);
         let run = match method {
             OffcpuMethod::PerfSched => self.profile_with_perf_sched(request, &layout)?,
             OffcpuMethod::PerfCpuClock => unreachable!("CPU-clock rejected before recording"),
@@ -305,12 +298,8 @@ where
         .chain(request.command.clone())
         .collect();
         let record = build_perf_sched_record_command(&perf_data, workload)
-            .env(OFFCPU_PID_ENV, pid_path.to_string_lossy());
-        let record = if request.json {
-            record.capture_output()
-        } else {
-            record
-        };
+            .env(OFFCPU_PID_ENV, pid_path.to_string_lossy())
+            .capture_output();
         let record_output = self.runner.run(&record)?;
         if !record_output.succeeded_or_interrupted() {
             return offcpu_command_error("perf sched record", &record_output, layout);
@@ -515,6 +504,42 @@ fn folded_offcpu_run(
         })?,
         folded_stacks: Some(folded_stacks),
     })
+}
+
+fn validate_controls(request: &ProfileRequest) -> BackendResult<OffcpuMethod> {
+    ensure_command_workflow(request)?;
+    let method = request.offcpu_method.unwrap_or(OffcpuMethod::PerfSched);
+    if method == OffcpuMethod::PerfCpuClock {
+        return Err(
+            "cpu-clock measures on-CPU execution; use perf-sched or bpftrace for off-CPU waits"
+                .into(),
+        );
+    }
+    let unsupported = if request.frequency != DEFAULT_SAMPLE_FREQUENCY {
+        Some("--frequency")
+    } else if request.event != PerfEvent::Default {
+        Some("--event")
+    } else if request.call_graph != PerfCallGraph::Dwarf {
+        Some("--call-graph")
+    } else if request.kind == ProfileKind::Offcpu && !request.symbols {
+        Some("--no-symbols")
+    } else if request.symbolizer != SymbolizerKind::RustAddr2line {
+        Some("--symbolizer")
+    } else if method == OffcpuMethod::PerfSched
+        && request.duration_secs != DEFAULT_PROFILE_DURATION_SECS
+    {
+        Some("--duration-secs")
+    } else {
+        None
+    };
+    if let Some(control) = unsupported {
+        return Err(format!(
+            "offcpu ({}) does not support overriding {control}",
+            method.summary_label()
+        )
+        .into());
+    }
+    Ok(method)
 }
 
 fn ensure_command_workflow(request: &ProfileRequest) -> BackendResult<()> {

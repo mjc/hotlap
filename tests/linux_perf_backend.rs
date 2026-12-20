@@ -63,6 +63,19 @@ fn linux_perf_backend_records_with_perf_and_writes_artifacts() {
         vec!["perf"]
     );
     assert_eq!(runner.programs(), vec!["perf"]);
+    assert!(runner.first_perf_capture_output());
+    assert_eq!(
+        std::fs::read_to_string(result.layout.stdout_log()).expect("stdout log"),
+        "perf stdout"
+    );
+    assert_eq!(
+        std::fs::read_to_string(result.layout.stderr_log()).expect("stderr log"),
+        "perf stderr"
+    );
+    assert_eq!(
+        std::fs::read_to_string(result.layout.tool_errors_log()).expect("tool errors log"),
+        "perf stderr"
+    );
     assert_eq!(runner.perf_frequency(), Some("199".to_string()));
     assert_eq!(runner.perf_call_graph(), Some("dwarf,64000".to_string()));
     assert!(result.layout.raw_profile("perf.data").is_file());
@@ -313,6 +326,149 @@ fn linux_perf_backend_preflights_flamegraph_tool_before_perf_record() {
     assert!(error.to_string().contains("inferno-flamegraph"));
     assert!(runner.programs().is_empty());
     assert!(!root.path().join("cpu/profile.raw.perf.data").exists());
+}
+
+#[test]
+fn linux_perf_backend_preserves_previous_artifacts_when_preflight_fails() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let out_dir = root.path().join("cpu");
+    std::fs::create_dir_all(&out_dir).expect("out dir");
+    std::fs::write(out_dir.join("run.json"), "previous run").expect("previous run.json");
+    let runner = MissingInfernoRunner::default();
+    let backend = LinuxPerfBackend::with_renderer(
+        &runner,
+        hotlap::flamegraph::InfernoFlamegraphRenderer::new(&runner),
+    );
+    let request = ProfileRequest {
+        kind: ProfileKind::Cpu,
+        command: vec!["true".to_string()],
+        out_dir: out_dir.clone(),
+        name: None,
+        json: false,
+        symbols: false,
+        symbolizer: SymbolizerKind::RustAddr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 3600,
+        offcpu_method: None,
+    };
+
+    let error = backend.profile(&request).expect_err("missing tool");
+    assert!(error.to_string().contains("inferno-flamegraph"));
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("run.json")).expect("preserved run.json"),
+        "previous run"
+    );
+}
+
+#[test]
+fn linux_perf_backend_preflights_hotlap_addr2line_for_gnu_symbolizer() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let runner = RecordingToolsRunner::default();
+    let backend = LinuxPerfBackend::new(&runner);
+    let request = ProfileRequest {
+        kind: ProfileKind::Cpu,
+        command: vec!["true".to_string()],
+        out_dir: root.path().join("cpu"),
+        name: None,
+        json: false,
+        symbols: true,
+        symbolizer: SymbolizerKind::Addr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 3600,
+        offcpu_method: None,
+    };
+
+    backend.profile(&request).expect("profile");
+    let resolved = runner.resolved_tools.lock().unwrap().clone();
+    assert!(resolved.contains(&"hotlap-addr2line".to_string()));
+    assert!(!resolved.contains(&"addr2line".to_string()));
+}
+
+#[test]
+fn linux_perf_backend_preserves_artifacts_and_exit_status_on_nonzero_perf_with_data() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let out_dir = root.path().join("cpu");
+    let runner = NonzeroPerfRunner {
+        status_code: Some(7),
+        write_data: true,
+        stderr: b"workload failed\n".to_vec(),
+    };
+    let backend = LinuxPerfBackend::new(&runner);
+    let request = ProfileRequest {
+        kind: ProfileKind::Cpu,
+        command: vec!["false".to_string()],
+        out_dir: out_dir.clone(),
+        name: None,
+        json: false,
+        symbols: false,
+        symbolizer: SymbolizerKind::RustAddr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 3600,
+        offcpu_method: None,
+    };
+
+    let result = backend.profile(&request).expect("artifacts preserved");
+    assert_eq!(result.manifest.exit_status, Some(7));
+    assert_eq!(result.completion.exit_code().unwrap(), 7);
+    assert!(result.layout.raw_profile("perf.data").is_file());
+    assert!(result.layout.stacks_folded().is_file());
+    assert!(result.layout.summary_json().is_file());
+    assert!(result.layout.run_json().is_file());
+    assert_eq!(
+        std::fs::read_to_string(result.layout.tool_errors_log()).expect("tool errors"),
+        "perf record exited with Some(7): workload failed\n"
+    );
+}
+
+#[test]
+fn linux_perf_backend_fails_on_nonzero_perf_with_empty_data() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let out_dir = root.path().join("cpu");
+    let runner = NonzeroPerfRunner {
+        status_code: Some(13),
+        write_data: false,
+        stderr: b"permission denied".to_vec(),
+    };
+    let backend = LinuxPerfBackend::new(&runner);
+    let request = ProfileRequest {
+        kind: ProfileKind::Cpu,
+        command: vec!["true".to_string()],
+        out_dir: out_dir.clone(),
+        name: None,
+        json: false,
+        symbols: false,
+        symbolizer: SymbolizerKind::RustAddr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 3600,
+        offcpu_method: None,
+    };
+
+    let error = backend.profile(&request).expect_err("empty perf data");
+    assert!(error.to_string().contains("Some(13)"));
+    assert_eq!(
+        std::fs::read_to_string(out_dir.join("tool-errors.log")).expect("tool errors"),
+        "perf record exited with Some(13): permission denied\n"
+    );
 }
 
 #[test]
@@ -658,6 +814,78 @@ impl RecordingRunner {
             .find(|command| command.program == "perf")
             .map(|command| command.args.clone())
             .unwrap_or_default()
+    }
+
+    fn first_perf_capture_output(&self) -> bool {
+        self.commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|command| command.program == "perf")
+            .is_some_and(|command| command.capture_output)
+    }
+}
+
+#[derive(Default)]
+struct RecordingToolsRunner {
+    resolved_tools: Mutex<Vec<String>>,
+}
+
+impl CommandRunner for RecordingToolsRunner {
+    fn run(&self, command: &CommandSpec) -> std::io::Result<CommandOutput> {
+        if let Some(output_path) = perf_output_path(command) {
+            std::fs::write(output_path, tiny_perfdata())?;
+        }
+        Ok(CommandOutput {
+            status_code: Some(0),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    }
+
+    fn resolve_tool(&self, tool: &ToolSpec) -> std::io::Result<ResolvedTool> {
+        self.resolved_tools
+            .lock()
+            .unwrap()
+            .push(tool.name.to_string());
+        Ok(ResolvedTool {
+            name: tool.name.to_string(),
+            path: tool.name.to_string(),
+            source: ToolSource::Path,
+            version: Some(format!("{} fake version", tool.name)),
+            launch_program: tool.name.to_string(),
+            launch_args: Vec::new(),
+        })
+    }
+}
+
+struct NonzeroPerfRunner {
+    status_code: Option<i32>,
+    write_data: bool,
+    stderr: Vec<u8>,
+}
+
+impl CommandRunner for NonzeroPerfRunner {
+    fn run(&self, command: &CommandSpec) -> std::io::Result<CommandOutput> {
+        if command.args == ["--version"] {
+            return Ok(CommandOutput {
+                status_code: Some(0),
+                stdout: b"perf fake version\n".to_vec(),
+                stderr: Vec::new(),
+            });
+        }
+        if let Some(output_path) = perf_output_path(command) {
+            if self.write_data {
+                std::fs::write(output_path, tiny_perfdata())?;
+            } else {
+                std::fs::write(output_path, b"")?;
+            }
+        }
+        Ok(CommandOutput {
+            status_code: self.status_code,
+            stdout: b"perf stdout".to_vec(),
+            stderr: self.stderr.clone(),
+        })
     }
 }
 
