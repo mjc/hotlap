@@ -1,0 +1,577 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::artifacts::ArtifactLayout;
+use crate::backends::{BackendResult, ProfileRequest, ProfileResult};
+use crate::cli::AsyncBackendChoice;
+
+pub const ASYNC_TASKS_SCOPE: &str = "tasks";
+pub const ASYNC_TASKS_SCOPE_NOTE: &str = "measures runtime task polls, durations, wakes, and resources from an instrumented runtime source; do not sum with OS worker-thread waits";
+pub const TOKIO_CONSOLE_BIND_ENV: &str = "TOKIO_CONSOLE_BIND";
+pub const TOKIO_CONSOLE_DEFAULT_ADDR: &str = "http://127.0.0.1:6669";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsyncRuntimeKind {
+    Tokio,
+}
+
+impl AsyncRuntimeKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tokio => "tokio",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AsyncEndpoint {
+    Tcp(String),
+    UnixSocket(PathBuf),
+}
+
+impl AsyncEndpoint {
+    /// Parses a `tokio-console` / `TOKIO_CONSOLE_BIND` endpoint URI or address.
+    ///
+    /// Accepts `http://host:port`, `https://host:port`, `host:port`, or
+    /// `file://localhost/path/to.sock` / `file:///path/to.sock` / absolute Unix path.
+    ///
+    /// # Errors
+    ///
+    /// Returns a descriptive error for empty, relative-file, or unsupported schemes.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("async endpoint address must not be empty".to_owned());
+        }
+        if let Some(rest) = trimmed.strip_prefix("file://") {
+            let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+            if path_part.is_empty() || !path_part.starts_with('/') {
+                return Err(format!(
+                    "Unix socket endpoint '{trimmed}' must specify an absolute path"
+                ));
+            }
+            return Ok(Self::UnixSocket(PathBuf::from(path_part)));
+        }
+        if trimmed.starts_with('/') {
+            return Ok(Self::UnixSocket(PathBuf::from(trimmed)));
+        }
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            return Ok(Self::Tcp(trimmed.to_owned()));
+        }
+        if trimmed.contains("://") {
+            return Err(format!(
+                "unsupported async endpoint scheme in '{trimmed}'; expected http://, https://, host:port, or file://localhost/..."
+            ));
+        }
+        Ok(Self::Tcp(format!("http://{trimmed}")))
+    }
+
+    #[must_use]
+    pub fn uri(&self) -> String {
+        match self {
+            Self::Tcp(url) => url.clone(),
+            Self::UnixSocket(path) => format!("file://localhost{}", path.display()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AsyncProbeResult {
+    Available {
+        runtime: AsyncRuntimeKind,
+        endpoint: Option<AsyncEndpoint>,
+        reason: String,
+    },
+    Unavailable {
+        reason: String,
+        remediation: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AsyncTaskState {
+    Running,
+    Idle,
+    Scheduled,
+    Completed,
+    #[default]
+    Unknown,
+}
+
+impl AsyncTaskState {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Idle => "idle",
+            Self::Scheduled => "scheduled",
+            Self::Completed => "completed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AsyncTaskEntry {
+    pub id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spawn_location: Option<String>,
+    pub state: AsyncTaskState,
+    pub polls: u64,
+    pub busy_ns: u64,
+    pub scheduled_ns: u64,
+    pub idle_ns: u64,
+    pub total_ns: u64,
+    pub wakes: u64,
+    pub self_wakes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_poll_ns: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub fields: BTreeMap<String, String>,
+}
+
+impl AsyncTaskEntry {
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        if let Some(name) = &self.name
+            && !name.is_empty()
+        {
+            return name.clone();
+        }
+        if let Some(location) = &self.spawn_location
+            && !location.is_empty()
+        {
+            return location.clone();
+        }
+        format!("task {}", self.id)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AsyncResourceSummary {
+    pub id: u64,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub concrete_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    pub total_ops: u64,
+    pub busy_ns: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AsyncWarning {
+    pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<u64>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AsyncTaskSummary {
+    pub runtime: AsyncRuntimeKind,
+    pub source: String,
+    pub scope: String,
+    pub unit: String,
+    pub scope_note: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_window_ms: Option<u64>,
+    pub updates_received: u64,
+    pub dropped_events: u64,
+    pub total_tasks_observed: usize,
+    pub active_tasks: usize,
+    pub completed_tasks: usize,
+    pub tasks: Vec<AsyncTaskEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<AsyncResourceSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<AsyncWarning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
+}
+
+impl AsyncTaskSummary {
+    /// Sorts tasks deterministically, refreshes aggregate counts, and computes lint warnings.
+    pub fn finalize(&mut self) {
+        self.tasks.sort_by(|left, right| {
+            let left_active = left.busy_ns.saturating_add(left.scheduled_ns);
+            let right_active = right.busy_ns.saturating_add(right.scheduled_ns);
+            right_active
+                .cmp(&left_active)
+                .then_with(|| right.polls.cmp(&left.polls))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        self.resources.sort_by(|left, right| {
+            right
+                .busy_ns
+                .cmp(&left.busy_ns)
+                .then_with(|| right.total_ops.cmp(&left.total_ops))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        self.total_tasks_observed = self.tasks.len();
+        self.completed_tasks = self
+            .tasks
+            .iter()
+            .filter(|task| task.state == AsyncTaskState::Completed)
+            .count();
+        self.active_tasks = self
+            .total_tasks_observed
+            .saturating_sub(self.completed_tasks);
+        self.warnings.clear();
+        for task in &self.tasks {
+            if task.wakes > 0 && task.self_wakes.saturating_mul(2) >= task.wakes {
+                self.warnings.push(AsyncWarning {
+                    code: "self_wakes".to_owned(),
+                    task_id: Some(task.id),
+                    message: format!(
+                        "task {} ({}) woke itself {}/{} times",
+                        task.id,
+                        task.display_label(),
+                        task.self_wakes,
+                        task.wakes
+                    ),
+                });
+            }
+            if task.state == AsyncTaskState::Completed && task.polls == 1 && task.wakes == 0 {
+                self.warnings.push(AsyncWarning {
+                    code: "never_yielded".to_owned(),
+                    task_id: Some(task.id),
+                    message: format!(
+                        "task {} ({}) completed after 1 poll without yielding",
+                        task.id,
+                        task.display_label()
+                    ),
+                });
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "runtime: {}", self.runtime.as_str());
+        let _ = writeln!(out, "source: {}", self.source);
+        let _ = writeln!(out, "scope: {} ({})", self.scope, self.scope_note);
+        let _ = writeln!(out, "unit: {}", self.unit);
+        if let Some(endpoint) = &self.endpoint {
+            let _ = writeln!(out, "endpoint: {endpoint}");
+        }
+        if let Some(window_ms) = self.capture_window_ms {
+            let _ = writeln!(out, "capture window (ms): {window_ms}");
+        }
+        let _ = writeln!(
+            out,
+            "updates received: {} (dropped events: {})",
+            self.updates_received, self.dropped_events
+        );
+        let _ = writeln!(
+            out,
+            "tasks observed: {} (active: {}, completed: {})",
+            self.total_tasks_observed, self.active_tasks, self.completed_tasks
+        );
+        if !self.tasks.is_empty() {
+            out.push_str("\nTop tasks by busy + scheduled duration\n");
+            for task in self.tasks.iter().take(25) {
+                let _ = writeln!(
+                    out,
+                    "task {:>6} [{}] polls={:>6} busy={}ns sched={}ns idle={}ns wakes={}/{}self  {}",
+                    task.id,
+                    task.state.as_str(),
+                    task.polls,
+                    task.busy_ns,
+                    task.scheduled_ns,
+                    task.idle_ns,
+                    task.wakes,
+                    task.self_wakes,
+                    task.display_label(),
+                );
+                if let Some(location) = &task.spawn_location
+                    && task.name.is_some()
+                {
+                    let _ = writeln!(out, "    at {location}");
+                }
+            }
+        }
+        if !self.resources.is_empty() {
+            out.push_str("\nTop resources by busy duration\n");
+            for resource in self.resources.iter().take(15) {
+                let label = resource
+                    .concrete_type
+                    .as_deref()
+                    .or(resource.location.as_deref())
+                    .unwrap_or("unknown");
+                let _ = writeln!(
+                    out,
+                    "resource {:>6} [{}] ops={:>6} busy={}ns  {}",
+                    resource.id, resource.kind, resource.total_ops, resource.busy_ns, label
+                );
+            }
+        }
+        if !self.warnings.is_empty() {
+            out.push_str("\nWarnings\n");
+            for warning in &self.warnings {
+                let _ = writeln!(out, "- [{}] {}", warning.code, warning.message);
+            }
+        }
+        if !self.diagnostics.is_empty() {
+            out.push_str("\nDiagnostics\n");
+            for diagnostic in &self.diagnostics {
+                let _ = writeln!(out, "- {diagnostic}");
+            }
+        }
+        out
+    }
+}
+
+pub trait AsyncCollector {
+    fn probe(&self, request: &ProfileRequest) -> AsyncProbeResult;
+
+    /// Collects task-level async profiling artifacts into `layout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if setup, connection, target execution, or artifact
+    /// serialization fails.
+    fn collect(
+        &self,
+        request: &ProfileRequest,
+        layout: &ArtifactLayout,
+    ) -> BackendResult<ProfileResult>;
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TokioPrereqReport {
+    pub has_tokio: bool,
+    pub has_console_subscriber: bool,
+    pub tokio_unstable_enabled: bool,
+}
+
+impl TokioPrereqReport {
+    #[must_use]
+    pub fn ready_for_auto(&self) -> bool {
+        self.has_tokio && self.has_console_subscriber && self.tokio_unstable_enabled
+    }
+
+    #[must_use]
+    pub fn remediation(&self) -> Option<String> {
+        let mut missing = Vec::new();
+        if !self.has_tokio {
+            missing.push("dependency `tokio` (with `features = [\"tracing\"]`)");
+        }
+        if !self.has_console_subscriber {
+            missing
+                .push("dependency `console-subscriber` (and calling `console_subscriber::init()`)");
+        }
+        if !self.tokio_unstable_enabled {
+            missing.push("`RUSTFLAGS=\"--cfg tokio_unstable\"`");
+        }
+        if missing.is_empty() {
+            None
+        } else {
+            Some(format!("missing {}", missing.join(" and ")))
+        }
+    }
+}
+
+#[must_use]
+pub fn env_enables_tokio_unstable(
+    rustflags: Option<&str>,
+    encoded_rustflags: Option<&str>,
+) -> bool {
+    let contains_flag = |flags: &str, sep: char| {
+        let parts: Vec<&str> = flags.split(sep).filter(|s| !s.is_empty()).collect();
+        parts
+            .windows(2)
+            .any(|w| w[0] == "--cfg" && w[1] == "tokio_unstable")
+            || parts.contains(&"--cfg=tokio_unstable")
+    };
+    encoded_rustflags.is_some_and(|flags| contains_flag(flags, '\x1f'))
+        || rustflags.is_some_and(|flags| contains_flag(flags, ' '))
+}
+
+#[must_use]
+pub fn config_enables_tokio_unstable(crate_root: &Path) -> bool {
+    for candidate in [
+        crate_root.join(".cargo/config.toml"),
+        crate_root.join(".cargo/config"),
+    ] {
+        let Ok(contents) = std::fs::read_to_string(candidate) else {
+            continue;
+        };
+        if contents.contains("tokio_unstable") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether a Cargo target appears to depend on `tokio` and `console-subscriber`
+/// and whether `tokio_unstable` is enabled via environment or `.cargo/config.toml`.
+#[must_use]
+pub fn inspect_tokio_console_prereqs_in_cargo(
+    manifest_path: Option<&Path>,
+    package: Option<&str>,
+) -> Option<TokioPrereqReport> {
+    let mut command = cargo_metadata::MetadataCommand::new();
+    if let Some(path) = manifest_path {
+        command.manifest_path(path);
+    }
+    let metadata = command.exec().ok()?;
+    let target_pkg = metadata.packages.iter().find(|pkg| {
+        if let Some(name) = package {
+            pkg.name.as_str() == name
+        } else {
+            true
+        }
+    })?;
+    let mut has_tokio = false;
+    let mut has_console_subscriber = false;
+    if let Some(resolve) = &metadata.resolve {
+        let pkg_id = &target_pkg.id;
+        let mut stack = vec![pkg_id];
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            if let Some(pkg) = metadata.packages.iter().find(|p| &p.id == id) {
+                if pkg.name.as_str() == "tokio" {
+                    has_tokio = true;
+                } else if pkg.name.as_str() == "console-subscriber" {
+                    has_console_subscriber = true;
+                }
+            }
+            if let Some(node) = resolve.nodes.iter().find(|n| &n.id == id) {
+                for dep in &node.dependencies {
+                    stack.push(dep);
+                }
+            }
+        }
+    } else {
+        for dep in &target_pkg.dependencies {
+            if dep.name == "tokio" {
+                has_tokio = true;
+            } else if dep.name == "console-subscriber" {
+                has_console_subscriber = true;
+            }
+        }
+    }
+
+    let rustflags = std::env::var("RUSTFLAGS").ok();
+    let encoded_rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
+    let root = manifest_path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+    let tokio_unstable_enabled =
+        env_enables_tokio_unstable(rustflags.as_deref(), encoded_rustflags.as_deref())
+            || root.as_deref().is_some_and(config_enables_tokio_unstable);
+
+    Some(TokioPrereqReport {
+        has_tokio,
+        has_console_subscriber,
+        tokio_unstable_enabled,
+    })
+}
+
+/// Classifies a failed `tokio-console` launch or connection into an actionable message.
+#[must_use]
+pub fn classify_tokio_failure(stderr: &str, addr: &str, timed_out: bool) -> String {
+    let lowered = stderr.to_ascii_lowercase();
+    if lowered.contains("tokio_unstable") {
+        return "target failed because Tokio was not built with `RUSTFLAGS=\"--cfg tokio_unstable\"`; rebuild the target with `tokio_unstable` and `tokio` feature `tracing`".to_owned();
+    }
+    if lowered.contains("console_subscriber") || lowered.contains("console-subscriber") {
+        return format!(
+            "target reported a `console-subscriber` error while connecting to {addr}: {}",
+            stderr.trim()
+        );
+    }
+    if lowered.contains("unimplemented") || lowered.contains("decode") || lowered.contains("prost")
+    {
+        return format!(
+            "protocol mismatch while reading `console-api` gRPC stream from {addr}; verify target `console-subscriber` matches Hot Lap's `console-api` minor version"
+        );
+    }
+    if timed_out {
+        return format!(
+            "timed out waiting for `console-subscriber` gRPC listener at {addr}; confirm the target enables `tokio` feature `tracing`, builds with `RUSTFLAGS=\"--cfg tokio_unstable\"`, and calls `console_subscriber::init()`"
+        );
+    }
+    if stderr.trim().is_empty() {
+        format!(
+            "could not connect to `console-subscriber` at {addr}; verify the target is instrumented with `console-subscriber` and built with `RUSTFLAGS=\"--cfg tokio_unstable\"`"
+        )
+    } else {
+        format!(
+            "failed to connect to `console-subscriber` at {addr}: {}",
+            stderr.trim()
+        )
+    }
+}
+
+#[must_use]
+pub fn probe_tokio_console(request: &ProfileRequest) -> AsyncProbeResult {
+    if !cfg!(feature = "tokio-console") {
+        return AsyncProbeResult::Unavailable {
+            reason: "hotlap was built without the `tokio-console` feature".to_owned(),
+            remediation: "rebuild or install with `cargo install hotlap --features tokio-console`, or use `--async-backend os-threads`".to_owned(),
+        };
+    }
+
+    if let Some(raw_addr) = request.tokio_console_addr.as_deref() {
+        return match AsyncEndpoint::parse(raw_addr) {
+            Ok(endpoint) => AsyncProbeResult::Available {
+                runtime: AsyncRuntimeKind::Tokio,
+                endpoint: Some(endpoint),
+                reason: format!("explicit --tokio-console-addr {raw_addr}"),
+            },
+            Err(error) => AsyncProbeResult::Unavailable {
+                reason: error,
+                remediation: "pass a valid URI such as http://127.0.0.1:6669 or file://localhost/path/to/console.sock".to_owned(),
+            },
+        };
+    }
+
+    if let Ok(bind) = std::env::var(TOKIO_CONSOLE_BIND_ENV)
+        && !bind.trim().is_empty()
+    {
+        return match AsyncEndpoint::parse(&bind) {
+            Ok(endpoint) => AsyncProbeResult::Available {
+                runtime: AsyncRuntimeKind::Tokio,
+                endpoint: Some(endpoint),
+                reason: format!("{TOKIO_CONSOLE_BIND_ENV} is set to {bind}"),
+            },
+            Err(error) => AsyncProbeResult::Unavailable {
+                reason: error,
+                remediation: format!("fix {TOKIO_CONSOLE_BIND_ENV} or pass --tokio-console-addr"),
+            },
+        };
+    }
+
+    if request.async_backend == Some(AsyncBackendChoice::TokioConsole) {
+        return AsyncProbeResult::Available {
+            runtime: AsyncRuntimeKind::Tokio,
+            endpoint: None,
+            reason: "explicit --async-backend tokio-console".to_owned(),
+        };
+    }
+
+    AsyncProbeResult::Unavailable {
+        reason: "no task-level async source configured".to_owned(),
+        remediation: "instrument the Tokio app with `console-subscriber` + `RUSTFLAGS=\"--cfg tokio_unstable\"` and pass `--async-backend tokio-console` or `--tokio-console-addr <URI>`".to_owned(),
+    }
+}

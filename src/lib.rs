@@ -452,26 +452,15 @@ where
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from("hotlap-runs/latest"));
     validate_profile_target(&invocation, platform)?;
-    let offcpu_method = if matches!(
-        invocation.kind,
-        cli::ProfileKind::Offcpu | cli::ProfileKind::Async
-    ) && platform == "linux"
-    {
-        Some(match invocation.offcpu_method {
-            Some(cli::OffcpuChoice::PerfSched) => OffcpuMethod::PerfSched,
-            Some(cli::OffcpuChoice::Bpftrace) => OffcpuMethod::Bpftrace,
-            None => match probe_perf_sched(runner) {
-                Ok(()) => OffcpuMethod::PerfSched,
-                Err(perf_error) => {
-                    probe_bpftrace_offcpu(runner).map_err(|bpf_error| format!("blocked-time profiling needs a usable native recorder: perf: {perf_error}; bpftrace: {bpf_error}"))?;
-                    OffcpuMethod::Bpftrace
-                }
-            },
-        })
+    let offcpu_method = if invocation.kind == cli::ProfileKind::Offcpu && platform == "linux" {
+        Some(select_linux_offcpu_method(
+            invocation.offcpu_method,
+            runner,
+        )?)
     } else {
         None
     };
-    let request = ProfileRequest {
+    let mut request = ProfileRequest {
         kind: invocation.kind,
         command: invocation.command,
         out_dir,
@@ -487,15 +476,14 @@ where
         threads_of_pid: invocation.threads_of_pid,
         duration_secs: invocation.duration_secs,
         offcpu_method,
+        async_backend: invocation.async_backend,
+        tokio_console_addr: invocation.tokio_console_addr,
     };
     let result = match request.kind {
         cli::ProfileKind::Cpu if platform == "linux" => {
             LinuxPerfBackend::with_renderer(runner, flamegraph_renderer).profile(&request)?
         }
-        cli::ProfileKind::Cpu
-        | cli::ProfileKind::Latency
-        | cli::ProfileKind::Offcpu
-        | cli::ProfileKind::Async
+        cli::ProfileKind::Cpu | cli::ProfileKind::Latency | cli::ProfileKind::Offcpu
             if platform == "macos" =>
         {
             MacosXctraceBackend::new(runner).profile(&request)?
@@ -509,8 +497,11 @@ where
         cli::ProfileKind::Memory if platform == "linux" => {
             HeaptrackBackend::new(runner).profile(&request)?
         }
-        cli::ProfileKind::Offcpu | cli::ProfileKind::Async if platform == "linux" => {
+        cli::ProfileKind::Offcpu if platform == "linux" => {
             OffcpuBackend::new(runner).profile(&request)?
+        }
+        cli::ProfileKind::Async => {
+            dispatch_async_profile(&mut request, invocation.offcpu_method, runner, platform)?
         }
         kind => {
             return Err(format!(
@@ -530,6 +521,71 @@ where
         stderr: String::new(),
         exit_code,
     })
+}
+
+fn dispatch_async_profile(
+    request: &mut ProfileRequest,
+    offcpu_choice: Option<cli::OffcpuChoice>,
+    runner: &impl CommandRunner,
+    platform: &str,
+) -> backends::BackendResult<backends::ProfileResult> {
+    let choice = request
+        .async_backend
+        .unwrap_or(cli::AsyncBackendChoice::Auto);
+    let mut fallback_reason = None;
+    let mut result = match choice {
+        cli::AsyncBackendChoice::TokioConsole => run_tokio_console(request)?,
+        cli::AsyncBackendChoice::OsThreads => {
+            run_async_os_threads(request, offcpu_choice, runner, platform)?
+        }
+        cli::AsyncBackendChoice::Auto => {
+            match backends::async_runtime::probe_tokio_console(request) {
+                backends::async_runtime::AsyncProbeResult::Available { .. }
+                    if cfg!(feature = "tokio-console") =>
+                {
+                    run_tokio_console(request)?
+                }
+                backends::async_runtime::AsyncProbeResult::Available { .. } => {
+                    fallback_reason = Some(
+                        "hotlap built without `tokio-console` feature; using OS worker-thread profiling"
+                            .to_owned(),
+                    );
+                    run_async_os_threads(request, offcpu_choice, runner, platform)?
+                }
+                backends::async_runtime::AsyncProbeResult::Unavailable { reason, .. } => {
+                    fallback_reason = Some(format!("{reason}; using OS worker-thread profiling"));
+                    run_async_os_threads(request, offcpu_choice, runner, platform)?
+                }
+            }
+        }
+    };
+    if let Some(reason) = fallback_reason {
+        result
+            .manifest
+            .diagnostics
+            .push(format!("fallback: {reason}"));
+        result.manifest.fallback_reason = Some(reason);
+        std::fs::write(
+            result.layout.run_json(),
+            serde_json::to_string_pretty(&result.manifest)?,
+        )?;
+    }
+    Ok(result)
+}
+
+fn run_tokio_console(request: &ProfileRequest) -> backends::BackendResult<backends::ProfileResult> {
+    #[cfg(feature = "tokio-console")]
+    {
+        backends::tokio_console::TokioConsoleBackend::new().profile(request)
+    }
+    #[cfg(not(feature = "tokio-console"))]
+    {
+        let _ = request;
+        Err(
+            "tokio-console profiling requires building hotlap with `--features tokio-console`; install with `cargo install hotlap --features tokio-console` or pass `--async-backend os-threads`"
+                .into(),
+        )
+    }
 }
 
 fn validate_profile_target(
@@ -556,10 +612,71 @@ fn validate_profile_target(
     {
         return Err("--offcpu-method is only available for offcpu and async profiles".into());
     }
+    if invocation.async_backend.is_some() && invocation.kind != cli::ProfileKind::Async {
+        return Err("--async-backend is only available for async profiles".into());
+    }
+    if invocation.tokio_console_addr.is_some() {
+        if invocation.kind != cli::ProfileKind::Async {
+            return Err("--tokio-console-addr is only available for async profiles".into());
+        }
+        if invocation.async_backend == Some(cli::AsyncBackendChoice::OsThreads) {
+            return Err(
+                "--tokio-console-addr cannot be combined with --async-backend os-threads".into(),
+            );
+        }
+    }
+    if invocation.async_backend == Some(cli::AsyncBackendChoice::TokioConsole)
+        && invocation.offcpu_method.is_some()
+    {
+        return Err("--offcpu-method cannot be combined with --async-backend tokio-console".into());
+    }
     if platform == "macos" && invocation.offcpu_method.is_some() {
         return Err("--offcpu-method selects Linux recorders only. macOS uses System Trace".into());
     }
     Ok(())
+}
+
+fn select_linux_offcpu_method(
+    choice: Option<cli::OffcpuChoice>,
+    runner: &impl CommandRunner,
+) -> backends::BackendResult<OffcpuMethod> {
+    Ok(match choice {
+        Some(cli::OffcpuChoice::PerfSched) => OffcpuMethod::PerfSched,
+        Some(cli::OffcpuChoice::Bpftrace) => OffcpuMethod::Bpftrace,
+        None => match probe_perf_sched(runner) {
+            Ok(()) => OffcpuMethod::PerfSched,
+            Err(perf_error) => {
+                probe_bpftrace_offcpu(runner).map_err(|bpf_error| {
+                    format!(
+                        "blocked-time profiling needs a usable native recorder: perf: {perf_error}; bpftrace: {bpf_error}"
+                    )
+                })?;
+                OffcpuMethod::Bpftrace
+            }
+        },
+    })
+}
+
+fn run_async_os_threads(
+    request: &mut ProfileRequest,
+    offcpu_choice: Option<cli::OffcpuChoice>,
+    runner: &impl CommandRunner,
+    platform: &str,
+) -> backends::BackendResult<backends::ProfileResult> {
+    if request.command.is_empty() {
+        return Err(
+            "OS worker-thread async profiling requires a workload command; pass `-- <command>` or use `--tokio-console-addr <URI>` with `--features tokio-console`"
+                .into(),
+        );
+    }
+    match platform {
+        "linux" => {
+            request.offcpu_method = Some(select_linux_offcpu_method(offcpu_choice, runner)?);
+            OffcpuBackend::new(runner).profile(request)
+        }
+        "macos" => MacosXctraceBackend::new(runner).profile(request),
+        other => Err(format!("async profiling is not supported on {other}").into()),
+    }
 }
 
 fn probe_perf_sched(runner: &impl CommandRunner) -> Result<(), String> {

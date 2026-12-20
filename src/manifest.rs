@@ -17,6 +17,7 @@ pub enum BackendName {
     Heaptrack,
     Strace,
     Offcpu,
+    TokioConsole,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -41,6 +42,13 @@ pub enum NativeMeasurement {
     Xctrace {
         template: String,
         weight_unit: XctraceWeightUnit,
+    },
+    AsyncRuntime {
+        runtime: String,
+        collector: String,
+        scope: String,
+        unit: String,
+        method: String,
     },
 }
 

@@ -208,7 +208,7 @@ where
                 switch_xml_path,
                 wrote_flamegraph,
             ),
-            diagnostics: vec!["xctrace record/export executed".to_string()],
+            diagnostics: xctrace_diagnostics(request.kind),
         };
         std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
 
@@ -218,6 +218,18 @@ where
             completion,
         })
     }
+}
+
+fn xctrace_diagnostics(kind: ProfileKind) -> Vec<String> {
+    let mut diagnostics = vec!["xctrace record/export executed".to_string()];
+    if kind == ProfileKind::Async {
+        diagnostics.push(format!(
+            "scope: {} ({})",
+            super::ASYNC_OS_THREADS_SCOPE,
+            super::ASYNC_OS_THREADS_SCOPE_NOTE
+        ));
+    }
+    diagnostics
 }
 
 fn collect_manifest_artifacts(
@@ -362,10 +374,22 @@ fn summarize(
                 cpu.missing,
                 cpu.count_name,
             );
-            std::fs::write(layout.summary_txt(), profile.text())?;
+            let mut summary_text = profile.text();
+            let mut summary_json = serde_json::to_value(&profile)?;
+            if kind == ProfileKind::Async {
+                summary_text = format!(
+                    "scope: {} ({})\n{}",
+                    super::ASYNC_OS_THREADS_SCOPE,
+                    super::ASYNC_OS_THREADS_SCOPE_NOTE,
+                    summary_text
+                );
+                summary_json["scope"] = super::ASYNC_OS_THREADS_SCOPE.into();
+                summary_json["scope_note"] = super::ASYNC_OS_THREADS_SCOPE_NOTE.into();
+            }
+            std::fs::write(layout.summary_txt(), summary_text)?;
             std::fs::write(
                 layout.summary_json(),
-                format!("{}\n", serde_json::to_string_pretty(&profile)?),
+                format!("{}\n", serde_json::to_string_pretty(&summary_json)?),
             )?;
             Ok((cpu.profile.weight_unit, true))
         }
@@ -391,10 +415,22 @@ fn summarize(
                     wrote_flamegraph = true;
                 }
             }
-            std::fs::write(layout.summary_txt(), profile.text())?;
+            let mut summary_text = profile.text();
+            let mut summary_json = serde_json::to_value(&profile)?;
+            if kind == ProfileKind::Async {
+                summary_text = format!(
+                    "scope: {} ({})\n{}",
+                    super::ASYNC_OS_THREADS_SCOPE,
+                    super::ASYNC_OS_THREADS_SCOPE_NOTE,
+                    summary_text
+                );
+                summary_json["scope"] = super::ASYNC_OS_THREADS_SCOPE.into();
+                summary_json["scope_note"] = super::ASYNC_OS_THREADS_SCOPE_NOTE.into();
+            }
+            std::fs::write(layout.summary_txt(), summary_text)?;
             std::fs::write(
                 layout.summary_json(),
-                format!("{}\n", serde_json::to_string_pretty(&profile)?),
+                format!("{}\n", serde_json::to_string_pretty(&summary_json)?),
             )?;
             Ok((XctraceWeightUnit::Nanoseconds, wrote_flamegraph))
         }

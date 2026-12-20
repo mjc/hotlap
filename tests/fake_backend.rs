@@ -21,6 +21,8 @@ fn fake_backend_writes_required_artifacts() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = FakeBackend.profile(&request).expect("fake profile");

@@ -1,0 +1,497 @@
+use std::sync::Mutex;
+
+use hotlap::backends::async_runtime::{
+    ASYNC_TASKS_SCOPE, ASYNC_TASKS_SCOPE_NOTE, AsyncEndpoint, AsyncRuntimeKind, AsyncTaskEntry,
+    AsyncTaskState, AsyncTaskSummary, TokioPrereqReport, classify_tokio_failure,
+    env_enables_tokio_unstable, probe_tokio_console,
+};
+use hotlap::backends::{ASYNC_OS_THREADS_SCOPE, ASYNC_OS_THREADS_SCOPE_NOTE, ProfileRequest};
+use hotlap::cli::{AsyncBackendChoice, Cli, PerfCallGraph, PerfEvent, ProfileKind, SymbolizerKind};
+use hotlap::process::{CommandOutput, CommandRunner, CommandSpec};
+
+fn base_async_request(out_dir: std::path::PathBuf) -> ProfileRequest {
+    ProfileRequest {
+        kind: ProfileKind::Async,
+        command: vec!["workload".to_owned()],
+        out_dir,
+        name: None,
+        json: false,
+        symbols: true,
+        symbolizer: SymbolizerKind::RustAddr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 30,
+        offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
+    }
+}
+
+#[derive(Default)]
+struct RecordingAsyncRunner {
+    programs: Mutex<Vec<String>>,
+}
+
+impl RecordingAsyncRunner {
+    fn programs(&self) -> Vec<String> {
+        self.programs.lock().unwrap().clone()
+    }
+}
+
+impl CommandRunner for RecordingAsyncRunner {
+    fn run(&self, command: &CommandSpec) -> std::io::Result<CommandOutput> {
+        self.programs.lock().unwrap().push(command.program.clone());
+        match (
+            command.program.as_str(),
+            command.args.first().map(String::as_str),
+        ) {
+            ("perf", Some("sched")) => {
+                if let Some(pos) = command.args.iter().position(|arg| arg == "timehist") {
+                    let _ = pos;
+                    return Ok(CommandOutput {
+                        status_code: Some(0),
+                        stdout: b"time cpu task name wait time sch delay run time\n100.000000 [0000] app[42] 12.500 1.250 3.000\n".to_vec(),
+                        stderr: Vec::new(),
+                    });
+                }
+                if let Some(idx) = command
+                    .args
+                    .iter()
+                    .position(|arg| arg == "HOTLAP_OFFCPU_TARGET_PID")
+                {
+                    let _ = idx;
+                }
+                if let Some((_, pid_path)) = command
+                    .env
+                    .iter()
+                    .find(|(k, _)| k == "HOTLAP_OFFCPU_TARGET_PID")
+                {
+                    std::fs::write(pid_path, "42\n").unwrap();
+                }
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+            ("xctrace", Some("export")) => {
+                if command.args.iter().any(|arg| arg == "--toc") {
+                    return Ok(CommandOutput {
+                        status_code: Some(0),
+                        stdout: br#"<trace-toc><run number="1"><info><target><process type="launched" pid="42" return-exit-status="0"/></target></info></run></trace-toc>"#.to_vec(),
+                        stderr: Vec::new(),
+                    });
+                }
+                if let Some(pos) = command.args.iter().position(|arg| arg == "--output") {
+                    let out = &command.args[pos + 1];
+                    let xml = if out.contains("context-switch-sample") {
+                        r#"<table><row><event-time>9000025</event-time><thread id="t"><tid>11</tid><process id="p"><pid>42</pid></process></thread><process ref="p"/><thread-state>Blocked</thread-state><tagged-backtrace><frame name="__ulock_wait"/><frame name="main"/></tagged-backtrace></row></table>"#
+                    } else {
+                        r#"<table><row><start-time>0</start-time><thread id="t"><tid>11</tid><process id="p"><pid>42</pid></process></thread><thread-state id="b">Blocked</thread-state><duration>9000000</duration><process ref="p"/></row><row><start-time>9000025</start-time><thread ref="t"/><thread-state ref="b"/><duration>100</duration><process ref="p"/></row></table>"#
+                    };
+                    std::fs::write(out, xml).unwrap();
+                }
+                Ok(CommandOutput {
+                    status_code: Some(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+            _ => Ok(CommandOutput {
+                status_code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            }),
+        }
+    }
+}
+
+#[test]
+fn async_endpoint_parses_tcp_and_unix_uris() {
+    assert_eq!(
+        AsyncEndpoint::parse("http://127.0.0.1:6669").unwrap(),
+        AsyncEndpoint::Tcp("http://127.0.0.1:6669".to_owned())
+    );
+    assert_eq!(
+        AsyncEndpoint::parse("127.0.0.1:6669").unwrap(),
+        AsyncEndpoint::Tcp("http://127.0.0.1:6669".to_owned())
+    );
+    assert_eq!(
+        AsyncEndpoint::parse("file://localhost/tmp/console.sock").unwrap(),
+        AsyncEndpoint::UnixSocket("/tmp/console.sock".into())
+    );
+    assert_eq!(
+        AsyncEndpoint::parse("/tmp/console.sock").unwrap(),
+        AsyncEndpoint::UnixSocket("/tmp/console.sock".into())
+    );
+    assert!(AsyncEndpoint::parse("").is_err());
+    assert!(AsyncEndpoint::parse("file://relative.sock").is_err());
+    assert!(AsyncEndpoint::parse("ftp://127.0.0.1:6669").is_err());
+}
+
+#[test]
+fn detects_tokio_unstable_in_rustflags_and_encoded_rustflags() {
+    assert!(env_enables_tokio_unstable(
+        Some("--cfg tokio_unstable"),
+        None
+    ));
+    assert!(env_enables_tokio_unstable(
+        Some("-C opt-level=2 --cfg=tokio_unstable"),
+        None
+    ));
+    assert!(env_enables_tokio_unstable(
+        None,
+        Some("--cfg\x1ftokio_unstable")
+    ));
+    assert!(!env_enables_tokio_unstable(
+        Some("--cfg tokio_stable"),
+        None
+    ));
+    assert!(!env_enables_tokio_unstable(None, None));
+}
+
+#[test]
+fn tokio_prereq_report_explains_missing_requirements() {
+    let report = TokioPrereqReport {
+        has_tokio: true,
+        has_console_subscriber: false,
+        tokio_unstable_enabled: false,
+    };
+    assert!(!report.ready_for_auto());
+    let remediation = report.remediation().expect("remediation");
+    assert!(remediation.contains("console-subscriber"));
+    assert!(remediation.contains("tokio_unstable"));
+
+    let ready = TokioPrereqReport {
+        has_tokio: true,
+        has_console_subscriber: true,
+        tokio_unstable_enabled: true,
+    };
+    assert!(ready.ready_for_auto());
+    assert_eq!(ready.remediation(), None);
+}
+
+#[test]
+fn classifies_tokio_console_failures_actionably() {
+    let unstable = classify_tokio_failure(
+        "thread 'main' panicked: tokio_unstable required",
+        "http://127.0.0.1:6669",
+        false,
+    );
+    assert!(unstable.contains("RUSTFLAGS=\"--cfg tokio_unstable\""));
+
+    let timeout = classify_tokio_failure("", "file://localhost/tmp/c.sock", true);
+    assert!(timeout.contains("timed out"));
+    assert!(timeout.contains("console_subscriber::init()"));
+
+    let proto =
+        classify_tokio_failure("tonic status Unimplemented", "http://127.0.0.1:6669", false);
+    assert!(proto.contains("console-api"));
+}
+
+#[test]
+fn async_task_summary_sorts_deterministically_and_emits_lint_warnings() {
+    let mut summary = AsyncTaskSummary {
+        runtime: AsyncRuntimeKind::Tokio,
+        source: "console_subscriber".to_owned(),
+        scope: ASYNC_TASKS_SCOPE.to_owned(),
+        unit: "nanoseconds".to_owned(),
+        scope_note: ASYNC_TASKS_SCOPE_NOTE.to_owned(),
+        endpoint: Some("file://localhost/tmp/console.sock".to_owned()),
+        capture_window_ms: Some(1500),
+        updates_received: 5,
+        dropped_events: 0,
+        total_tasks_observed: 0,
+        active_tasks: 0,
+        completed_tasks: 0,
+        tasks: vec![
+            AsyncTaskEntry {
+                id: 1,
+                name: Some("fast_oneshot".to_owned()),
+                state: AsyncTaskState::Completed,
+                polls: 1,
+                busy_ns: 1_000,
+                wakes: 0,
+                self_wakes: 0,
+                ..AsyncTaskEntry::default()
+            },
+            AsyncTaskEntry {
+                id: 2,
+                name: Some("spin_loop".to_owned()),
+                spawn_location: Some("src/main.rs:42:5".to_owned()),
+                state: AsyncTaskState::Running,
+                polls: 200,
+                busy_ns: 50_000_000,
+                scheduled_ns: 10_000_000,
+                idle_ns: 5_000,
+                wakes: 100,
+                self_wakes: 80,
+                ..AsyncTaskEntry::default()
+            },
+        ],
+        resources: Vec::new(),
+        warnings: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+
+    summary.finalize();
+    assert_eq!(summary.total_tasks_observed, 2);
+    assert_eq!(summary.active_tasks, 1);
+    assert_eq!(summary.completed_tasks, 1);
+    assert_eq!(summary.tasks[0].id, 2);
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|w| w.code == "self_wakes" && w.task_id == Some(2))
+    );
+    assert!(
+        summary
+            .warnings
+            .iter()
+            .any(|w| w.code == "never_yielded" && w.task_id == Some(1))
+    );
+
+    let text = summary.text();
+    assert!(text.contains("runtime: tokio"));
+    assert!(text.contains("scope: tasks"));
+    assert!(text.contains("spin_loop"));
+    assert!(text.contains("at src/main.rs:42:5"));
+    assert!(text.contains("[self_wakes]"));
+}
+
+#[test]
+fn cli_accepts_async_backend_and_console_addr_without_command() {
+    let cli = Cli::parse_from([
+        "hotlap",
+        "async",
+        "--async-backend",
+        "tokio-console",
+        "--tokio-console-addr",
+        "http://127.0.0.1:6669",
+        "--duration-secs",
+        "5",
+    ]);
+    let invocation = cli.command.profile_invocation().expect("invocation");
+    assert_eq!(invocation.kind, ProfileKind::Async);
+    assert_eq!(
+        invocation.async_backend,
+        Some(AsyncBackendChoice::TokioConsole)
+    );
+    assert_eq!(
+        invocation.tokio_console_addr.as_deref(),
+        Some("http://127.0.0.1:6669")
+    );
+    assert!(invocation.symbols);
+    assert!(invocation.command.is_empty());
+}
+
+#[test]
+fn cli_rejects_async_flags_on_non_async_kind_and_conflicting_options() {
+    let runner = RecordingAsyncRunner::default();
+    let cpu_cli = Cli::parse_from([
+        "hotlap",
+        "cpu",
+        "--async-backend",
+        "os-threads",
+        "--",
+        "true",
+    ]);
+    let error = hotlap::run_parsed_cli_with_runner_on_platform(cpu_cli, &runner, "linux")
+        .expect_err("async flag on cpu must fail");
+    assert!(error.to_string().contains("--async-backend"));
+
+    let conflict_cli = Cli::parse_from([
+        "hotlap",
+        "async",
+        "--async-backend",
+        "os-threads",
+        "--tokio-console-addr",
+        "http://127.0.0.1:6669",
+    ]);
+    let error = hotlap::run_parsed_cli_with_runner_on_platform(conflict_cli, &runner, "linux")
+        .expect_err("conflicting async options must fail");
+    assert!(error.to_string().contains("--tokio-console-addr"));
+    assert!(runner.programs().is_empty());
+}
+
+#[test]
+fn linux_async_auto_falls_back_with_os_threads_scope_and_fallback_reason() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("async-linux");
+    let runner = RecordingAsyncRunner::default();
+    let cli = Cli::parse_from([
+        "hotlap",
+        "async",
+        "--out",
+        out.to_str().unwrap(),
+        "--",
+        "true",
+    ]);
+    hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").expect("run cli");
+
+    let run_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run_json["actual_backend"], "offcpu");
+    assert!(
+        run_json["fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("OS worker-thread profiling")
+    );
+    assert_eq!(run_json["requested_controls"]["symbols"], true);
+
+    let summary_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(summary_json["scope"], ASYNC_OS_THREADS_SCOPE);
+    assert_eq!(summary_json["scope_note"], ASYNC_OS_THREADS_SCOPE_NOTE);
+
+    let summary_txt = std::fs::read_to_string(out.join("summary.txt")).unwrap();
+    assert!(summary_txt.contains("scope: os_threads"));
+}
+
+#[test]
+fn macos_async_auto_falls_back_with_os_threads_scope_and_fallback_reason() {
+    let root = tempfile::tempdir().unwrap();
+    let out = root.path().join("async-macos");
+    let runner = RecordingAsyncRunner::default();
+    let cli = Cli::parse_from([
+        "hotlap",
+        "async",
+        "--out",
+        out.to_str().unwrap(),
+        "--",
+        "true",
+    ]);
+    hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "macos").expect("run cli");
+
+    let run_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run_json["actual_backend"], "macos_xctrace");
+    assert!(
+        run_json["fallback_reason"]
+            .as_str()
+            .unwrap()
+            .contains("OS worker-thread profiling")
+    );
+
+    let summary_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(summary_json["scope"], ASYNC_OS_THREADS_SCOPE);
+    assert_eq!(summary_json["scope_note"], ASYNC_OS_THREADS_SCOPE_NOTE);
+
+    let summary_txt = std::fs::read_to_string(out.join("summary.txt")).unwrap();
+    assert!(summary_txt.contains("scope: os_threads"));
+}
+
+#[test]
+fn probe_reports_unavailable_when_feature_disabled() {
+    let request = base_async_request(std::path::PathBuf::from("unused"));
+    #[cfg(not(feature = "tokio-console"))]
+    {
+        match probe_tokio_console(&request) {
+            hotlap::backends::async_runtime::AsyncProbeResult::Unavailable {
+                reason,
+                remediation,
+            } => {
+                assert!(reason.contains("tokio-console"));
+                assert!(remediation.contains("--features tokio-console"));
+            }
+            hotlap::backends::async_runtime::AsyncProbeResult::Available { .. } => {
+                panic!("expected unavailable without feature")
+            }
+        }
+    }
+    #[cfg(feature = "tokio-console")]
+    {
+        let _ = probe_tokio_console(&request);
+    }
+}
+
+#[cfg(not(feature = "tokio-console"))]
+#[test]
+fn explicit_tokio_console_backend_explains_missing_feature() {
+    let runner = RecordingAsyncRunner::default();
+    let cli = Cli::parse_from([
+        "hotlap",
+        "async",
+        "--async-backend",
+        "tokio-console",
+        "--",
+        "true",
+    ]);
+    let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux")
+        .expect_err("explicit tokio-console must fail without feature");
+    assert!(error.to_string().contains("--features tokio-console"));
+    assert!(runner.programs().is_empty());
+}
+
+#[test]
+fn plumbing_summarize_replays_saved_task_summary() {
+    let root = tempfile::tempdir().unwrap();
+    let mut summary = AsyncTaskSummary {
+        runtime: AsyncRuntimeKind::Tokio,
+        source: "console_subscriber".to_owned(),
+        scope: ASYNC_TASKS_SCOPE.to_owned(),
+        unit: "nanoseconds".to_owned(),
+        scope_note: ASYNC_TASKS_SCOPE_NOTE.to_owned(),
+        endpoint: Some("http://127.0.0.1:6669".to_owned()),
+        capture_window_ms: Some(500),
+        updates_received: 2,
+        dropped_events: 0,
+        total_tasks_observed: 0,
+        active_tasks: 0,
+        completed_tasks: 0,
+        tasks: vec![AsyncTaskEntry {
+            id: 42,
+            name: Some("db_query".to_owned()),
+            state: AsyncTaskState::Idle,
+            polls: 4,
+            busy_ns: 2_000_000,
+            scheduled_ns: 500_000,
+            idle_ns: 10_000_000,
+            total_ns: 12_500_000,
+            wakes: 3,
+            self_wakes: 0,
+            ..AsyncTaskEntry::default()
+        }],
+        resources: Vec::new(),
+        warnings: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    summary.finalize();
+    std::fs::write(root.path().join("summary.txt"), summary.text()).unwrap();
+    std::fs::write(
+        root.path().join("summary.json"),
+        serde_json::to_string_pretty(&summary).unwrap(),
+    )
+    .unwrap();
+
+    let runner = RecordingAsyncRunner::default();
+    let text_cli = Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        root.path().to_str().unwrap(),
+    ]);
+    let text_out = hotlap::run_parsed_cli_with_runner(text_cli, &runner).unwrap();
+    assert!(text_out.stdout.contains("db_query"));
+    assert!(text_out.stdout.contains("scope: tasks"));
+
+    let json_cli = Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        "--json",
+        root.path().to_str().unwrap(),
+    ]);
+    let json_out = hotlap::run_parsed_cli_with_runner(json_cli, &runner).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json_out.stdout).unwrap();
+    assert_eq!(parsed["runtime"], "tokio");
+    assert_eq!(parsed["scope"], "tasks");
+    assert_eq!(parsed["tasks"][0]["name"], "db_query");
+}

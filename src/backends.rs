@@ -1,3 +1,4 @@
+pub mod async_runtime;
 pub mod fake;
 pub mod heaptrack;
 pub mod linux_perf;
@@ -5,6 +6,8 @@ pub(crate) mod macos_heap;
 pub mod macos_xctrace;
 pub mod offcpu;
 pub mod strace;
+#[cfg(feature = "tokio-console")]
+pub mod tokio_console;
 
 use std::path::PathBuf;
 
@@ -15,6 +18,9 @@ use crate::manifest::{RequestedControls, RunManifest};
 use crate::symbols::SymbolizerKind;
 
 pub type BackendResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+pub const ASYNC_OS_THREADS_SCOPE: &str = "os_threads";
+pub const ASYNC_OS_THREADS_SCOPE_NOTE: &str = "measures OS worker-thread scheduling and waits only; individual tasks, futures, and executor queues are not attributed";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProfileRequest {
@@ -33,6 +39,8 @@ pub struct ProfileRequest {
     pub threads_of_pid: Option<u32>,
     pub duration_secs: u32,
     pub offcpu_method: Option<OffcpuMethod>,
+    pub async_backend: Option<crate::cli::AsyncBackendChoice>,
+    pub tokio_console_addr: Option<String>,
 }
 
 impl ProfileRequest {

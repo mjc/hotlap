@@ -25,6 +25,8 @@ fn default_request(out_dir: std::path::PathBuf) -> ProfileRequest {
         threads_of_pid: invocation.threads_of_pid,
         duration_secs: invocation.duration_secs,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     }
 }
 
@@ -150,6 +152,8 @@ fn macos_xctrace_backend_writes_cpu_summary_artifacts() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = MacosXctraceBackend::new(&runner)

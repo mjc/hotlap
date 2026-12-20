@@ -27,6 +27,8 @@ fn offcpu_backend_defaults_to_perf_sched_summary_artifacts() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = OffcpuBackend::new(&runner)
@@ -107,6 +109,8 @@ fn offcpu_backend_bpftrace_method_writes_folded_stack_artifacts() {
         threads_of_pid: None,
         duration_secs: 30,
         offcpu_method: Some(OffcpuMethod::Bpftrace),
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = OffcpuBackend::new(&runner)
@@ -207,6 +211,8 @@ fn bpftrace_backend_captures_real_child_output_and_preserves_workload_arguments(
         threads_of_pid: None,
         duration_secs: 30,
         offcpu_method: Some(OffcpuMethod::Bpftrace),
+        async_backend: None,
+        tokio_console_addr: None,
     };
     let result = OffcpuBackend::new(&FixtureBpftrace)
         .profile(&request)
@@ -283,6 +289,8 @@ fn offcpu_backend_rejects_cpu_clock_as_an_offcpu_measurement() {
         threads_of_pid: None,
         duration_secs: 30,
         offcpu_method: Some(OffcpuMethod::PerfCpuClock),
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let error = OffcpuBackend::new(&runner)
@@ -313,6 +321,8 @@ fn offcpu_backend_rejects_attach_workflows() {
         threads_of_pid: None,
         duration_secs: 30,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let error = OffcpuBackend::new(&runner)
@@ -348,6 +358,8 @@ fn offcpu_backend_writes_tool_errors_when_perf_sched_timehist_fails() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let error = OffcpuBackend::new(&runner)
@@ -401,6 +413,8 @@ fn offcpu_backend_rejects_unsupported_controls_and_preserves_existing_artifacts(
             threads_of_pid: None,
             duration_secs: 3600,
             offcpu_method: Some(OffcpuMethod::PerfSched),
+            async_backend: None,
+            tokio_console_addr: None,
         };
         mutate(&mut request);
         let error = OffcpuBackend::new(&runner)

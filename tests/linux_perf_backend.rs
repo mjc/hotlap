@@ -34,6 +34,8 @@ fn linux_perf_backend_records_with_perf_and_writes_artifacts() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = backend.profile(&request).expect("profile");
@@ -131,6 +133,8 @@ fn linux_perf_backend_keeps_module_fallback_without_a_perf_base_symbol() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = backend.profile(&request).expect("profile");
@@ -164,6 +168,8 @@ fn linux_perf_backend_accepts_pluggable_flamegraph_renderer() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = backend.profile(&request).expect("profile");
@@ -208,6 +214,8 @@ fn linux_perf_backend_writes_tool_errors_when_renderer_fails() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let error = backend.profile(&request).expect_err("renderer failure");
@@ -244,6 +252,8 @@ fn linux_perf_backend_stops_when_perf_record_fails() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let error = backend.profile(&request).expect_err("perf failure");
@@ -282,6 +292,8 @@ fn linux_perf_backend_keeps_processing_after_ctrl_c_interrupt() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = backend.profile(&request).expect("profile");
@@ -317,6 +329,8 @@ fn linux_perf_backend_preflights_flamegraph_tool_before_perf_record() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let error = backend
@@ -355,6 +369,8 @@ fn linux_perf_backend_preserves_previous_artifacts_when_preflight_fails() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let error = backend.profile(&request).expect_err("missing tool");
@@ -386,6 +402,8 @@ fn linux_perf_backend_preflights_hotlap_addr2line_for_gnu_symbolizer() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     backend.profile(&request).expect("profile");
@@ -420,6 +438,8 @@ fn linux_perf_backend_preserves_artifacts_and_exit_status_on_nonzero_perf_with_d
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = backend.profile(&request).expect("artifacts preserved");
@@ -461,6 +481,8 @@ fn linux_perf_backend_fails_on_nonzero_perf_with_empty_data() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let error = backend.profile(&request).expect_err("empty perf data");
@@ -492,6 +514,8 @@ fn linux_perf_backend_records_attached_process() {
         threads_of_pid: None,
         duration_secs: 5,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     backend.profile(&request).expect("profile");
@@ -547,6 +571,8 @@ fn linux_perf_backend_records_attached_threads() {
         threads_of_pid: None,
         duration_secs: 7,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     backend.profile(&request).expect("profile");
@@ -585,6 +611,8 @@ fn linux_perf_backend_records_threads_discovered_from_pid() {
         threads_of_pid: Some(99),
         duration_secs: 7,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = backend.profile(&request).expect("profile");
@@ -619,6 +647,8 @@ fn linux_perf_backend_reports_missing_threads_of_pid() {
         threads_of_pid: Some(99),
         duration_secs: 7,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let error = backend.profile(&request).expect_err("missing threads");

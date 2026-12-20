@@ -1,0 +1,1123 @@
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::process::Stdio;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use console_api::instrument::instrument_client::InstrumentClient;
+use console_api::instrument::{InstrumentRequest, Update};
+use console_api::resources::{Resource, resource};
+use console_api::tasks::{Stats as TaskStats, Task};
+use console_api::{Field, Location, Metadata, field, register_metadata};
+use hyper_util::rt::TokioIo;
+use serde::Serialize;
+use tonic::transport::{Channel, Endpoint, Uri};
+use tower::service_fn;
+
+use crate::artifacts::ArtifactLayout;
+use crate::backends::async_runtime::{
+    ASYNC_TASKS_SCOPE, ASYNC_TASKS_SCOPE_NOTE, AsyncEndpoint, AsyncResourceSummary,
+    AsyncRuntimeKind, AsyncTaskEntry, AsyncTaskState, AsyncTaskSummary, TOKIO_CONSOLE_BIND_ENV,
+    classify_tokio_failure,
+};
+use crate::backends::{
+    BackendResult, ProfileCompletion, ProfileRequest, ProfileResult, WorkloadOutcome,
+};
+use crate::manifest::{BackendName, NativeMeasurement, RunManifest};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+pub struct TokioConsoleBackend;
+
+impl Default for TokioConsoleBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TokioConsoleBackend {
+    #[must_use]
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Profiles a Tokio application via `console-subscriber`'s gRPC
+    /// `InstrumentService::WatchUpdates` stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the endpoint cannot be parsed, the target fails to
+    /// expose `console-subscriber`, the stream fails with a protocol error, or
+    /// writing artifacts fails.
+    pub fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(self.profile_async(request))
+    }
+
+    async fn profile_async(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
+        let started_at_unix_ms = unix_ms_now();
+        let layout = ArtifactLayout::new(request.out_dir.clone());
+        let launching = !request.command.is_empty();
+        let (endpoint, bind_env) = resolve_endpoint(request, launching)?;
+        if request.duration_secs == 0 {
+            return Err("--duration-secs must be positive for tokio-console profiling".into());
+        }
+
+        layout.prepare()?;
+        let command_line = if launching {
+            format!("{}\n", request.command.join(" "))
+        } else {
+            format!("endpoint:{}\n", endpoint.uri())
+        };
+        std::fs::write(layout.command_txt(), command_line)?;
+
+        let raw_path = layout.raw_profile("tokio-console.jsonl");
+        let mut raw_file = std::fs::File::create(&raw_path)?;
+        let mut aggregator = ConsoleAggregator::new(endpoint.uri());
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(u64::from(request.duration_secs));
+
+        let (mut child, mut stdout_handle, mut stderr_handle) =
+            spawn_target(request, launching, bind_env.as_deref())?;
+        let mut client = wait_for_client(
+            &endpoint,
+            deadline,
+            &layout,
+            &mut child,
+            &mut stdout_handle,
+            &mut stderr_handle,
+        )
+        .await?;
+        let mut stream = open_update_stream(
+            &mut client,
+            &endpoint,
+            &layout,
+            &mut child,
+            &mut stdout_handle,
+            &mut stderr_handle,
+        )
+        .await?;
+
+        let outcome = stream_updates(
+            &mut stream,
+            &mut child,
+            deadline,
+            &mut aggregator,
+            &mut raw_file,
+        )
+        .await?;
+        raw_file.flush()?;
+        let child_exit_status =
+            finish_child(child, outcome.duration_limited, outcome.exit_status).await?;
+        let stdout = take_output(&mut stdout_handle).await;
+        let stderr = take_output(&mut stderr_handle).await;
+
+        let capture_window_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        write_capture_result(
+            request,
+            layout,
+            &endpoint,
+            &raw_path,
+            launching,
+            started_at_unix_ms,
+            capture_window_ms,
+            aggregator,
+            outcome,
+            child_exit_status,
+            &stdout,
+            &stderr,
+        )
+    }
+}
+
+struct StreamOutcome {
+    stream_error: Option<String>,
+    duration_limited: bool,
+    exit_status: Option<i32>,
+}
+
+type SpawnedTarget = (
+    Option<tokio::process::Child>,
+    Option<tokio::task::JoinHandle<Vec<u8>>>,
+    Option<tokio::task::JoinHandle<Vec<u8>>>,
+);
+
+fn spawn_target(
+    request: &ProfileRequest,
+    launching: bool,
+    bind_env: Option<&str>,
+) -> BackendResult<SpawnedTarget> {
+    if !launching {
+        return Ok((None, None, None));
+    }
+    let mut cmd = tokio::process::Command::new(&request.command[0]);
+    cmd.args(&request.command[1..])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(bind_value) = bind_env {
+        cmd.env(TOKIO_CONSOLE_BIND_ENV, bind_value);
+    }
+    let mut child = cmd.spawn().map_err(|error| {
+        format!(
+            "failed to launch workload '{}': {error}",
+            request.command[0]
+        )
+    })?;
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut out, &mut buf).await;
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut err, &mut buf).await;
+            buf
+        })
+    });
+    Ok((Some(child), stdout_handle, stderr_handle))
+}
+
+async fn wait_for_client(
+    endpoint: &AsyncEndpoint,
+    deadline: Instant,
+    layout: &ArtifactLayout,
+    child: &mut Option<tokio::process::Child>,
+    stdout_handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
+    stderr_handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
+) -> BackendResult<InstrumentClient<Channel>> {
+    let connect_deadline = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+    loop {
+        let connect_err = match connect_client(endpoint).await {
+            Ok(client) => return Ok(client),
+            Err(error) => error.to_string(),
+        };
+        let exited = if let Some(c) = child.as_mut() {
+            c.try_wait()?.is_some()
+        } else {
+            false
+        };
+        let timed_out = Instant::now() >= connect_deadline;
+        if exited || timed_out {
+            if timed_out && let Some(mut c) = child.take() {
+                let _ = c.kill().await;
+                let _ = c.wait().await;
+            }
+            let stdout = take_output(stdout_handle).await;
+            let stderr = take_output(stderr_handle).await;
+            let stderr_text = String::from_utf8_lossy(&stderr);
+            let detail = if stderr_text.trim().is_empty() {
+                connect_err.as_str()
+            } else {
+                stderr_text.as_ref()
+            };
+            let message = classify_tokio_failure(detail, &endpoint.uri(), timed_out && !exited);
+            write_failure_logs(layout, &stdout, &stderr, &message)?;
+            return Err(message.into());
+        }
+        tokio::time::sleep(CONNECT_POLL_INTERVAL).await;
+    }
+}
+
+async fn open_update_stream(
+    client: &mut InstrumentClient<Channel>,
+    endpoint: &AsyncEndpoint,
+    layout: &ArtifactLayout,
+    child: &mut Option<tokio::process::Child>,
+    stdout_handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
+    stderr_handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>,
+) -> BackendResult<tonic::Streaming<Update>> {
+    match client.watch_updates(InstrumentRequest {}).await {
+        Ok(response) => Ok(response.into_inner()),
+        Err(status) => {
+            if let Some(mut c) = child.take() {
+                let _ = c.kill().await;
+                let _ = c.wait().await;
+            }
+            let stdout = take_output(stdout_handle).await;
+            let stderr = take_output(stderr_handle).await;
+            let message = classify_tokio_failure(&status.to_string(), &endpoint.uri(), false);
+            write_failure_logs(layout, &stdout, &stderr, &message)?;
+            Err(message.into())
+        }
+    }
+}
+
+async fn stream_updates(
+    stream: &mut tonic::Streaming<Update>,
+    child: &mut Option<tokio::process::Child>,
+    deadline: Instant,
+    aggregator: &mut ConsoleAggregator,
+    raw_file: &mut std::fs::File,
+) -> BackendResult<StreamOutcome> {
+    let mut stream_error = None;
+    let mut duration_limited = false;
+    let mut exit_status = None;
+    loop {
+        if let Some(c) = child.as_mut()
+            && let Some(status) = c.try_wait()?
+        {
+            exit_status = status.code();
+            if let Ok(Ok(Some(update))) =
+                tokio::time::timeout(Duration::from_millis(250), stream.message()).await
+            {
+                record_update(aggregator, raw_file, &update)?;
+            }
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            duration_limited = true;
+            break;
+        }
+        let poll_window = remaining.min(Duration::from_millis(100));
+        match tokio::time::timeout(poll_window, stream.message()).await {
+            Ok(Ok(Some(update))) => record_update(aggregator, raw_file, &update)?,
+            Ok(Ok(None)) => break,
+            Ok(Err(status)) => {
+                let child_exited = if let Some(c) = child.as_mut()
+                    && let Some(exit) = c.try_wait()?
+                {
+                    exit_status = exit.code();
+                    true
+                } else {
+                    false
+                };
+                if !child_exited || aggregator.updates_received == 0 {
+                    stream_error = Some(status.to_string());
+                }
+                break;
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(StreamOutcome {
+        stream_error,
+        duration_limited,
+        exit_status,
+    })
+}
+
+async fn finish_child(
+    child: Option<tokio::process::Child>,
+    duration_limited: bool,
+    observed: Option<i32>,
+) -> BackendResult<Option<i32>> {
+    let Some(mut c) = child else {
+        return Ok(observed);
+    };
+    if let Some(status) = c.try_wait()? {
+        Ok(status.code())
+    } else if duration_limited {
+        let _ = c.kill().await;
+        let _ = c.wait().await;
+        Ok(None)
+    } else {
+        Ok(c.wait().await?.code())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_capture_result(
+    request: &ProfileRequest,
+    layout: ArtifactLayout,
+    endpoint: &AsyncEndpoint,
+    raw_path: &std::path::Path,
+    launching: bool,
+    started_at_unix_ms: u128,
+    capture_window_ms: u64,
+    aggregator: ConsoleAggregator,
+    outcome: StreamOutcome,
+    child_exit_status: Option<i32>,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> BackendResult<ProfileResult> {
+    let mut summary = aggregator.finish(capture_window_ms);
+    if let Some(err) = &outcome.stream_error {
+        summary
+            .diagnostics
+            .push(format!("gRPC stream ended with status: {err}"));
+    }
+    if outcome.duration_limited {
+        summary
+            .diagnostics
+            .push("capture reached --duration-secs limit".to_owned());
+    }
+    std::fs::write(layout.stdout_log(), stdout)?;
+    std::fs::write(layout.stderr_log(), stderr)?;
+    std::fs::write(layout.summary_txt(), summary.text())?;
+    std::fs::write(
+        layout.summary_json(),
+        format!("{}\n", serde_json::to_string_pretty(&summary)?),
+    )?;
+    std::fs::write(
+        layout.tool_errors_log(),
+        outcome.stream_error.unwrap_or_default(),
+    )?;
+
+    let workload = if !launching {
+        if outcome.duration_limited {
+            WorkloadOutcome::DurationLimited
+        } else {
+            WorkloadOutcome::Completed(0)
+        }
+    } else if let Some(code) = child_exit_status {
+        WorkloadOutcome::Completed(code)
+    } else if outcome.duration_limited {
+        WorkloadOutcome::DurationLimited
+    } else {
+        WorkloadOutcome::Incomplete
+    };
+    let completion = ProfileCompletion {
+        recorder_status: Some(0),
+        workload,
+        cancellation_signal: None,
+    };
+    let mut artifacts = layout.standard_manifest_artifacts();
+    artifacts.push(raw_path.to_path_buf());
+    let mut diagnostics = vec![
+        format!("tokio-console endpoint: {}", endpoint.uri()),
+        format!("scope: {ASYNC_TASKS_SCOPE} ({ASYNC_TASKS_SCOPE_NOTE})"),
+        format!(
+            "observed {} tasks across {} updates (dropped events: {})",
+            summary.total_tasks_observed, summary.updates_received, summary.dropped_events
+        ),
+    ];
+    diagnostics.extend(summary.diagnostics.clone());
+    let manifest = RunManifest {
+        name: request.name.clone(),
+        command: request.command.clone(),
+        cwd: std::env::current_dir()?,
+        profile_kind: request.kind,
+        requested_backend: BackendName::TokioConsole,
+        actual_backend: BackendName::TokioConsole,
+        fallback_reason: None,
+        platform: std::env::consts::OS.to_owned(),
+        started_at_unix_ms,
+        ended_at_unix_ms: Some(unix_ms_now()),
+        exit_status: workload.exit_status(),
+        requested_controls: request.requested_controls(),
+        measurement: Some(NativeMeasurement::AsyncRuntime {
+            runtime: AsyncRuntimeKind::Tokio.as_str().to_owned(),
+            collector: "console_subscriber".to_owned(),
+            scope: ASYNC_TASKS_SCOPE.to_owned(),
+            unit: "nanoseconds".to_owned(),
+            method: "grpc_watch_updates".to_owned(),
+        }),
+        record_target: if launching { "command" } else { "endpoint" }.to_owned(),
+        duration_secs: Some(request.duration_secs),
+        tool_versions: Vec::new(),
+        artifacts,
+        diagnostics,
+    };
+    std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+    Ok(ProfileResult {
+        layout,
+        manifest,
+        completion,
+    })
+}
+
+fn resolve_endpoint(
+    request: &ProfileRequest,
+    launching: bool,
+) -> BackendResult<(AsyncEndpoint, Option<String>)> {
+    if let Some(raw) = request.tokio_console_addr.as_deref() {
+        let endpoint = AsyncEndpoint::parse(raw)?;
+        let bind_env = if launching {
+            Some(bind_env_value(&endpoint))
+        } else {
+            None
+        };
+        return Ok((endpoint, bind_env));
+    }
+    if let Ok(bind) = std::env::var(TOKIO_CONSOLE_BIND_ENV)
+        && !bind.trim().is_empty()
+    {
+        let endpoint = AsyncEndpoint::parse(&bind)?;
+        return Ok((endpoint, None));
+    }
+    if launching {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        drop(listener);
+        let bind = addr.to_string();
+        return Ok((AsyncEndpoint::Tcp(format!("http://{bind}")), Some(bind)));
+    }
+    Ok((
+        AsyncEndpoint::Tcp(crate::backends::async_runtime::TOKIO_CONSOLE_DEFAULT_ADDR.to_owned()),
+        None,
+    ))
+}
+
+fn bind_env_value(endpoint: &AsyncEndpoint) -> String {
+    match endpoint {
+        AsyncEndpoint::Tcp(url) => url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"))
+            .unwrap_or(url)
+            .to_owned(),
+        AsyncEndpoint::UnixSocket(path) => path.display().to_string(),
+    }
+}
+
+async fn connect_client(endpoint: &AsyncEndpoint) -> BackendResult<InstrumentClient<Channel>> {
+    match endpoint {
+        AsyncEndpoint::Tcp(url) => {
+            let channel = Endpoint::from_shared(url.clone())?
+                .connect_timeout(Duration::from_secs(2))
+                .connect()
+                .await?;
+            Ok(InstrumentClient::new(channel))
+        }
+        AsyncEndpoint::UnixSocket(path) => {
+            let path = path.clone();
+            let channel = Endpoint::try_from("http://[::]:50051")?
+                .connect_with_connector(service_fn(move |_: Uri| {
+                    let path = path.clone();
+                    async move {
+                        let stream = tokio::net::UnixStream::connect(path).await?;
+                        Ok::<_, std::io::Error>(TokioIo::new(stream))
+                    }
+                }))
+                .await?;
+            Ok(InstrumentClient::new(channel))
+        }
+    }
+}
+
+async fn take_output(handle: &mut Option<tokio::task::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    if let Some(h) = handle.take() {
+        h.await.unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+fn write_failure_logs(
+    layout: &ArtifactLayout,
+    stdout: &[u8],
+    stderr: &[u8],
+    message: &str,
+) -> BackendResult<()> {
+    std::fs::write(layout.stdout_log(), stdout)?;
+    std::fs::write(layout.stderr_log(), stderr)?;
+    std::fs::write(layout.tool_errors_log(), format!("{message}\n"))?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct RawUpdateRecord {
+    now_ns: Option<u64>,
+    new_tasks: usize,
+    stats_updates: usize,
+    dropped_task_events: u64,
+    new_resources: usize,
+    dropped_resource_events: u64,
+}
+
+fn record_update(
+    aggregator: &mut ConsoleAggregator,
+    raw_file: &mut std::fs::File,
+    update: &Update,
+) -> BackendResult<()> {
+    let now_ns = update.now.as_ref().and_then(timestamp_to_ns);
+    aggregator.apply(update);
+    let record = RawUpdateRecord {
+        now_ns,
+        new_tasks: update
+            .task_update
+            .as_ref()
+            .map_or(0, |tu| tu.new_tasks.len()),
+        stats_updates: update
+            .task_update
+            .as_ref()
+            .map_or(0, |tu| tu.stats_update.len()),
+        dropped_task_events: update
+            .task_update
+            .as_ref()
+            .map_or(0, |tu| tu.dropped_events),
+        new_resources: update
+            .resource_update
+            .as_ref()
+            .map_or(0, |ru| ru.new_resources.len()),
+        dropped_resource_events: update
+            .resource_update
+            .as_ref()
+            .map_or(0, |ru| ru.dropped_events),
+    };
+    serde_json::to_writer(&mut *raw_file, &record)?;
+    writeln!(raw_file)?;
+    Ok(())
+}
+
+/// Accumulates streaming `console-api` `Update` deltas into a normalized `AsyncTaskSummary`.
+#[derive(Default)]
+pub struct ConsoleAggregator {
+    endpoint: String,
+    updates_received: u64,
+    dropped_events: u64,
+    metadata: BTreeMap<u64, Metadata>,
+    tasks: BTreeMap<u64, AsyncTaskEntry>,
+    resources: BTreeMap<u64, AsyncResourceSummary>,
+    latest_now_ns: Option<u64>,
+}
+
+impl ConsoleAggregator {
+    #[must_use]
+    pub fn new(endpoint: String) -> Self {
+        Self {
+            endpoint,
+            ..Self::default()
+        }
+    }
+
+    pub fn apply(&mut self, update: &Update) {
+        self.updates_received = self.updates_received.saturating_add(1);
+        let now_ns = update.now.as_ref().and_then(timestamp_to_ns);
+        if let Some(now) = now_ns {
+            self.latest_now_ns = Some(self.latest_now_ns.map_or(now, |prev| prev.max(now)));
+        }
+
+        if let Some(register) = &update.new_metadata {
+            for register_metadata::NewMetadata { id, metadata } in &register.metadata {
+                if let (Some(id), Some(meta)) = (id.as_ref(), metadata.as_ref()) {
+                    self.metadata.insert(id.id, meta.clone());
+                }
+            }
+        }
+
+        if let Some(task_update) = &update.task_update {
+            self.dropped_events = self
+                .dropped_events
+                .saturating_add(task_update.dropped_events);
+            for task in &task_update.new_tasks {
+                self.register_task(task);
+            }
+            for (id, stats) in &task_update.stats_update {
+                self.apply_task_stats(*id, stats, now_ns.or(self.latest_now_ns));
+            }
+        }
+
+        if let Some(resource_update) = &update.resource_update {
+            self.dropped_events = self
+                .dropped_events
+                .saturating_add(resource_update.dropped_events);
+            for resource in &resource_update.new_resources {
+                self.register_resource(resource);
+            }
+            for poll_op in &resource_update.new_poll_ops {
+                if let Some(res_id) = poll_op.resource_id.as_ref()
+                    && let Some(entry) = self.resources.get_mut(&res_id.id)
+                {
+                    entry.total_ops = entry.total_ops.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn register_task(&mut self, task: &Task) {
+        let Some(id) = task.id.as_ref().map(|i| i.id) else {
+            return;
+        };
+        let meta = task
+            .metadata
+            .as_ref()
+            .and_then(|m| self.metadata.get(&m.id));
+        let mut fields = BTreeMap::new();
+        for f in &task.fields {
+            if let Some((key, value)) = resolve_field(f, &self.metadata) {
+                fields.insert(key, value);
+            }
+        }
+        let name = fields
+            .get("task.name")
+            .or_else(|| fields.get("name"))
+            .cloned();
+        let entry = self.tasks.entry(id).or_insert_with(|| AsyncTaskEntry {
+            id,
+            ..AsyncTaskEntry::default()
+        });
+        if name.is_some() {
+            entry.name = name;
+        }
+        entry.target = meta.map(|m| m.target.clone()).filter(|t| !t.is_empty());
+        entry.spawn_location = task
+            .location
+            .as_ref()
+            .and_then(format_location)
+            .or_else(|| {
+                meta.and_then(|m| m.location.as_ref())
+                    .and_then(format_location)
+            });
+        entry.fields = fields;
+    }
+
+    fn apply_task_stats(&mut self, id: u64, stats: &TaskStats, now_ns: Option<u64>) {
+        let entry = self.tasks.entry(id).or_insert_with(|| AsyncTaskEntry {
+            id,
+            ..AsyncTaskEntry::default()
+        });
+        entry.wakes = stats.wakes;
+        entry.self_wakes = stats.self_wakes;
+        entry.scheduled_ns = stats.scheduled_time.as_ref().map_or(0, duration_to_ns);
+
+        let created_ns = stats.created_at.as_ref().and_then(timestamp_to_ns);
+        let dropped_ns = stats.dropped_at.as_ref().and_then(timestamp_to_ns);
+        let last_wake_ns = stats.last_wake.as_ref().and_then(timestamp_to_ns);
+
+        let mut last_poll_started_ns = None;
+        let mut last_poll_ended_ns = None;
+        if let Some(poll_stats) = &stats.poll_stats {
+            entry.polls = poll_stats.polls;
+            entry.busy_ns = poll_stats.busy_time.as_ref().map_or(0, duration_to_ns);
+            last_poll_started_ns = poll_stats
+                .last_poll_started
+                .as_ref()
+                .and_then(timestamp_to_ns);
+            last_poll_ended_ns = poll_stats
+                .last_poll_ended
+                .as_ref()
+                .and_then(timestamp_to_ns);
+            entry.last_poll_ns = last_poll_ended_ns.or(last_poll_started_ns);
+        }
+
+        if let (Some(created), Some(end)) = (created_ns, dropped_ns.or(now_ns)) {
+            entry.total_ns = end.saturating_sub(created);
+            entry.idle_ns = entry
+                .total_ns
+                .saturating_sub(entry.busy_ns)
+                .saturating_sub(entry.scheduled_ns);
+        }
+
+        entry.state = if dropped_ns.is_some() {
+            AsyncTaskState::Completed
+        } else if last_poll_started_ns > last_poll_ended_ns {
+            AsyncTaskState::Running
+        } else if last_wake_ns > last_poll_started_ns {
+            AsyncTaskState::Scheduled
+        } else if last_poll_ended_ns.is_some() {
+            AsyncTaskState::Idle
+        } else {
+            AsyncTaskState::Unknown
+        };
+    }
+
+    fn register_resource(&mut self, resource: &Resource) {
+        let Some(id) = resource.id.as_ref().map(|i| i.id) else {
+            return;
+        };
+        let kind = match resource.kind.as_ref().and_then(|k| k.kind.as_ref()) {
+            Some(resource::kind::Kind::Known(known)) => {
+                if *known == resource::kind::Known::Timer as i32 {
+                    "timer".to_owned()
+                } else {
+                    format!("known({known})")
+                }
+            }
+            Some(resource::kind::Kind::Other(other)) => other.clone(),
+            None => "unknown".to_owned(),
+        };
+        let location = resource.location.as_ref().and_then(format_location);
+        let concrete_type = if resource.concrete_type.is_empty() {
+            None
+        } else {
+            Some(resource.concrete_type.clone())
+        };
+        self.resources
+            .entry(id)
+            .or_insert_with(|| AsyncResourceSummary {
+                id,
+                kind,
+                concrete_type,
+                location,
+                total_ops: 0,
+                busy_ns: 0,
+            });
+    }
+
+    #[must_use]
+    pub fn finish(self, capture_window_ms: u64) -> AsyncTaskSummary {
+        let mut summary = AsyncTaskSummary {
+            runtime: AsyncRuntimeKind::Tokio,
+            source: "console_subscriber".to_owned(),
+            scope: ASYNC_TASKS_SCOPE.to_owned(),
+            unit: "nanoseconds".to_owned(),
+            scope_note: ASYNC_TASKS_SCOPE_NOTE.to_owned(),
+            endpoint: Some(self.endpoint),
+            capture_window_ms: Some(capture_window_ms),
+            updates_received: self.updates_received,
+            dropped_events: self.dropped_events,
+            total_tasks_observed: 0,
+            active_tasks: 0,
+            completed_tasks: 0,
+            tasks: self.tasks.into_values().collect(),
+            resources: self.resources.into_values().collect(),
+            warnings: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        summary.finalize();
+        summary
+    }
+}
+
+fn resolve_field(field: &Field, metadata: &BTreeMap<u64, Metadata>) -> Option<(String, String)> {
+    let name = match field.name.as_ref()? {
+        field::Name::StrName(name) => name.clone(),
+        field::Name::NameIdx(idx) => {
+            let meta_id = field.metadata_id.as_ref()?.id;
+            let meta = metadata.get(&meta_id)?;
+            let idx = usize::try_from(*idx).ok()?;
+            meta.field_names.get(idx)?.clone()
+        }
+    };
+    let value = match field.value.as_ref()? {
+        field::Value::DebugVal(s) | field::Value::StrVal(s) => s.clone(),
+        field::Value::U64Val(v) => v.to_string(),
+        field::Value::I64Val(v) => v.to_string(),
+        field::Value::BoolVal(v) => v.to_string(),
+    };
+    Some((name, value))
+}
+
+fn format_location(loc: &Location) -> Option<String> {
+    let file = loc.file.as_deref().or(loc.module_path.as_deref())?;
+    match (loc.line, loc.column) {
+        (Some(line), Some(col)) => Some(format!("{file}:{line}:{col}")),
+        (Some(line), None) => Some(format!("{file}:{line}")),
+        _ => Some(file.to_owned()),
+    }
+}
+
+fn timestamp_to_ns(ts: &prost_types_compat::Timestamp) -> Option<u64> {
+    if ts.seconds < 0 || ts.nanos < 0 {
+        return None;
+    }
+    let secs = u64::try_from(ts.seconds).ok()?;
+    let nanos = u64::try_from(ts.nanos).ok()?;
+    secs.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+fn duration_to_ns(dur: &prost_types_compat::Duration) -> u64 {
+    if dur.seconds < 0 || dur.nanos < 0 {
+        return 0;
+    }
+    let secs = u64::try_from(dur.seconds).unwrap_or(u64::MAX);
+    let nanos = u64::try_from(dur.nanos).unwrap_or(0);
+    secs.saturating_mul(1_000_000_000).saturating_add(nanos)
+}
+
+mod prost_types_compat {
+    pub use prost_types::{Duration, Timestamp};
+}
+
+fn unix_ms_now() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::pin::Pin;
+
+    use console_api::instrument::instrument_server::{Instrument, InstrumentServer};
+    use console_api::instrument::{
+        PauseRequest, PauseResponse, ResumeRequest, ResumeResponse, State, StateRequest,
+        TaskDetailsRequest,
+    };
+    use console_api::resources::{PollOp, ResourceUpdate};
+    use console_api::tasks::{TaskDetails, TaskUpdate};
+    use console_api::{Id, MetaId, PollStats, RegisterMetadata, field};
+    use tonic::transport::Server;
+    use tonic::{Request, Response, Status};
+
+    fn ts(secs: i64, nanos: i32) -> prost_types::Timestamp {
+        prost_types::Timestamp {
+            seconds: secs,
+            nanos,
+        }
+    }
+
+    fn dur(secs: i64, nanos: i32) -> prost_types::Duration {
+        prost_types::Duration {
+            seconds: secs,
+            nanos,
+        }
+    }
+
+    fn sample_update() -> Update {
+        let meta_id = MetaId { id: 1 };
+        let task_id = Id { id: 7 };
+        let res_id = Id { id: 9 };
+        let mut stats_update = HashMap::new();
+        stats_update.insert(
+            7,
+            TaskStats {
+                created_at: Some(ts(100, 0)),
+                dropped_at: None,
+                wakes: 10,
+                waker_clones: 2,
+                waker_drops: 1,
+                last_wake: Some(ts(102, 0)),
+                poll_stats: Some(PollStats {
+                    polls: 12,
+                    first_poll: Some(ts(100, 10_000_000)),
+                    last_poll_started: Some(ts(101, 500_000_000)),
+                    last_poll_ended: Some(ts(101, 600_000_000)),
+                    busy_time: Some(dur(0, 250_000_000)),
+                }),
+                self_wakes: 6,
+                scheduled_time: Some(dur(0, 50_000_000)),
+            },
+        );
+        Update {
+            now: Some(ts(102, 0)),
+            new_metadata: Some(RegisterMetadata {
+                metadata: vec![register_metadata::NewMetadata {
+                    id: Some(meta_id),
+                    metadata: Some(Metadata {
+                        name: "runtime.spawn".to_owned(),
+                        target: "tokio::task".to_owned(),
+                        module_path: "app::worker".to_owned(),
+                        location: Some(Location {
+                            file: Some("src/worker.rs".to_owned()),
+                            module_path: Some("app::worker".to_owned()),
+                            line: Some(42),
+                            column: Some(5),
+                        }),
+                        kind: 0,
+                        level: 4,
+                        field_names: vec!["task.name".to_owned()],
+                    }),
+                }],
+            }),
+            task_update: Some(TaskUpdate {
+                new_tasks: vec![Task {
+                    id: Some(task_id),
+                    metadata: Some(meta_id),
+                    kind: 0,
+                    fields: vec![Field {
+                        name: Some(field::Name::NameIdx(0)),
+                        value: Some(field::Value::StrVal("http_handler".to_owned())),
+                        metadata_id: Some(meta_id),
+                    }],
+                    parents: Vec::new(),
+                    location: None,
+                }],
+                stats_update,
+                dropped_events: 3,
+            }),
+            resource_update: Some(ResourceUpdate {
+                new_resources: vec![Resource {
+                    id: Some(res_id),
+                    metadata: Some(meta_id),
+                    concrete_type: "tokio::sync::Mutex".to_owned(),
+                    kind: Some(resource::Kind {
+                        kind: Some(resource::kind::Kind::Other("Mutex".to_owned())),
+                    }),
+                    location: None,
+                    parent_resource_id: None,
+                    is_internal: false,
+                }],
+                stats_update: HashMap::new(),
+                new_poll_ops: vec![PollOp {
+                    metadata: Some(meta_id),
+                    resource_id: Some(res_id),
+                    name: "acquire".to_owned(),
+                    task_id: Some(task_id),
+                    async_op_id: None,
+                    is_ready: true,
+                }],
+                dropped_events: 1,
+            }),
+            async_op_update: None,
+        }
+    }
+
+    #[test]
+    fn aggregator_decodes_metadata_tasks_stats_resources_and_warnings() {
+        let mut agg = ConsoleAggregator::new("http://127.0.0.1:6669".to_owned());
+        agg.apply(&sample_update());
+        let summary = agg.finish(2000);
+
+        assert_eq!(summary.updates_received, 1);
+        assert_eq!(summary.dropped_events, 4);
+        assert_eq!(summary.total_tasks_observed, 1);
+        assert_eq!(summary.active_tasks, 1);
+        assert_eq!(summary.completed_tasks, 0);
+
+        let task = &summary.tasks[0];
+        assert_eq!(task.id, 7);
+        assert_eq!(task.name.as_deref(), Some("http_handler"));
+        assert_eq!(task.spawn_location.as_deref(), Some("src/worker.rs:42:5"));
+        assert_eq!(task.state, AsyncTaskState::Scheduled);
+        assert_eq!(task.polls, 12);
+        assert_eq!(task.busy_ns, 250_000_000);
+        assert_eq!(task.scheduled_ns, 50_000_000);
+        assert_eq!(task.total_ns, 2_000_000_000);
+        assert_eq!(task.idle_ns, 1_700_000_000);
+        assert_eq!(task.wakes, 10);
+        assert_eq!(task.self_wakes, 6);
+
+        assert_eq!(summary.resources.len(), 1);
+        assert_eq!(summary.resources[0].kind, "Mutex");
+        assert_eq!(summary.resources[0].total_ops, 1);
+        assert!(summary.warnings.iter().any(|w| w.code == "self_wakes"));
+    }
+
+    struct FakeInstrument(Vec<Update>);
+
+    struct OnceVec<T>(std::vec::IntoIter<T>);
+
+    impl<T: Unpin> tonic::codegen::tokio_stream::Stream for OnceVec<T> {
+        type Item = T;
+        fn poll_next(
+            mut self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            std::task::Poll::Ready(self.0.next())
+        }
+    }
+
+    #[tonic::async_trait]
+    impl Instrument for FakeInstrument {
+        type WatchUpdatesStream = Pin<
+            Box<
+                dyn tonic::codegen::tokio_stream::Stream<Item = Result<Update, Status>>
+                    + Send
+                    + 'static,
+            >,
+        >;
+        type WatchTaskDetailsStream = Pin<
+            Box<
+                dyn tonic::codegen::tokio_stream::Stream<Item = Result<TaskDetails, Status>>
+                    + Send
+                    + 'static,
+            >,
+        >;
+        type WatchStateStream = Pin<
+            Box<
+                dyn tonic::codegen::tokio_stream::Stream<Item = Result<State, Status>>
+                    + Send
+                    + 'static,
+            >,
+        >;
+
+        async fn watch_updates(
+            &self,
+            _request: Request<InstrumentRequest>,
+        ) -> Result<Response<Self::WatchUpdatesStream>, Status> {
+            let items: Vec<Result<Update, Status>> = self.0.clone().into_iter().map(Ok).collect();
+            Ok(Response::new(Box::pin(OnceVec(items.into_iter()))))
+        }
+
+        async fn watch_task_details(
+            &self,
+            _request: Request<TaskDetailsRequest>,
+        ) -> Result<Response<Self::WatchTaskDetailsStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn watch_state(
+            &self,
+            _request: Request<StateRequest>,
+        ) -> Result<Response<Self::WatchStateStream>, Status> {
+            Err(Status::unimplemented("unused"))
+        }
+
+        async fn pause(
+            &self,
+            _request: Request<PauseRequest>,
+        ) -> Result<Response<PauseResponse>, Status> {
+            Ok(Response::new(PauseResponse {}))
+        }
+
+        async fn resume(
+            &self,
+            _request: Request<ResumeRequest>,
+        ) -> Result<Response<ResumeResponse>, Status> {
+            Ok(Response::new(ResumeResponse {}))
+        }
+    }
+
+    #[test]
+    fn backend_attaches_to_grpc_endpoint_and_writes_artifacts() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+
+        let server_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let tokio_listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let incoming = tonic::transport::server::TcpIncoming::from(tokio_listener);
+                let service = FakeInstrument(vec![sample_update()]);
+                Server::builder()
+                    .add_service(InstrumentServer::new(service))
+                    .serve_with_incoming_shutdown(incoming, async move {
+                        while rx.try_recv().is_err() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+            });
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("tokio-run");
+        let request = ProfileRequest {
+            kind: crate::cli::ProfileKind::Async,
+            command: Vec::new(),
+            out_dir: out.clone(),
+            name: Some("grpc-test".to_owned()),
+            json: false,
+            symbols: true,
+            symbolizer: crate::symbols::SymbolizerKind::RustAddr2line,
+            frequency: 997,
+            event: crate::cli::PerfEvent::Default,
+            call_graph: crate::cli::PerfCallGraph::Dwarf,
+            pid: None,
+            tids: Vec::new(),
+            threads_of_pid: None,
+            duration_secs: 5,
+            offcpu_method: None,
+            async_backend: Some(crate::cli::AsyncBackendChoice::TokioConsole),
+            tokio_console_addr: Some(format!("http://{addr}")),
+        };
+
+        let result = TokioConsoleBackend::new().profile(&request).unwrap();
+        let _ = tx.send(());
+        server_thread.join().unwrap();
+
+        assert_eq!(result.manifest.requested_backend, BackendName::TokioConsole);
+        assert_eq!(result.manifest.actual_backend, BackendName::TokioConsole);
+        assert_eq!(result.manifest.fallback_reason, None);
+        assert_eq!(result.manifest.record_target, "endpoint");
+        assert!(out.join("profile.raw.tokio-console.jsonl").is_file());
+
+        let summary_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out.join("summary.json")).unwrap())
+                .unwrap();
+        assert_eq!(summary_json["runtime"], "tokio");
+        assert_eq!(summary_json["scope"], "tasks");
+        assert_eq!(summary_json["tasks"][0]["name"], "http_handler");
+        assert_eq!(summary_json["tasks"][0]["polls"], 12);
+
+        let summary_txt = std::fs::read_to_string(out.join("summary.txt")).unwrap();
+        assert!(summary_txt.contains("http_handler"));
+        assert!(summary_txt.contains("src/worker.rs:42:5"));
+    }
+}

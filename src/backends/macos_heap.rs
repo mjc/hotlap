@@ -647,6 +647,8 @@ mod tests {
             threads_of_pid: None,
             duration_secs: DEFAULT_PROFILE_DURATION_SECS,
             offcpu_method: None,
+            async_backend: None,
+            tokio_console_addr: None,
         };
 
         let cases: &[RequestCase] = &[

@@ -203,11 +203,21 @@ where
             format!("{}\n", request.command.join(" ")),
         )?;
 
-        let run = match method {
+        let mut run = match method {
             OffcpuMethod::PerfSched => self.profile_with_perf_sched(request, &layout)?,
             OffcpuMethod::PerfCpuClock => unreachable!("CPU-clock rejected before recording"),
             OffcpuMethod::Bpftrace => self.profile_with_bpftrace(request, &layout)?,
         };
+        if request.kind == ProfileKind::Async {
+            run.summary_json["scope"] = super::ASYNC_OS_THREADS_SCOPE.into();
+            run.summary_json["scope_note"] = super::ASYNC_OS_THREADS_SCOPE_NOTE.into();
+            run.summary_text = format!(
+                "scope: {} ({})\n{}",
+                super::ASYNC_OS_THREADS_SCOPE,
+                super::ASYNC_OS_THREADS_SCOPE_NOTE,
+                run.summary_text,
+            );
+        }
 
         std::fs::write(layout.stdout_log(), &run.stdout)?;
         std::fs::write(layout.stderr_log(), &run.stderr)?;
@@ -258,6 +268,13 @@ where
             },
             diagnostics: {
                 let mut diagnostics = vec![format!("offcpu method: {}", method.summary_label())];
+                if request.kind == ProfileKind::Async {
+                    diagnostics.push(format!(
+                        "scope: {} ({})",
+                        super::ASYNC_OS_THREADS_SCOPE,
+                        super::ASYNC_OS_THREADS_SCOPE_NOTE
+                    ));
+                }
                 if run.completion.workload != super::WorkloadOutcome::Unobserved {
                     diagnostics.push(format!(
                         "workload outcome: {}",
@@ -521,7 +538,7 @@ fn validate_controls(request: &ProfileRequest) -> BackendResult<OffcpuMethod> {
         Some("--event")
     } else if request.call_graph != PerfCallGraph::Dwarf {
         Some("--call-graph")
-    } else if request.kind == ProfileKind::Offcpu && !request.symbols {
+    } else if matches!(request.kind, ProfileKind::Offcpu | ProfileKind::Async) && !request.symbols {
         Some("--no-symbols")
     } else if request.symbolizer != SymbolizerKind::RustAddr2line {
         Some("--symbolizer")

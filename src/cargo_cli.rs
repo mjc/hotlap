@@ -63,6 +63,7 @@ pub enum CargoHotlapCommand {
     Offcpu(CargoRunArgs),
     #[command(alias = "syscalls")]
     Latency(CargoRunArgs),
+    /// Profile async worker-thread scheduling (or task-level runtime metrics when enabled).
     Async(CargoRunArgs),
 }
 
@@ -87,11 +88,36 @@ impl CargoHotlapCommand {
         };
 
         let target_kind = auto_select_target(&mut args)?;
+        let mut async_backend = args.async_backend;
+        if kind == ProfileKind::Async
+            && matches!(
+                async_backend,
+                None | Some(crate::cli::AsyncBackendChoice::Auto)
+            )
+            && args.tokio_console_addr.is_none()
+            && let Some(prereqs) =
+                crate::backends::async_runtime::inspect_tokio_console_prereqs_in_cargo(
+                    args.manifest_path.as_deref(),
+                    args.package.as_deref(),
+                )
+        {
+            if cfg!(feature = "tokio-console") && prereqs.ready_for_auto() {
+                async_backend = Some(crate::cli::AsyncBackendChoice::TokioConsole);
+            } else if prereqs.has_console_subscriber
+                && let Some(remediation) = prereqs.remediation()
+            {
+                eprintln!(
+                    "note: console-subscriber detected but Tokio task profiling not enabled ({remediation}); falling back to OS worker-thread profiling"
+                );
+            }
+        }
         let artifacts = build(&args, &target_kind, runner)?;
         let command = workload(&args, &artifacts)?;
 
         Ok(ProfileInvocation {
             offcpu_method: args.offcpu_method,
+            async_backend,
+            tokio_console_addr: args.tokio_console_addr,
             kind,
             out: args.out,
             name: args.name,
@@ -115,6 +141,10 @@ impl CargoHotlapCommand {
 pub struct CargoRunArgs {
     #[arg(long, value_enum)]
     pub offcpu_method: Option<crate::cli::OffcpuChoice>,
+    #[arg(long, value_enum)]
+    pub async_backend: Option<crate::cli::AsyncBackendChoice>,
+    #[arg(long)]
+    pub tokio_console_addr: Option<String>,
     #[arg(long)]
     pub dev: bool,
 
