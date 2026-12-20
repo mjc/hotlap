@@ -11,6 +11,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: DeterminateSystems/magic-nix-cache-action@v15
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/nix
+            ~/.cache/devenv
+            .devenv
+          key: devenv-linux-${{ hashFiles('devenv.nix', 'devenv.yaml', 'devenv.lock') }}
+          restore-keys: |
+            devenv-linux-
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-devenv
       - name: Run checks, full test suite, and package verification in devenv
         run: |
           nix run --accept-flake-config github:cachix/devenv/v2.4.0 -- shell -- sh -c '
@@ -34,14 +47,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-1.100.1
       - uses: taiki-e/install-action@nextest
       - name: Install macOS test tools
         run: |
           brew install coreutils jq gnu-time
           echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
           echo "$(brew --prefix gnu-time)/libexec/gnubin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/inferno-*
+          key: inferno-macos-0.12.8
       - name: Install Inferno CLI for benchmark comparison tests
-        run: cargo install --locked inferno --version 0.12.8
+        run: |
+          if ! command -v inferno-flamegraph >/dev/null 2>&1; then
+            cargo install --locked inferno --version 0.12.8
+          fi
       - name: Run tests
         # gnu_selected_input requires the optional Nix-built hotlap-addr2line
         # helper and PYRO_GNU_ORACLE from devenv.nix.
@@ -56,5 +79,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.91"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: msrv-1.91
       - name: Check MSRV
         run: cargo check --locked --all-targets

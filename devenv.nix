@@ -91,14 +91,17 @@ in
     # packages and all public symbolizer defaults remain in-process Rust.
     ++ lib.optional (pkgs.stdenv.isLinux || pkgs.stdenv.isDarwin) gnuProvider;
 
-  env.RUST_BACKTRACE = "1";
-
-  # Native tests must not mistake the Darwin compiler's LLVM addr2line for GNU.
-  env.PYRO_GNU_ORACLE = "${gnuProvider.independentOracle}/bin/addr2line";
-
-  # nixpkgs' default clang 21.1.8 compiler-rt deadlocks/SIGSEGVs in dyld on macOS 27.3.
-  env.CC = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin "${pkgs.llvmPackages_23.clang}/bin/clang";
-  env.CXX = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin "${pkgs.llvmPackages_23.clang}/bin/clang++";
+  env =
+    {
+      RUST_BACKTRACE = "1";
+      # Native tests must not mistake the Darwin compiler's LLVM addr2line for GNU.
+      PYRO_GNU_ORACLE = "${gnuProvider.independentOracle}/bin/addr2line";
+    }
+    # nixpkgs' default clang 21.1.8 compiler-rt deadlocks/SIGSEGVs in dyld on macOS 27.3.
+    // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+      CC = "${pkgs.llvmPackages_23.clang}/bin/clang";
+      CXX = "${pkgs.llvmPackages_23.clang}/bin/clang++";
+    };
 
   scripts.check-perf-parity.exec = ''
     exec "$DEVENV_ROOT/scripts/check-perf-parity" "$@"
