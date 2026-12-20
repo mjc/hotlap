@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Record through Pyroclast on Darwin; independently re-export memgraph and verify with oracle.
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+[ "$(uname -s)" = Darwin ] || { echo 'macOS heap parity requires a native Darwin host' >&2; exit 1; }
+[ "$#" = 0 ] || { echo 'macOS heap parity requires a fresh recording, not an existing artifact' >&2; exit 1; }
+if [ -n "${MallocStackLogging+x}" ]; then
+    echo 'unset MallocStackLogging before running macOS heap parity' >&2
+    exit 1
+fi
+target=${CARGO_TARGET_DIR:-$repo/target}
+pyroclast=${PYROCLAST_BIN:-$target/release/pyroclast}
+[ -x "$pyroclast" ] || { echo "missing release binary: $pyroclast" >&2; exit 1; }
+for tool in cc leaks malloc_history jq python3 sha256sum; do
+    command -v "$tool" >/dev/null || { echo "missing macOS heap parity tool: $tool" >&2; exit 1; }
+done
+if [ -n "${MACOS_HEAP_PARITY_OUT:-}" ]; then
+    mkdir -p "$MACOS_HEAP_PARITY_OUT"
+    scratch=$(mktemp -d "$MACOS_HEAP_PARITY_OUT/capture.XXXXXX")
+else
+    mkdir -p "$target"
+    scratch=$(mktemp -d "$target/macos-heap-parity.XXXXXX")
+    trap 'rm -rf "$scratch"' EXIT
+fi
+echo "native macOS heap parity capture: $scratch" >&2
+cc -O2 -g -fno-omit-frame-pointer "$repo/scripts/oracle/macos-heap-workload.c" -o "$scratch/workload"
+"$pyroclast" memory --json --out "$scratch/run" -- "$scratch/workload" > "$scratch/manifest.json"
+memgraph="$scratch/run/profile.raw.memgraph"
+[ -f "$memgraph" ] && [ -s "$memgraph" ] || { echo 'Pyroclast produced no native memgraph' >&2; exit 1; }
+jq -e '.actual_backend == "macos_malloc_history" and .platform == "macos" and .exit_status == 0' \
+    "$scratch/run/run.json" >/dev/null
+
+before=$(sha256sum "$memgraph")
+before=${before%% *}
+malloc_history "$memgraph" -allEvents -noContent > "$scratch/native.malloc_history" 2> "$scratch/native.history.stderr"
+leaks_status=0
+leaks --noContent -q "$memgraph" > "$scratch/native.leaks" 2> "$scratch/native.leaks.stderr" || leaks_status=$?
+after=$(sha256sum "$memgraph")
+after=${after%% *}
+[ "$before" = "$after" ] || { echo 'native memgraph was modified during independent export' >&2; exit 1; }
+
+python3 "$repo/scripts/oracle/macos-heap-oracle.py" \
+    --history "$scratch/native.malloc_history" \
+    --leaks "$scratch/native.leaks" \
+    --leaks-exit "$leaks_status" \
+    --stderr "$scratch/run/stderr.log" \
+    --summary "$scratch/run/summary.json" \
+    --expect-workload \
+    --json-out "$scratch/oracle-summary.json"
+
+python3 "$repo/scripts/oracle/macos-heap-oracle.py" \
+    --history "$scratch/run/profile.raw.malloc_history" \
+    --leaks "$scratch/run/profile.raw.leaks" \
+    --leaks-exit "$leaks_status" \
+    --stderr "$scratch/run/stderr.log" \
+    --summary "$scratch/run/summary.json" \
+    --expect-workload \
+    --json-out "$scratch/saved-summary.json"
+
+jq -ne --slurpfile native "$scratch/oracle-summary.json" --slurpfile saved "$scratch/saved-summary.json" '
+    ($native[0] | del(.history_sha256, .leaks_sha256)) ==
+    ($saved[0] | del(.history_sha256, .leaks_sha256))
+' >/dev/null || { echo 'saved export diverged from independent memgraph re-export' >&2; exit 1; }
+
+jq -r '"native-macos-heap-parity allocs=\(.total_allocations) temp=\(.temporary_allocations) workload-temp=\(.workload_temporary_allocations) extra-temp=\(.runtime_extra_temporary_allocations) peak=\(.peak_heap_bytes) leaked=\(.leaked_bytes) reuses=\(.address_reuses)"' \
+    "$scratch/oracle-summary.json"
