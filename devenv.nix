@@ -3,6 +3,9 @@ let
   gnuProvider = pkgs.callPackage ./nix/binutils-provider.nix { };
 in
 {
+  # nixpkgs' default clang 21.1.8 compiler-rt deadlocks/SIGSEGVs in dyld on macOS 27.3.
+  stdenv = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin pkgs.llvmPackages_23.stdenv;
+
   languages.rust = {
     enable = true;
     channel = "stable";
@@ -93,6 +96,10 @@ in
   # Native tests must not mistake the Darwin compiler's LLVM addr2line for GNU.
   env.PYRO_GNU_ORACLE = "${gnuProvider.independentOracle}/bin/addr2line";
 
+  # nixpkgs' default clang 21.1.8 compiler-rt deadlocks/SIGSEGVs in dyld on macOS 27.3.
+  env.CC = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin "${pkgs.llvmPackages_23.clang}/bin/clang";
+  env.CXX = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin "${pkgs.llvmPackages_23.clang}/bin/clang++";
+
   scripts.check-perf-parity.exec = ''
     exec "$DEVENV_ROOT/scripts/check-perf-parity" "$@"
   '';
@@ -107,6 +114,14 @@ in
 
   enterShell = ''
     "$DEVENV_ROOT/scripts/install-hooks"
+
+    ${lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+      # devenv's module graph still puts default clang 21.1.8 ahead of stdenv.cc on PATH;
+      # clang 21.1.8 compiler-rt deadlocks/SIGSEGVs in dyld on macOS 27.3.
+      export PATH="${pkgs.llvmPackages_23.clang}/bin:$PATH"
+      export CC="${pkgs.llvmPackages_23.clang}/bin/clang"
+      export CXX="${pkgs.llvmPackages_23.clang}/bin/clang++"
+    ''}
 
     if [ "$(uname -s)" = Darwin ]; then
       if ! /usr/bin/env -u DEVELOPER_DIR /usr/bin/xcrun --find xctrace >/dev/null 2>&1; then
