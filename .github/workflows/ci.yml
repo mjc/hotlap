@@ -8,11 +8,18 @@ on:
 jobs:
   linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
-      - uses: DeterminateSystems/magic-nix-cache-action@v15
-      - uses: actions/cache@v4
+        with:
+          extra_nix_config: |
+            extra-substituters = https://nix.mjc.lol https://devenv.cachix.org
+            extra-trusted-public-keys = main:VTNb9Tv8D3zrfYToHH+FXTFsj6DZId4GhMJN8cOxzSY= devenv.cachix.org-1:w1cLUi8dv3hnoSPGAuibQv+f9TZLr6cv/Hm9XgU50cw=
+      - id: devenv-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cache/nix
@@ -24,21 +31,49 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-devenv
-      - name: Run checks, full test suite, and package verification in devenv
+          cache-on-failure: true
+      - name: Run full test suite in devenv
         run: |
-          nix run --accept-flake-config github:cachix/devenv/v2.4.0 -- shell -- sh -c '
-            set -eu
-            cargo fmt --check
-            cargo clippy --all-targets -- -D warnings -W clippy::pedantic \
-              -A clippy::map_unwrap_or -A clippy::manual_bit_width \
-              -A clippy::assert_is_empty
+          nix run --accept-flake-config github:cachix/devenv/v2.4.0 -- shell -- \
             cargo nextest run --locked --no-fail-fast
-            cargo package --locked
-            tmp="$(mktemp -d)"
-            tar -xzf target/package/hotlap-0.1.0.crate -C "$tmp"
-            (cd "$tmp/hotlap-0.1.0" && cargo test --locked --test readme)
-            rm -rf "$tmp"
-          '
+      - name: Save devenv cache
+        if: always() && steps.devenv-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cache/nix
+            ~/.cache/devenv
+            .devenv
+          key: ${{ steps.devenv-cache.outputs.cache-primary-key }}
+
+  linux-checks:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-checks-1.100.1
+          cache-on-failure: true
+      - name: Format and pedantic Clippy
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings -W clippy::pedantic \
+            -A clippy::map_unwrap_or -A clippy::manual_bit_width \
+            -A clippy::assert_is_empty
+      - name: Package and verify extracted crate
+        run: |
+          cargo package --locked
+          target_dir="$PWD/target"
+          tmp="$(mktemp -d)"
+          tar -xzf target/package/hotlap-0.1.0.crate -C "$tmp"
+          (cd "$tmp/hotlap-0.1.0" && CARGO_TARGET_DIR="$target_dir" cargo test --locked --test readme)
+          rm -rf "$tmp"
 
   macos:
     runs-on: macos-15
