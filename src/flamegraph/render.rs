@@ -103,7 +103,8 @@ function updateLabel(g, widthPct) {
         return;
     }
     var frameAreaWidth = framesSvg ? parseFloat(framesSvg.getAttribute("width")) : 1180;
-    var charWidthPct = 100.0 * fontsize * fontwidth / (frameAreaWidth + 2 * xpad);
+    if (!isFinite(frameAreaWidth) || frameAreaWidth <= 0) return;
+    var charWidthPct = 100.0 * fontsize * fontwidth / frameAreaWidth;
     var fit = Math.floor(widthPct / charWidthPct);
     if (fit < 3) {
         text.textContent = "";
@@ -130,7 +131,9 @@ function onFrameClick(evt) {
         return;
     }
 
-    var textOffsetPct = 100.0 * 3.0 / (parseFloat(framesSvg.getAttribute("width")) + 2 * xpad);
+    var frameAreaWidth = parseFloat(framesSvg.getAttribute("width"));
+    if (!isFinite(frameAreaWidth) || frameAreaWidth <= 0) return;
+    var textOffsetPct = 100.0 * 3.0 / frameAreaWidth;
     var groups = framesSvg.children;
     for (var i = 0; i < groups.length; i++) {
         var g = groups[i];
@@ -380,12 +383,58 @@ pub fn render_flamegraph_from_str<W: Write>(
     render_flamegraph_from_lines(options, input.lines(), writer)
 }
 
+const MAX_IMAGE_WIDTH: usize = 1_000_000;
+const MAX_FRAME_HEIGHT: usize = 10_000;
+const MAX_FONT_SIZE: usize = 10_000;
+
+fn validate_render_options(options: &RenderOptions) -> io::Result<()> {
+    if !options.min_width.is_finite() || options.min_width < 0.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "min_width must be finite and non-negative",
+        ));
+    }
+    if !options.font_width.is_finite() || options.font_width < 0.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "font_width must be finite and non-negative",
+        ));
+    }
+    if !options.factor.is_finite() || options.factor < 0.0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "factor must be finite and non-negative",
+        ));
+    }
+    if options.font_size == 0 || options.font_size > MAX_FONT_SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("font_size must be between 1 and {MAX_FONT_SIZE}"),
+        ));
+    }
+    if options.frame_height == 0 || options.frame_height > MAX_FRAME_HEIGHT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("frame_height must be between 1 and {MAX_FRAME_HEIGHT}"),
+        ));
+    }
+    let min_image_width = 2 * XPAD + 1;
+    if options.image_width < min_image_width || options.image_width > MAX_IMAGE_WIDTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("image_width must be between {min_image_width} and {MAX_IMAGE_WIDTH}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Renders an iterator of folded stack lines into an SVG flamegraph.
 ///
 /// # Errors
 ///
-/// Returns an `io::Error` when writing fails or when no valid stack counts are
-/// present (`ErrorKind::InvalidData`, after emitting an error SVG).
+/// Returns an `io::Error` when options are invalid (`ErrorKind::InvalidInput`),
+/// when writing fails, when frame/layout arithmetic overflows, or when no valid
+/// stack counts are present (`ErrorKind::InvalidData`, after emitting an error SVG).
 pub fn render_flamegraph_from_lines<'a, I, W>(
     options: &RenderOptions,
     lines: I,
@@ -395,6 +444,8 @@ where
     I: IntoIterator<Item = &'a str>,
     W: Write,
 {
+    validate_render_options(options)?;
+
     let mut cleaned = lines
         .into_iter()
         .map(str::trim)
@@ -453,16 +504,28 @@ fn merge_frames<'a>(lines: &[&'a str]) -> io::Result<MergedStacks<'a>> {
         open.truncate(shared);
 
         let leaf_depth = this_stack.len() - 1;
-        for depth in shared..this_stack.len() {
-            let frame_delta = if depth == leaf_depth {
-                delta
-            } else {
-                delta.map(|_| 0)
-            };
-            open.push(OpenFrame {
-                start_time: time,
-                delta: frame_delta,
-            });
+        if shared == this_stack.len() {
+            if let Some(d) = delta {
+                let entry = &mut open[leaf_depth];
+                let combined =
+                    entry.delta.unwrap_or(0).checked_add(d).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "delta overflow")
+                    })?;
+                entry.delta = Some(combined);
+                delta_max = delta_max.max(combined.unsigned_abs());
+            }
+        } else {
+            for depth in shared..this_stack.len() {
+                let frame_delta = if depth == leaf_depth {
+                    delta
+                } else {
+                    delta.map(|_| 0)
+                };
+                open.push(OpenFrame {
+                    start_time: time,
+                    delta: frame_delta,
+                });
+            }
         }
 
         last.clear();
@@ -537,12 +600,16 @@ fn parse_nsamples(token: &str) -> Option<u64> {
     int_part.parse::<u64>().ok()
 }
 
+fn layout_overflow() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "SVG layout dimension overflow")
+}
+
 fn write_error_svg<W: Write>(options: &RenderOptions, writer: &mut W) -> io::Result<()> {
     let width = options.image_width;
-    let height = options.font_size * 5;
     let font_size = options.font_size;
-    let title_y = font_size * 2;
-    let message_y = font_size * 4;
+    let height = font_size.checked_mul(5).ok_or_else(layout_overflow)?;
+    let title_y = font_size.checked_mul(2).ok_or_else(layout_overflow)?;
+    let message_y = font_size.checked_mul(4).ok_or_else(layout_overflow)?;
     let font_type = escape_xml(&options.font_type);
     let uicolor = escape_xml(&options.uicolor);
     let title = escape_xml(&options.title);
@@ -585,25 +652,46 @@ fn write_flamegraph_svg<W: Write>(
 
     let font_size = options.font_size;
     let subtitle_height = if options.subtitle.is_some() {
-        font_size * 2
+        font_size.checked_mul(2).ok_or_else(layout_overflow)?
     } else {
         0
     };
     let (ypad1, ypad2) = match options.direction {
-        Direction::Straight => (font_size * 3 + subtitle_height, font_size * 2 + 10),
-        Direction::Inverted => (font_size * 4 + subtitle_height + 4, font_size + 10),
+        Direction::Straight => (
+            font_size
+                .checked_mul(3)
+                .and_then(|v| v.checked_add(subtitle_height))
+                .ok_or_else(layout_overflow)?,
+            font_size
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(10))
+                .ok_or_else(layout_overflow)?,
+        ),
+        Direction::Inverted => (
+            font_size
+                .checked_mul(4)
+                .and_then(|v| v.checked_add(subtitle_height))
+                .and_then(|v| v.checked_add(4))
+                .ok_or_else(layout_overflow)?,
+            font_size.checked_add(10).ok_or_else(layout_overflow)?,
+        ),
     };
     let image_width = options.image_width;
-    let image_height = (depthmax + 1) * options.frame_height + ypad1 + ypad2;
+    let image_height = depthmax
+        .checked_add(1)
+        .and_then(|levels| levels.checked_mul(options.frame_height))
+        .and_then(|h| h.checked_add(ypad1))
+        .and_then(|h| h.checked_add(ypad2))
+        .ok_or_else(layout_overflow)?;
     let frames_width = image_width.saturating_sub(2 * XPAD);
 
     let details_y = match options.direction {
-        Direction::Straight => image_height - (ypad2 / 2),
+        Direction::Straight => image_height.saturating_sub(ypad2 / 2),
         Direction::Inverted => ypad1.saturating_sub(font_size),
     };
-    let title_y = font_size * 2;
-    let subtitle_y = font_size * 4;
-    let controls_y = font_size * 2;
+    let title_y = font_size.checked_mul(2).ok_or_else(layout_overflow)?;
+    let subtitle_y = font_size.checked_mul(4).ok_or_else(layout_overflow)?;
+    let controls_y = font_size.checked_mul(2).ok_or_else(layout_overflow)?;
 
     let font_type = escape_xml(&options.font_type);
     let uicolor = escape_xml(&options.uicolor);
@@ -673,9 +761,9 @@ var searchcolor = "{searchcolor_js}";
         search_x = image_width.saturating_sub(XPAD),
     )?;
 
-    let image_width_f64 = usize_as_f64(image_width.max(1));
-    let text_x_offset_pct = 100.0 * 3.0 / image_width_f64;
-    let char_width_pct = 100.0 * usize_as_f64(font_size) * options.font_width / image_width_f64;
+    let frames_width_f64 = usize_as_f64(frames_width.max(1));
+    let text_x_offset_pct = 100.0 * 3.0 / frames_width_f64;
+    let char_width_pct = 100.0 * usize_as_f64(font_size) * options.font_width / frames_width_f64;
     let count_name_escaped = escape_xml(&options.count_name);
 
     let mut label_buf = String::new();
@@ -688,23 +776,40 @@ var searchcolor = "{searchcolor_js}";
         let w_pct = x2_pct - x1_pct;
 
         let (y1, y2) = match options.direction {
-            Direction::Straight => (
-                image_height
-                    .saturating_sub(ypad2)
-                    .saturating_sub((frame.depth + 1) * options.frame_height)
-                    .saturating_add(FRAMEPAD),
-                image_height
-                    .saturating_sub(ypad2)
-                    .saturating_sub(frame.depth * options.frame_height),
-            ),
-            Direction::Inverted => (
-                ypad1 + frame.depth * options.frame_height,
-                (ypad1 + (frame.depth + 1) * options.frame_height).saturating_sub(FRAMEPAD),
-            ),
+            Direction::Straight => {
+                let bottom = image_height.saturating_sub(ypad2);
+                let frame_bottom = frame
+                    .depth
+                    .checked_mul(options.frame_height)
+                    .ok_or_else(layout_overflow)?;
+                let frame_top = frame
+                    .depth
+                    .checked_add(1)
+                    .and_then(|d| d.checked_mul(options.frame_height))
+                    .ok_or_else(layout_overflow)?;
+                (
+                    bottom.saturating_sub(frame_top).saturating_add(FRAMEPAD),
+                    bottom.saturating_sub(frame_bottom),
+                )
+            }
+            Direction::Inverted => {
+                let frame_top = frame
+                    .depth
+                    .checked_mul(options.frame_height)
+                    .and_then(|h| ypad1.checked_add(h))
+                    .ok_or_else(layout_overflow)?;
+                let frame_bottom = frame
+                    .depth
+                    .checked_add(1)
+                    .and_then(|d| d.checked_mul(options.frame_height))
+                    .and_then(|h| ypad1.checked_add(h))
+                    .ok_or_else(layout_overflow)?;
+                (frame_top, frame_bottom.saturating_sub(FRAMEPAD))
+            }
         };
         let rect_height = y2.saturating_sub(y1);
         let text_x_pct = x1_pct + text_x_offset_pct;
-        let text_y = 3.0 + usize_as_f64(y1 + y2) / 2.0;
+        let text_y = 3.0 + usize_as_f64(y1.checked_add(y2).ok_or_else(layout_overflow)?) / 2.0;
 
         let is_root = frame.function.is_empty() && frame.depth == 0;
         let display_name = if is_root {
@@ -840,8 +945,29 @@ fn hot_palette_color(name: &str) -> (u8, u8, u8) {
     (r, g, b)
 }
 
+fn is_xml_1_0_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n'
+            | '\r'
+            | '\u{20}'..='\u{d7ff}'
+            | '\u{e000}'..='\u{fffd}'
+            | '\u{10000}'..='\u{10ffff}'
+    )
+}
+
 fn escape_xml(input: &str) -> String {
-    let escaped = quick_xml::escape::escape(input);
+    let filtered;
+    let sanitized = if input.chars().all(is_xml_1_0_char) {
+        input
+    } else {
+        filtered = input
+            .chars()
+            .filter(|&ch| is_xml_1_0_char(ch))
+            .collect::<String>();
+        &filtered
+    };
+    let escaped = quick_xml::escape::escape(sanitized);
     if !escaped.as_bytes().contains(&b'\r') {
         return escaped.into_owned();
     }
@@ -864,8 +990,13 @@ fn escape_js_string(input: &str) -> String {
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             // Prevent premature CDATA termination inside <script><![CDATA[...]]></script>.
             ']' if out.ends_with(']') => out.push_str("\\u005d"),
+            ch if !is_xml_1_0_char(ch) => {
+                let _ = write!(out, "\\u{:04x}", u32::from(ch));
+            }
             _ => out.push(ch),
         }
     }
@@ -879,6 +1010,11 @@ fn format_grouped_samples(samples: u64, factor: f64) -> String {
     let scaled = (count_as_f64(samples) * factor).round();
     if !scaled.is_finite() || scaled <= 0.0 {
         return "0".to_owned();
+    }
+    // 2^128 is exact in f64; format larger scaled values explicitly rather than
+    // silently saturating `as u128` to u128::MAX.
+    if scaled >= 2.0_f64.powi(128) {
+        return format!("{scaled:.3e}");
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let rounded = scaled as u128;
@@ -912,9 +1048,10 @@ fn usize_as_f64(value: usize) -> f64 {
 }
 
 fn u128_as_f64(value: u128) -> f64 {
+    const TWO_POW_64: f64 = 4_294_967_296.0 * 4_294_967_296.0;
     let high = u64::try_from(value >> 64).expect("upper 64 bits");
     let low = u64::try_from(value & u128::from(u64::MAX)).expect("lower 64 bits");
-    count_as_f64(high).mul_add(18_446_744_073_709_551_616.0, count_as_f64(low))
+    count_as_f64(high).mul_add(TWO_POW_64, count_as_f64(low))
 }
 
 fn i128_as_f64(value: i128) -> f64 {
@@ -1145,5 +1282,103 @@ mod tests {
             80
         );
         assert!(text.contains("#frames rect { stroke:#222222; }"));
+    }
+
+    #[test]
+    fn validates_render_options_and_handles_huge_scaled_samples() {
+        let base = RenderOptions::default();
+        for bad in [
+            RenderOptions {
+                min_width: f64::NAN,
+                ..base.clone()
+            },
+            RenderOptions {
+                min_width: -0.1,
+                ..base.clone()
+            },
+            RenderOptions {
+                font_width: f64::INFINITY,
+                ..base.clone()
+            },
+            RenderOptions {
+                factor: -1.0,
+                ..base.clone()
+            },
+            RenderOptions {
+                font_size: 0,
+                ..base.clone()
+            },
+            RenderOptions {
+                font_size: usize::MAX,
+                ..base.clone()
+            },
+            RenderOptions {
+                frame_height: 0,
+                ..base.clone()
+            },
+            RenderOptions {
+                image_width: 20,
+                ..base.clone()
+            },
+            RenderOptions {
+                image_width: usize::MAX,
+                ..base
+            },
+        ] {
+            let mut svg = Vec::new();
+            let err = render_flamegraph_from_str(&bad, "app 1\n", &mut svg)
+                .expect_err("invalid options must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+
+        let formatted = super::format_grouped_samples(1, 1e40);
+        assert!(
+            formatted.contains('e'),
+            "expected scientific format, got {formatted}"
+        );
+    }
+
+    #[test]
+    fn merges_consecutive_duplicate_differential_stacks_and_updates_delta_max() {
+        let lines = ["app;work 10 20", "app;work 5 25", "app;other 20 20"];
+        let mut svg = Vec::new();
+        render_flamegraph_from_lines(&RenderOptions::default(), lines, &mut svg)
+            .expect("differential svg");
+        let text = String::from_utf8(svg).expect("utf-8");
+        // Total = 65; combined delta for work is +10 + +20 = +30 (+46.15%).
+        assert!(
+            text.contains("work (45 samples, 69.23%; +46.15%)"),
+            "{text}"
+        );
+        // Because delta_max includes combined delta (+30), work gets full red saturation.
+        assert!(text.contains("fill=\"rgb(255,100,100)\""), "{text}");
+    }
+
+    #[test]
+    fn escapes_xml_control_chars_js_line_terminators_and_aligns_frame_width_math() {
+        let options = RenderOptions {
+            title: "T\u{0001}\u{0008}\u{000b}itle".to_owned(),
+            name_type: "Fn\u{2028}\u{2029}\u{0007}:".to_owned(),
+            ..RenderOptions::default()
+        };
+        let stacks = "app;bad\u{0002}\u{000c}name 100\n";
+        let mut svg = Vec::new();
+        render_flamegraph_from_str(&options, stacks, &mut svg).expect("svg");
+        let text = String::from_utf8(svg).expect("utf-8");
+        let doc = roxmltree::Document::parse_with_options(
+            &text,
+            roxmltree::ParsingOptions {
+                allow_dtd: true,
+                ..roxmltree::ParsingOptions::default()
+            },
+        )
+        .expect("valid XML 1.0 SVG");
+        assert_eq!(doc.root_element().tag_name().name(), "svg");
+        assert!(text.contains("\\u2028\\u2029\\u0007"), "{text}");
+        assert!(
+            text.contains("100.0 * fontsize * fontwidth / frameAreaWidth;"),
+            "{text}"
+        );
+        assert!(text.contains("100.0 * 3.0 / frameAreaWidth;"), "{text}");
     }
 }
