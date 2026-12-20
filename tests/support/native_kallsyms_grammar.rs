@@ -32,7 +32,7 @@ fn assert_native_live_type_row(
             .is_none()
     );
 
-    // Establish the installed native parser's result before querying Hotlap.
+    // Establish the installed native parser's result before querying Hot Lap.
     let (script, stderr, native) =
         query_native_module_kallsyms(root.path(), &[("_stext", expected_first_end)]);
     let selected_source = format!("Using {} for symbols", kallsyms.display());

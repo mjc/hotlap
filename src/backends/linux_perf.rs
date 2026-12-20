@@ -21,7 +21,7 @@ use crate::summary::{
     PerfProfileSummary, summarize_perfdata_profile_file_with_origin, write_perf_loss_counters,
 };
 use crate::symbols::{SymbolizerKind, perf_symbol_resolver_for_current_home_with_symbolizer};
-use crate::tools::{ADDR2LINE, PERF, ToolSpec, resolve_required_tools};
+use crate::tools::{HOTLAP_ADDR2LINE, PERF, ToolSpec, resolve_required_tools};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PerfRecordTarget {
@@ -137,7 +137,7 @@ where
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
-        layout.prepare()?;
+        let target = self.perf_record_target(request)?;
         let tool_versions = resolve_required_tools(
             self.runner,
             &linux_perf_tools(
@@ -146,10 +146,10 @@ where
                 &self.flamegraph_renderer,
             ),
         )?;
+        layout.prepare()?;
 
         let perf_data = layout.raw_profile("perf.data");
         let call_graph = request.call_graph.to_string();
-        let target = self.perf_record_target(request)?;
         let command = build_perf_record_command(
             request.event,
             request.frequency,
@@ -157,22 +157,21 @@ where
             &perf_data,
             target.clone(),
             request.duration_secs,
-        );
-        let command = if request.json {
-            command.capture_output()
-        } else {
-            command
-        };
+        )
+        .capture_output();
         let output = self.runner.run(&command)?;
-        check_perf_record_output(&output, &layout)?;
+        let recorder_failed = !output.succeeded_or_interrupted();
+        if recorder_failed && !is_non_empty_file(&perf_data) {
+            return Err(record_perf_failure(&output, &layout));
+        }
         let _finalization = FinalizationScope::enter();
-        let (folded_stacks, profile_summary) = fold_and_summarize_perfdata(
+        let (folded_stacks, profile_summary) = fold_with_logs(
             &perf_data,
-            request.symbols,
-            request.symbolizer,
+            request,
             self.runner,
-            1_000_000_000,
-            20,
+            &layout,
+            &output,
+            recorder_failed,
         )?;
         let folded_summary = summarize_folded_stacks(&folded_stacks);
         std::fs::write(layout.stacks_folded(), &folded_stacks)?;
@@ -194,7 +193,7 @@ where
         std::fs::write(layout.stderr_log(), &stderr)?;
         std::fs::write(layout.command_txt(), command_text(request, &target))?;
         write_profile_summary(&layout, &profile_summary, &folded_summary)?;
-        std::fs::write(layout.tool_errors_log(), "")?;
+        write_tool_errors(&layout, output.status_code, &stderr, recorder_failed)?;
 
         let manifest = RunManifest {
             name: request.name.clone(),
@@ -224,7 +223,7 @@ where
                 artifacts.push(layout.flamegraph_svg());
                 artifacts
             },
-            diagnostics: vec!["perf record executed".to_string()],
+            diagnostics: perf_diagnostics(output.status_code, recorder_failed),
         };
         std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
 
@@ -239,19 +238,89 @@ where
     }
 }
 
-fn check_perf_record_output(output: &CommandOutput, layout: &ArtifactLayout) -> BackendResult<()> {
-    if !output.succeeded_or_interrupted() {
-        std::fs::write(layout.stdout_log(), &output.stdout)?;
-        std::fs::write(layout.stderr_log(), &output.stderr)?;
-        let error = format!(
-            "perf record exited with {:?}: {}",
-            output.status_code,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
-        return Err(error.into());
+fn fold_with_logs<R: CommandRunner>(
+    perf_data: &Path,
+    request: &ProfileRequest,
+    runner: &R,
+    layout: &ArtifactLayout,
+    output: &CommandOutput,
+    recorder_failed: bool,
+) -> BackendResult<(String, PerfProfileSummary)> {
+    match fold_and_summarize_perfdata(
+        perf_data,
+        request.symbols,
+        request.symbolizer,
+        runner,
+        1_000_000_000,
+        20,
+    ) {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            std::fs::write(layout.stdout_log(), &output.stdout)?;
+            std::fs::write(layout.stderr_log(), &output.stderr)?;
+            let message = if recorder_failed {
+                format!(
+                    "perf record exited with {:?}: {}; failed to fold perf.data: {error}\n",
+                    output.status_code,
+                    String::from_utf8_lossy(&output.stderr).trim_end_matches('\n')
+                )
+            } else {
+                format!("{error}\n")
+            };
+            std::fs::write(layout.tool_errors_log(), message)?;
+            Err(error)
+        }
     }
-    Ok(())
+}
+
+fn write_tool_errors(
+    layout: &ArtifactLayout,
+    status_code: Option<i32>,
+    stderr: &[u8],
+    recorder_failed: bool,
+) -> std::io::Result<()> {
+    if recorder_failed {
+        std::fs::write(
+            layout.tool_errors_log(),
+            format!(
+                "perf record exited with {status_code:?}: {}\n",
+                String::from_utf8_lossy(stderr).trim_end_matches('\n')
+            ),
+        )
+    } else if !stderr.is_empty() {
+        std::fs::write(layout.tool_errors_log(), stderr)
+    } else {
+        std::fs::write(layout.tool_errors_log(), "")
+    }
+}
+
+fn perf_diagnostics(status_code: Option<i32>, recorder_failed: bool) -> Vec<String> {
+    let mut diagnostics = vec!["perf record executed".to_string()];
+    if recorder_failed {
+        diagnostics.push(format!(
+            "perf record exited with {status_code:?}; perf.data artifacts were preserved"
+        ));
+    }
+    diagnostics
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
+fn record_perf_failure(
+    output: &CommandOutput,
+    layout: &ArtifactLayout,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    let _ = std::fs::write(layout.stdout_log(), &output.stdout);
+    let _ = std::fs::write(layout.stderr_log(), &output.stderr);
+    let error = format!(
+        "perf record exited with {:?}: {}",
+        output.status_code,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = std::fs::write(layout.tool_errors_log(), format!("{error}\n"));
+    error.into()
 }
 
 fn write_profile_summary(
@@ -405,7 +474,7 @@ fn linux_perf_tools(
 pub(crate) fn linux_perf_fold_tools(symbols: bool, symbolizer: SymbolizerKind) -> Vec<ToolSpec> {
     let mut tools = vec![PERF];
     if symbols && symbolizer == SymbolizerKind::Addr2line {
-        tools.push(ADDR2LINE);
+        tools.push(HOTLAP_ADDR2LINE);
     }
     tools
 }

@@ -17,21 +17,23 @@ fn offcpu_backend_defaults_to_perf_sched_summary_artifacts() {
         out_dir: out,
         name: None,
         json: false,
-        symbols: false,
-        symbolizer: SymbolizerKind::Addr2line,
+        symbols: true,
+        symbolizer: SymbolizerKind::RustAddr2line,
         frequency: 997,
-        event: PerfEvent::CpuClock,
-        call_graph: PerfCallGraph::Fp,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
         pid: None,
         tids: Vec::new(),
         threads_of_pid: None,
-        duration_secs: 30,
+        duration_secs: 3600,
         offcpu_method: None,
     };
 
     let result = OffcpuBackend::new(&runner)
         .profile(&request)
         .expect("offcpu profile");
+
+    assert!(runner.first_perf_capture_output());
 
     assert!(result.layout.raw_profile("perf.data").is_file());
     assert_eq!(
@@ -95,11 +97,11 @@ fn offcpu_backend_bpftrace_method_writes_folded_stack_artifacts() {
         out_dir: out,
         name: None,
         json: false,
-        symbols: false,
-        symbolizer: SymbolizerKind::Addr2line,
+        symbols: true,
+        symbolizer: SymbolizerKind::RustAddr2line,
         frequency: 997,
-        event: PerfEvent::CpuClock,
-        call_graph: PerfCallGraph::Fp,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
         pid: None,
         tids: Vec::new(),
         threads_of_pid: None,
@@ -195,7 +197,7 @@ fn bpftrace_backend_captures_real_child_output_and_preserves_workload_arguments(
         out_dir: root.path().to_path_buf(),
         name: None,
         json: false,
-        symbols: false,
+        symbols: true,
         symbolizer: SymbolizerKind::RustAddr2line,
         frequency: 997,
         event: PerfEvent::Default,
@@ -336,15 +338,15 @@ fn offcpu_backend_writes_tool_errors_when_perf_sched_timehist_fails() {
         out_dir: out.clone(),
         name: None,
         json: false,
-        symbols: false,
-        symbolizer: SymbolizerKind::Addr2line,
+        symbols: true,
+        symbolizer: SymbolizerKind::RustAddr2line,
         frequency: 997,
-        event: PerfEvent::CpuClock,
-        call_graph: PerfCallGraph::Fp,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
         pid: None,
         tids: Vec::new(),
         threads_of_pid: None,
-        duration_secs: 30,
+        duration_secs: 3600,
         offcpu_method: None,
     };
 
@@ -362,6 +364,55 @@ fn offcpu_backend_writes_tool_errors_when_perf_sched_timehist_fails() {
         "perf sched timehist exited with Some(2): timehist failed\n"
     );
     assert!(!out.join("summary.txt").exists());
+}
+
+#[test]
+fn offcpu_backend_rejects_unsupported_controls_and_preserves_existing_artifacts() {
+    type ControlCase = (&'static str, fn(&mut ProfileRequest));
+    let runner = RecordingOffcpuRunner::default();
+    let cases: [ControlCase; 6] = [
+        ("--frequency", |r| r.frequency = 99),
+        ("--event", |r| r.event = PerfEvent::Cycles),
+        ("--call-graph", |r| r.call_graph = PerfCallGraph::Fp),
+        ("--no-symbols", |r| r.symbols = false),
+        ("--symbolizer", |r| {
+            r.symbolizer = SymbolizerKind::Addr2line;
+        }),
+        ("--duration-secs", |r| r.duration_secs = 15),
+    ];
+    for (flag, mutate) in cases {
+        let root = tempfile::tempdir().expect("tempdir");
+        let out = root.path().join("offcpu");
+        std::fs::create_dir_all(&out).expect("out dir");
+        std::fs::write(out.join("run.json"), "previous run").expect("previous run.json");
+        let mut request = ProfileRequest {
+            kind: ProfileKind::Offcpu,
+            command: vec!["target/release/app".to_string()],
+            out_dir: out.clone(),
+            name: None,
+            json: false,
+            symbols: true,
+            symbolizer: SymbolizerKind::RustAddr2line,
+            frequency: 997,
+            event: PerfEvent::Default,
+            call_graph: PerfCallGraph::Dwarf,
+            pid: None,
+            tids: Vec::new(),
+            threads_of_pid: None,
+            duration_secs: 3600,
+            offcpu_method: Some(OffcpuMethod::PerfSched),
+        };
+        mutate(&mut request);
+        let error = OffcpuBackend::new(&runner)
+            .profile(&request)
+            .expect_err("unsupported control");
+        assert!(error.to_string().contains(flag), "{flag}: {error}");
+        assert_eq!(
+            std::fs::read_to_string(out.join("run.json")).expect("preserved"),
+            "previous run"
+        );
+    }
+    assert!(runner.programs().is_empty());
 }
 
 #[derive(Default)]
@@ -385,6 +436,15 @@ impl RecordingOffcpuRunner {
             .iter()
             .map(|command| command.program.clone())
             .collect()
+    }
+
+    fn first_perf_capture_output(&self) -> bool {
+        self.commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|command| command.program == "perf")
+            .is_some_and(|command| command.capture_output)
     }
 }
 

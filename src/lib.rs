@@ -3,8 +3,6 @@ pub mod backends;
 pub mod benchmarks;
 pub mod cargo_cli;
 pub mod cli;
-pub mod config;
-pub mod errors;
 pub mod flamegraph;
 pub mod folded;
 pub mod manifest;
@@ -46,6 +44,37 @@ use process::{CancellationScope, CommandRunner, RealCommandRunner};
 use summary::threads::{render_folded_stack_summary_text, summarize_folded_stacks};
 use symbols::{SymbolizerKind, perf_symbol_resolver_for_current_home_with_symbolizer};
 
+/// Returns whether `--json` appears before `--` in raw CLI arguments.
+#[must_use]
+pub fn raw_args_request_json<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<std::ffi::OsStr>,
+{
+    for arg in args {
+        let arg = arg.as_ref();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--json" {
+            return true;
+        }
+    }
+    false
+}
+
+/// Formats a CLI error as a single-line JSON failure envelope.
+#[must_use]
+pub fn json_error_envelope(error: impl std::fmt::Display) -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({
+            "status": "failed",
+            "error": error.to_string(),
+        })
+    )
+}
+
 /// Converts Clap help, version, or usage errors into normal CLI output.
 #[must_use]
 pub fn cli_parse_output(error: &clap::Error) -> CliOutput {
@@ -65,7 +94,7 @@ pub fn cli_parse_output(error: &clap::Error) -> CliOutput {
     }
 }
 
-/// Parses command-line arguments and runs the requested Hotlap command.
+/// Parses command-line arguments and runs the requested Hot Lap command.
 ///
 /// # Errors
 ///
@@ -100,10 +129,14 @@ where
     T: Into<std::ffi::OsString> + Clone,
 {
     let cancellation = CancellationScope::enter()?;
-    let cli = match Cli::try_parse_from(args) {
+    let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(error) => {
-            let output = cli_parse_output(&error);
+            let mut output = cli_parse_output(&error);
+            if error.use_stderr() && raw_args_request_json(&args) {
+                output.stdout = json_error_envelope(&error);
+            }
             let mut stream = output::PipeWriter::new(&mut stdout);
             let written = write_cli_output(&output, &mut stream, &mut stderr)
                 .and_then(|()| std::io::Write::flush(&mut stream))
@@ -118,10 +151,7 @@ where
         }
     };
     let runner = RealCommandRunner::default();
-    let json_profile = cli
-        .command
-        .profile_invocation()
-        .is_some_and(|invocation| invocation.json);
+    let json_output = cli.command.requests_json();
     let mut stream = output::PipeWriter::new(&mut stdout);
     let result = match cli.command {
         CliCommand::Plumbing {
@@ -129,7 +159,7 @@ where
         } if command.xctrace_pid.is_none() => write_perfdata_for_cli(
             &command.input,
             FoldOptions {
-                count_periods: command.count_periods,
+                count_periods: command.count_periods_enabled(),
                 inline: command.inline_frames.enabled(),
             },
             command.symbols,
@@ -159,14 +189,8 @@ where
                 .map(|()| output.exit_code)
                 .map_err(Into::into),
             Err(error) => {
-                if json_profile {
-                    serde_json::to_writer(
-                        &mut stream,
-                        &serde_json::json!({
-                            "status": "failed", "error": error.to_string(),
-                        }),
-                    )?;
-                    std::io::Write::write_all(&mut stream, b"\n")?;
+                if json_output {
+                    std::io::Write::write_all(&mut stream, json_error_envelope(&error).as_bytes())?;
                 }
                 Err(error)
             }
@@ -187,7 +211,7 @@ where
     result
 }
 
-/// Parses cargo-subcommand arguments and runs the requested Hotlap profile.
+/// Parses cargo-subcommand arguments and runs the requested Hot Lap profile.
 ///
 /// # Errors
 ///
@@ -417,7 +441,6 @@ where
         .out
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from("hotlap-runs/latest"));
-    ArtifactLayout::new(out_dir.clone()).prepare()?;
     validate_profile_target(&invocation, platform)?;
     let offcpu_method = if matches!(
         invocation.kind,
@@ -555,11 +578,18 @@ fn probe_bpftrace_offcpu(runner: &impl CommandRunner) -> Result<(), String> {
     runner
         .resolve_tool(&tools::BPFTRACE)
         .map_err(|error| error.to_string())?;
-    // Attach the actual required tracepoint and compile the stack helper before
-    // starting the requested workload. A BEGIN-only probe misses these checks.
+    let temporary = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let output_path = temporary.path().join("probe.bpftrace");
+    // Match the real offcpu_bpftrace_program(duration_secs, true) tracepoints,
+    // helpers, and CLI flags before launching the requested workload.
     let command = process::CommandSpec::new("bpftrace").args([
-        "-e",
-        "tracepoint:sched:sched_switch { @probe[kstack(perf)] = count(); } interval:ms:1 { exit(); } END { clear(@probe); }",
+        "-e".to_string(),
+        "tracepoint:sched:sched_process_fork /args->parent_pid == cpid/ { @workload_pid = args->child_pid; } tracepoint:sched:sched_switch { if (pid == @workload_pid && args->prev_state != 0) { @start[args->prev_pid] = nsecs; @stack[args->prev_pid] = kstack(perf); } if (@start[args->next_pid]) { @offcpu[@stack[args->next_pid]] = sum((int64)(nsecs - @start[args->next_pid])); delete(@start[args->next_pid]); delete(@stack[args->next_pid]); } } END { clear(@start); clear(@stack); clear(@workload_pid); clear(@offcpu); }".to_string(),
+        "-c".to_string(),
+        "sh -c :".to_string(),
+        "--unsafe".to_string(),
+        "-o".to_string(),
+        output_path.display().to_string(),
     ]);
     check_recorder_probe(runner, &command)
 }
@@ -636,7 +666,7 @@ where
                 });
             }
             let options = FoldOptions {
-                count_periods: command.count_periods,
+                count_periods: command.count_periods_enabled(),
                 inline: command.inline_frames.enabled(),
             };
             let stdout = fold_perfdata_for_cli(
@@ -827,8 +857,29 @@ fn render_perfdata_analysis(
     Ok(output)
 }
 
+fn resolve_flamegraph_input_path(
+    input: &std::path::Path,
+) -> backends::BackendResult<std::path::PathBuf> {
+    if !input.is_dir() {
+        return Ok(input.to_path_buf());
+    }
+    let svg_path = ArtifactLayout::new(input.to_path_buf()).flamegraph_svg();
+    if svg_path.is_file() {
+        Ok(svg_path)
+    } else {
+        Err(format!(
+            "directory '{}' does not contain {}; for non-flamegraph captures (such as latency or memory), run `hotlap plumbing summarize {}`",
+            input.display(),
+            artifacts::FLAMEGRAPH_SVG,
+            input.display(),
+        )
+        .into())
+    }
+}
+
 fn analyze_svg_report_for_cli(command: &FlamegraphReportArgs) -> backends::BackendResult<String> {
-    let svg = std::fs::read_to_string(&command.input)?;
+    let input_path = resolve_flamegraph_input_path(&command.input)?;
+    let svg = std::fs::read_to_string(input_path)?;
     let mut profile = parse_flamegraph(&svg)?;
     let min_percent = command.min_percent.unwrap_or(match command.mode {
         Some(FlamegraphReportCommand::Search { .. }) => 0.0,
@@ -873,7 +924,8 @@ fn analyze_svg_report_for_cli(command: &FlamegraphReportArgs) -> backends::Backe
                 render_flamegraph_categories(&profile.categories, command.json)
             }
             FlamegraphReportCommand::Diff { other, .. } => {
-                let other_svg = std::fs::read_to_string(other)?;
+                let other_path = resolve_flamegraph_input_path(other)?;
+                let other_svg = std::fs::read_to_string(other_path)?;
                 let other_profile = parse_flamegraph(&other_svg)?;
                 let other_entries = if mode.uses_self_samples() {
                     &other_profile.self_samples
@@ -941,26 +993,11 @@ fn analyze_flamegraph_for_cli(command: &AnalyzeFlamegraphArgs) -> backends::Back
             self_samples: false,
         },
     };
-    let unbounded = matches!(
-        command.mode,
-        FlamegraphAnalysisMode::Search
-            | FlamegraphAnalysisMode::Syscalls
-            | FlamegraphAnalysisMode::Diff
-    );
     analyze_svg_report_for_cli(&FlamegraphReportArgs {
         input: command.input.clone(),
         json: command.json,
-        limit: if unbounded { usize::MAX } else { command.limit },
-        min_percent: Some(
-            if matches!(
-                command.mode,
-                FlamegraphAnalysisMode::Search | FlamegraphAnalysisMode::Syscalls
-            ) {
-                0.0
-            } else {
-                command.min_percent
-            },
-        ),
+        limit: command.limit,
+        min_percent: Some(command.min_percent),
         mode: Some(mode),
         categories: None,
     })

@@ -24,7 +24,7 @@ fn request(out_dir: std::path::PathBuf) -> ProfileRequest {
         pid: None,
         tids: Vec::new(),
         threads_of_pid: None,
-        duration_secs: 30,
+        duration_secs: 3600,
         offcpu_method: None,
     }
 }
@@ -45,7 +45,7 @@ impl CommandRunner for MissingTools {
 }
 
 #[test]
-fn every_recording_backend_invalidates_previous_success_before_preflight() {
+fn every_recording_backend_preserves_previous_success_on_failed_preflight() {
     let runner = MissingTools;
     let backends: Vec<(Box<dyn ProfilerBackend + '_>, bool)> = vec![
         (Box::new(LinuxPerfBackend::new(&runner)), false),
@@ -74,10 +74,22 @@ fn every_recording_backend_invalidates_previous_success_before_preflight() {
         }
         let error = backend.profile(&request).unwrap_err();
         assert!(error.to_string().contains("missing tool"));
-        assert!(!layout.run_json().exists());
-        assert!(!layout.summary_json().exists());
-        assert!(!layout.stacks_folded().exists());
-        assert!(!layout.raw_profile("perf.data").exists());
+        assert_eq!(
+            std::fs::read_to_string(layout.run_json()).unwrap(),
+            "old success"
+        );
+        assert_eq!(
+            std::fs::read_to_string(layout.summary_json()).unwrap(),
+            "old success"
+        );
+        assert_eq!(
+            std::fs::read_to_string(layout.stacks_folded()).unwrap(),
+            "old success"
+        );
+        assert_eq!(
+            std::fs::read_to_string(layout.raw_profile("perf.data")).unwrap(),
+            "old success"
+        );
     }
 }
 

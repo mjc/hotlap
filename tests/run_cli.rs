@@ -146,7 +146,7 @@ fn unsupported_attach_is_rejected_before_launching_a_command() {
 struct WithoutPerf(RecordingRunner);
 
 #[test]
-fn failed_automatic_selection_invalidates_previous_success() {
+fn failed_automatic_selection_preserves_previous_success() {
     struct MissingRecorders;
     impl hotlap::process::CommandRunner for MissingRecorders {
         fn run(
@@ -179,8 +179,219 @@ fn failed_automatic_selection_invalidates_previous_success() {
     let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &MissingRecorders, "linux")
         .unwrap_err();
     assert!(error.to_string().contains("missing recorder"));
-    assert!(!root.path().join("run.json").exists());
-    assert!(!root.path().join("summary.json").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("run.json")).unwrap(),
+        "old success"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("summary.json")).unwrap(),
+        "old summary"
+    );
+}
+
+#[test]
+fn invalid_profile_target_preserves_previous_artifacts() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("run.json"), "old success").unwrap();
+    std::fs::write(root.path().join("summary.json"), "old summary").unwrap();
+    let runner = RecordingRunner::default();
+    let cli = hotlap::cli::Cli::parse_from([
+        "hotlap",
+        "cpu",
+        "--offcpu-method",
+        "bpftrace",
+        "--out",
+        root.path().to_str().unwrap(),
+        "--",
+        "must-not-run",
+    ]);
+    let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").unwrap_err();
+    assert!(error.to_string().contains("offcpu-method"));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("run.json")).unwrap(),
+        "old success"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("summary.json")).unwrap(),
+        "old summary"
+    );
+}
+
+#[test]
+fn json_runtime_error_envelope_covers_non_profile_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("missing");
+    let cases = [
+        vec![
+            "analyze".to_string(),
+            missing.display().to_string(),
+            "--json".to_string(),
+        ],
+        vec![
+            "plumbing".to_string(),
+            "summarize".to_string(),
+            "--json".to_string(),
+            missing.display().to_string(),
+        ],
+        vec![
+            "plumbing".to_string(),
+            "parse".to_string(),
+            "perf".to_string(),
+            "summary".to_string(),
+            "--json".to_string(),
+            missing.display().to_string(),
+        ],
+        vec![
+            "plumbing".to_string(),
+            "parse".to_string(),
+            "flamegraph".to_string(),
+            "top".to_string(),
+            "--json".to_string(),
+            missing.display().to_string(),
+        ],
+    ];
+    for args in cases {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "args: {args:?}");
+        let error: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("JSON failure envelope");
+        assert_eq!(error["status"], "failed", "args: {args:?}");
+        assert!(
+            !error["error"].as_str().unwrap().is_empty(),
+            "args: {args:?}"
+        );
+        assert!(!output.stderr.is_empty(), "args: {args:?}");
+    }
+}
+
+#[test]
+fn json_parse_error_envelope_for_hotlap_and_cargo_hotlap() {
+    let hotlap_err = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"))
+        .args(["cpu", "--json", "--unknown-flag"])
+        .output()
+        .unwrap();
+    assert_eq!(hotlap_err.status.code(), Some(2));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&hotlap_err.stdout).expect("JSON parse error envelope");
+    assert_eq!(envelope["status"], "failed");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("--unknown-flag")
+    );
+    assert!(!hotlap_err.stderr.is_empty());
+
+    let cargo_err = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-hotlap"))
+        .args(["cpu", "--json", "--unknown-flag"])
+        .output()
+        .unwrap();
+    assert_eq!(cargo_err.status.code(), Some(2));
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&cargo_err.stdout).expect("JSON parse error envelope");
+    assert_eq!(envelope["status"], "failed");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("--unknown-flag")
+    );
+    assert!(!cargo_err.stderr.is_empty());
+
+    let help = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"))
+        .args(["cpu", "--json", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
+
+    let after_separator = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"))
+        .args(["cpu", "--unknown-flag", "--", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(after_separator.status.code(), Some(2));
+    assert!(after_separator.stdout.is_empty());
+}
+
+#[test]
+fn fold_command_no_count_periods_counts_each_sample_as_one() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let perfdata = root.path().join("perf.data");
+    std::fs::write(
+        &perfdata,
+        perfdata_with_records_and_attrs(
+            [file_attr_bytes(
+                PERF_SAMPLE_IP
+                    | PERF_SAMPLE_TID
+                    | PERF_SAMPLE_TIME
+                    | PERF_SAMPLE_CPU
+                    | PERF_SAMPLE_PERIOD
+                    | PERF_SAMPLE_CALLCHAIN,
+                0,
+                0,
+            )],
+            [
+                record_bytes(3, &comm_payload(1, 2, "app")),
+                record_bytes(1, &mmap_payload(1, 2, 0x1000, 0x2000, 0, "/bin/app")),
+                record_bytes(
+                    9,
+                    &sample_payload_with_time_cpu_period(
+                        0x1000,
+                        1,
+                        2,
+                        123_456_000,
+                        3,
+                        144,
+                        [0x2000],
+                    ),
+                ),
+            ],
+        ),
+    )
+    .expect("write perfdata");
+
+    let weighted = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "fold",
+        "--no-symbols",
+        perfdata.to_str().unwrap(),
+    ])
+    .expect("weighted fold");
+    assert_eq!(weighted.stdout, "app;[app] 144\n");
+
+    let unweighted = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "fold",
+        "--no-symbols",
+        "--no-count-periods",
+        perfdata.to_str().unwrap(),
+    ])
+    .expect("unweighted fold");
+    assert_eq!(unweighted.stdout, "app;[app] 1\n");
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let exit_code = hotlap::run_cli_to_writers(
+        [
+            "hotlap",
+            "plumbing",
+            "fold",
+            "--no-symbols",
+            "--no-count-periods",
+            perfdata.to_str().unwrap(),
+        ],
+        &mut stdout,
+        &mut stderr,
+    )
+    .expect("streaming unweighted fold");
+    assert_eq!(exit_code, 0);
+    assert_eq!(String::from_utf8(stdout).unwrap(), "app;[app] 1\n");
+    assert!(stderr.is_empty());
 }
 
 #[test]
@@ -219,7 +430,10 @@ fn cargo_json_build_failure_returns_machine_readable_error() {
     let error: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON failure");
     assert_eq!(error["status"], "failed");
     assert!(!error["error"].as_str().unwrap().is_empty());
-    assert!(!out.join("run.json").exists());
+    assert_eq!(
+        std::fs::read_to_string(out.join("run.json")).unwrap(),
+        "old success"
+    );
 }
 
 impl hotlap::process::CommandRunner for WithoutPerf {
@@ -259,8 +473,7 @@ fn blocked_and_async_profiles_choose_available_native_tracing_automatically() {
         hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux").unwrap();
         assert_eq!(runner.0.programs(), vec!["bpftrace", "bpftrace"]);
         let commands = runner.0.commands();
-        assert!(!commands[0].interactive);
-        assert!(!commands[0].args.iter().any(|arg| arg == "-c"));
+        assert_bpftrace_offcpu_probe(&commands[0], "native-service");
         assert!(commands[1].interactive);
         assert!(commands[1].args.iter().any(|arg| arg == "-c"));
         assert!(commands[1].args.iter().any(|arg| arg == "-o"));
@@ -369,8 +582,7 @@ fn automatic_blocked_time_selection_checks_permissions_before_launching_workload
         2
     );
     let bpftrace_probe = &commands[1];
-    assert!(!bpftrace_probe.interactive);
-    assert!(!bpftrace_probe.args.iter().any(|arg| arg == "-c"));
+    assert_bpftrace_offcpu_probe(bpftrace_probe, "native-service");
     assert!(commands[2].args.iter().any(|arg| arg == "-c"));
     assert!(commands[2].args.iter().any(|arg| arg == "-o"));
     assert_eq!(commands.len(), 3);
@@ -382,6 +594,31 @@ fn automatic_blocked_time_selection_checks_permissions_before_launching_workload
     let summary: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.path().join("summary.json")).unwrap()).unwrap();
     assert_eq!(summary["method"], "bpftrace");
+}
+
+fn assert_bpftrace_offcpu_probe(command: &hotlap::process::CommandSpec, forbidden: &str) {
+    assert_eq!(command.program, "bpftrace");
+    assert!(!command.interactive);
+    assert!(command.args.iter().any(|arg| arg == "--unsafe"));
+    assert!(command.args.iter().any(|arg| arg == "-o"));
+    assert!(!command.args.iter().any(|arg| arg.contains(forbidden)));
+    let child = command
+        .args
+        .windows(2)
+        .find(|window| window[0] == "-c")
+        .expect("probe -c argument");
+    assert_eq!(child[1], "sh -c :");
+    let program = command
+        .args
+        .windows(2)
+        .find(|window| window[0] == "-e")
+        .expect("probe -e program");
+    assert!(program[1].contains("tracepoint:sched:sched_process_fork"));
+    assert!(program[1].contains("tracepoint:sched:sched_switch"));
+    assert!(program[1].contains("cpid"));
+    assert!(program[1].contains("nsecs"));
+    assert!(program[1].contains("sum((int64)"));
+    assert!(program[1].contains("kstack(perf)"));
 }
 
 fn blocked_time_fixture_workload(root: &std::path::Path) -> Vec<String> {

@@ -20,7 +20,7 @@ pub struct CargoCli {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum CargoCommand {
-    #[command(about = "Build a Rust target and profile it with Hotlap")]
+    #[command(about = "Build a Rust target and profile it with Hot Lap")]
     Hotlap {
         #[command(subcommand)]
         command: CargoHotlapCommand,
@@ -68,7 +68,7 @@ pub enum CargoHotlapCommand {
 
 impl CargoHotlapCommand {
     /// Resolves the selected Cargo target, builds it, and converts the result
-    /// into a Hotlap profile invocation.
+    /// into a Hot Lap profile invocation.
     ///
     /// # Errors
     ///
@@ -86,12 +86,6 @@ impl CargoHotlapCommand {
             Self::Async(args) => (ProfileKind::Async, args),
         };
 
-        crate::artifacts::ArtifactLayout::new(
-            args.out
-                .clone()
-                .unwrap_or_else(|| PathBuf::from("hotlap-runs/latest")),
-        )
-        .prepare()?;
         let target_kind = auto_select_target(&mut args)?;
         let artifacts = build(&args, &target_kind, runner)?;
         let command = workload(&args, &artifacts)?;
@@ -110,7 +104,7 @@ impl CargoHotlapCommand {
             pid: None,
             tids: Vec::new(),
             threads_of_pid: None,
-            duration_secs: 3600,
+            duration_secs: args.duration_secs,
             command,
         })
     }
@@ -154,7 +148,7 @@ pub struct CargoRunArgs {
     #[arg(long)]
     pub manifest_path: Option<PathBuf>,
 
-    #[arg(short, long)]
+    #[arg(short = 'F', long)]
     pub features: Option<String>,
 
     #[arg(long)]
@@ -189,6 +183,9 @@ pub struct CargoRunArgs {
 
     #[arg(long, value_enum, default_value_t = PerfCallGraph::Dwarf)]
     pub call_graph: PerfCallGraph,
+
+    #[arg(long, default_value_t = crate::cli::DEFAULT_PROFILE_DURATION_SECS)]
+    pub duration_secs: u32,
 
     #[arg(last = true)]
     pub trailing_arguments: Vec<String>,
@@ -304,12 +301,13 @@ fn leading_cargo_build_arg_len(args: &[OsString], index: usize) -> Option<usize>
             | "--package"
             | "-p"
             | "--bin"
+            | "-b"
             | "--example"
             | "--test"
             | "--bench"
             | "--manifest-path"
             | "--features"
-            | "-f"
+            | "-F"
             | "--target"
             | "--unit-test-kind"
     ) {
@@ -395,7 +393,7 @@ where
 
     if !args.dev && (args.bench.is_some() || args.unit_bench.is_some()) {
         command = command.args(["bench", "--no-run"]);
-    } else if args.unit_test.is_some() {
+    } else if args.unit_test.is_some() || args.unit_bench.is_some() {
         command = command.args(["test", "--no-run"]);
     } else {
         command = command.arg("build");
@@ -567,23 +565,10 @@ fn workload(args: &CargoRunArgs, artifacts: &[Artifact]) -> BackendResult<Vec<St
         })?;
 
     if !args.dev && debug_level == &ArtifactDebuginfo::None {
-        let profile = match args
-            .example
-            .as_ref()
-            .or(args.bin.as_ref())
-            .or_else(|| args.unit_test.as_ref().unwrap_or(&None).as_ref())
-        {
-            Some(_) => "release",
-            None => "bench",
-        };
-
-        eprintln!(
-            "\nWARNING: profiling without debuginfo. Enable symbol information by adding the following lines to Cargo.toml:\n"
+        eprint!(
+            "{}",
+            format_debuginfo_warning(debuginfo_warning_profile(args))
         );
-        eprintln!("[profile.{profile}]");
-        eprintln!("debug = true\n");
-        eprintln!("Or set this environment variable:\n");
-        eprintln!("CARGO_PROFILE_{}_DEBUG=true\n", profile.to_uppercase());
     }
 
     let mut command = Vec::with_capacity(1 + trailing_arguments.len());
@@ -606,6 +591,11 @@ pub fn find_crate_root(manifest_path: Option<&Path>) -> BackendResult<PathBuf> {
                 path.display()
             )
         })?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
         Ok(parent.canonicalize().map_err(|error| {
             format!(
                 "failed to canonicalize manifest parent directory '{}': {error}",
@@ -625,6 +615,23 @@ pub fn find_crate_root(manifest_path: Option<&Path>) -> BackendResult<PathBuf> {
         )
         .into())
     }
+}
+
+fn debuginfo_warning_profile(args: &CargoRunArgs) -> &str {
+    if let Some(profile) = args.profile.as_deref() {
+        profile
+    } else if args.bench.is_some() || args.unit_bench.is_some() {
+        "bench"
+    } else {
+        "release"
+    }
+}
+
+fn format_debuginfo_warning(profile: &str) -> String {
+    let env_profile = profile.replace('-', "_").to_ascii_uppercase();
+    format!(
+        "\nWARNING: profiling without debuginfo. Enable symbol information by adding the following lines to Cargo.toml:\n\n[profile.{profile}]\ndebug = true\n\nOr set this environment variable:\n\nCARGO_PROFILE_{env_profile}_DEBUG=true\n\n"
+    )
 }
 
 fn find_unique_target(
@@ -1132,6 +1139,225 @@ mod tests {
 
         assert_eq!(error.to_string(), "cargo build failed: compile failed\n");
         assert_eq!(runner.commands().len(), 1);
+    }
+
+    #[test]
+    fn find_crate_root_handles_bare_manifest_path() {
+        let root = find_crate_root(Some(Path::new("Cargo.toml"))).expect("bare Cargo.toml root");
+        let expected = std::env::current_dir()
+            .expect("cwd")
+            .canonicalize()
+            .expect("canonical cwd");
+        assert_eq!(root, expected);
+    }
+
+    #[test]
+    fn features_short_flag_uses_capital_f_and_rejects_lowercase_f() {
+        let cli = CargoCli::try_parse_from(normalize_cargo_args([
+            "cargo",
+            "hotlap",
+            "-F",
+            "alpha,beta",
+            "cpu",
+            "--",
+            "--tui",
+        ]))
+        .expect("-F should be accepted and reordered");
+        let CargoCommand::Hotlap {
+            command: CargoHotlapCommand::Cpu(args),
+        } = cli.command
+        else {
+            panic!("expected cpu command");
+        };
+        assert_eq!(args.features.as_deref(), Some("alpha,beta"));
+        assert_eq!(args.trailing_arguments, vec!["--tui"]);
+
+        assert!(
+            CargoCli::try_parse_from(normalize_cargo_args(
+                ["cargo-hotlap", "cpu", "-f", "alpha",]
+            ))
+            .is_err(),
+            "-f must not be accepted as --features"
+        );
+    }
+
+    #[test]
+    fn dev_unit_bench_uses_cargo_test_no_run() {
+        let root = tempdir().expect("tempdir");
+        write_basic_package(root.path(), "demo");
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn work() {}\n").expect("lib.rs");
+        let manifest_path = root.path().join("Cargo.toml");
+        let executable = root.path().join("target/debug/deps/demo-1234");
+        let runner = CargoBuildRunner::successful(cargo_artifact_messages(
+            &manifest_path,
+            "demo",
+            "lib",
+            &executable,
+            2,
+        ));
+
+        let cli = CargoCli::parse_from(normalize_cargo_args([
+            "cargo-hotlap",
+            "cpu",
+            "--dev",
+            "--unit-bench",
+            "--unit-test-kind",
+            "lib",
+            "--manifest-path",
+            manifest_path.to_str().expect("utf8 path"),
+        ]));
+
+        let invocation = cli
+            .command
+            .hotlap_command()
+            .into_profile_invocation(&runner)
+            .expect("dev unit bench invocation");
+
+        assert_eq!(
+            runner.commands()[0].args,
+            vec![
+                "test".to_string(),
+                "--no-run".to_string(),
+                "--package".to_string(),
+                "demo".to_string(),
+                "--lib".to_string(),
+                "--manifest-path".to_string(),
+                manifest_path.display().to_string(),
+                "--message-format=json-render-diagnostics".to_string(),
+            ]
+        );
+        assert_eq!(
+            invocation.command,
+            vec![executable.display().to_string(), "--bench".to_string()]
+        );
+    }
+
+    #[test]
+    fn forwards_duration_secs_to_profile_invocation() {
+        let root = tempdir().expect("tempdir");
+        write_basic_package(root.path(), "demo");
+        let manifest_path = root.path().join("Cargo.toml");
+        let executable = root.path().join("target/release/demo");
+        let runner = CargoBuildRunner::successful(cargo_artifact_messages(
+            &manifest_path,
+            "demo",
+            "bin",
+            &executable,
+            2,
+        ));
+
+        let cli = CargoCli::parse_from(normalize_cargo_args([
+            "cargo-hotlap",
+            "cpu",
+            "--manifest-path",
+            manifest_path.to_str().expect("utf8 path"),
+            "--duration-secs",
+            "42",
+        ]));
+        let invocation = cli
+            .command
+            .hotlap_command()
+            .into_profile_invocation(&runner)
+            .expect("profile invocation");
+        assert_eq!(invocation.duration_secs, 42);
+
+        let default_cli = CargoCli::parse_from(normalize_cargo_args([
+            "cargo-hotlap",
+            "cpu",
+            "--manifest-path",
+            manifest_path.to_str().expect("utf8 path"),
+        ]));
+        let default_invocation = default_cli
+            .command
+            .hotlap_command()
+            .into_profile_invocation(&runner)
+            .expect("default profile invocation");
+        assert_eq!(
+            default_invocation.duration_secs,
+            crate::cli::DEFAULT_PROFILE_DURATION_SECS
+        );
+    }
+
+    #[test]
+    fn debuginfo_warning_uses_actual_profile_and_upper_snake_env_var() {
+        let custom = CargoCli::parse_from(normalize_cargo_args([
+            "cargo-hotlap",
+            "cpu",
+            "--profile",
+            "my-profiling",
+        ]));
+        let CargoCommand::Hotlap {
+            command: CargoHotlapCommand::Cpu(custom_args),
+        } = custom.command
+        else {
+            panic!("expected cpu command");
+        };
+        assert_eq!(debuginfo_warning_profile(&custom_args), "my-profiling");
+        let warning = format_debuginfo_warning(debuginfo_warning_profile(&custom_args));
+        assert!(warning.contains("[profile.my-profiling]"), "{warning}");
+        assert!(
+            warning.contains("CARGO_PROFILE_MY_PROFILING_DEBUG=true"),
+            "{warning}"
+        );
+
+        let bench = CargoCli::parse_from(normalize_cargo_args([
+            "cargo-hotlap",
+            "cpu",
+            "--bench",
+            "throughput",
+        ]));
+        let CargoCommand::Hotlap {
+            command: CargoHotlapCommand::Cpu(bench_args),
+        } = bench.command
+        else {
+            panic!("expected cpu command");
+        };
+        assert_eq!(debuginfo_warning_profile(&bench_args), "bench");
+
+        let test = CargoCli::parse_from(normalize_cargo_args([
+            "cargo-hotlap",
+            "cpu",
+            "--test",
+            "integration",
+        ]));
+        let CargoCommand::Hotlap {
+            command: CargoHotlapCommand::Cpu(test_args),
+        } = test.command
+        else {
+            panic!("expected cpu command");
+        };
+        assert_eq!(debuginfo_warning_profile(&test_args), "release");
+    }
+
+    #[test]
+    fn failed_target_selection_preserves_existing_artifacts() {
+        let root = tempdir().expect("tempdir");
+        write_multi_bin_package(root.path(), "demo", &["alpha", "beta"]);
+        let manifest_path = root.path().join("Cargo.toml");
+        let out_dir = root.path().join("profile-run");
+        std::fs::create_dir(&out_dir).expect("out dir");
+        std::fs::write(out_dir.join("run.json"), "old success").expect("old run.json");
+        let runner = CargoBuildRunner::successful(Vec::new());
+
+        let cli = CargoCli::parse_from(normalize_cargo_args([
+            "cargo-hotlap",
+            "cpu",
+            "--out",
+            out_dir.to_str().expect("utf8 output"),
+            "--manifest-path",
+            manifest_path.to_str().expect("utf8 path"),
+        ]));
+
+        let _error = cli
+            .command
+            .hotlap_command()
+            .into_profile_invocation(&runner)
+            .expect_err("ambiguous target should fail");
+
+        assert_eq!(
+            std::fs::read_to_string(out_dir.join("run.json")).expect("preserved run.json"),
+            "old success"
+        );
     }
 
     #[test]

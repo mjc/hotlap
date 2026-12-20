@@ -285,19 +285,8 @@ pub fn diff_flamegraphs(
 pub fn categorize_flamegraph_frame(name: &str) -> &'static str {
     let lower = name.to_lowercase();
 
-    if lower.contains("foyer")
-        || lower.contains("hybrid_cache")
-        || lower.contains("article_cache")
-        || lower.contains("cache::")
-        || lower.contains("moka")
-    {
-        "Cache/Foyer"
-    } else if lower.contains("nntp")
-        || lower.contains("client_session")
-        || lower.contains("route_command")
-        || lower.contains("message_id")
-    {
-        "NNTP Protocol"
+    if lower.contains("cache::") || lower.contains("moka") {
+        "Cache"
     } else if lower.contains("tls")
         || lower.contains("ssl")
         || lower.contains("rustls")
@@ -589,9 +578,51 @@ fn deepest_samples(frames: &[Frame], total: u64, inverted: bool) -> BTreeMap<&st
 }
 
 fn syscall_name(name: &str) -> Option<&str> {
-    ["__x64_sys_", "__x86_sys_", "__ia32_sys_", "__arm64_sys_"]
+    if let Some(stripped) = ["__x64_sys_", "__x86_sys_", "__ia32_sys_", "__arm64_sys_"]
         .iter()
         .find_map(|prefix| name.strip_prefix(prefix))
+    {
+        return Some(stripped);
+    }
+    darwin_syscall_name(name)
+}
+
+fn darwin_syscall_name(name: &str) -> Option<&str> {
+    const EXACT_NAMES: &[&str] = &[
+        "mach_msg_trap",
+        "mach_msg2_trap",
+        "mach_msg_overwrite_trap",
+        "semaphore_wait_trap",
+        "kevent",
+        "kevent64",
+        "kevent_id",
+        "kevent_qos",
+        "syscall_thread_switch",
+        "__ulock_wait",
+        "__ulock_wait2",
+        "__ulock_wake",
+        "__psynch_mutexwait",
+        "__psynch_cvwait",
+        "__semwait_signal",
+        "__semwait_signal_nocancel",
+        "__bsdthread_ctl",
+        "__workq_kernreturn",
+        "__read_nocancel",
+        "__write_nocancel",
+        "__open_nocancel",
+        "__close_nocancel",
+        "__select",
+        "__select_nocancel",
+        "__recvfrom",
+        "__recvfrom_nocancel",
+        "__sendto",
+        "__sendto_nocancel",
+    ];
+    if !EXACT_NAMES.contains(&name) {
+        return None;
+    }
+    let name = name.strip_prefix("__").unwrap_or(name);
+    Some(name.strip_suffix("_nocancel").unwrap_or(name))
 }
 
 fn entries_by_name(entries: &[FlamegraphEntry]) -> BTreeMap<&str, FlamegraphEntry> {
@@ -710,6 +741,89 @@ mod category_tests {
             assert_eq!(profile.categories[0].name, "Project Runtime");
             assert_eq!(profile.categories[0].samples, 100);
             assert_eq!(profile.categories[0].inclusive_functions, inclusive);
+        }
+    }
+
+    #[test]
+    fn cache_category_uses_generic_markers_without_project_specific_rules() {
+        for name in ["cache::lookup", "moka::sync::Cache::get"] {
+            assert_eq!(categorize_flamegraph_frame(name), "Cache", "{name}");
+        }
+        for name in [
+            "foyer::store",
+            "hybrid_cache_fetch",
+            "article_cache_lookup",
+            "nntp::parse",
+            "client_session::drive",
+            "route_command",
+            "message_id::parse",
+        ] {
+            assert_eq!(categorize_flamegraph_frame(name), "Other", "{name}");
+        }
+    }
+
+    #[test]
+    fn recognizes_exact_darwin_syscall_wrappers_only() {
+        for (frame, expected) in [
+            ("mach_msg_trap", "mach_msg_trap"),
+            ("mach_msg2_trap", "mach_msg2_trap"),
+            ("mach_msg_overwrite_trap", "mach_msg_overwrite_trap"),
+            ("semaphore_wait_trap", "semaphore_wait_trap"),
+            ("kevent", "kevent"),
+            ("kevent64", "kevent64"),
+            ("kevent_id", "kevent_id"),
+            ("kevent_qos", "kevent_qos"),
+            ("syscall_thread_switch", "syscall_thread_switch"),
+            ("__ulock_wait", "ulock_wait"),
+            ("__ulock_wait2", "ulock_wait2"),
+            ("__ulock_wake", "ulock_wake"),
+            ("__psynch_mutexwait", "psynch_mutexwait"),
+            ("__psynch_cvwait", "psynch_cvwait"),
+            ("__semwait_signal", "semwait_signal"),
+            ("__semwait_signal_nocancel", "semwait_signal"),
+            ("__bsdthread_ctl", "bsdthread_ctl"),
+            ("__workq_kernreturn", "workq_kernreturn"),
+            ("__read_nocancel", "read"),
+            ("__write_nocancel", "write"),
+            ("__open_nocancel", "open"),
+            ("__close_nocancel", "close"),
+            ("__select", "select"),
+            ("__select_nocancel", "select"),
+            ("__recvfrom", "recvfrom"),
+            ("__recvfrom_nocancel", "recvfrom"),
+            ("__sendto", "sendto"),
+            ("__sendto_nocancel", "sendto"),
+        ] {
+            assert_eq!(super::syscall_name(frame), Some(expected), "{frame}");
+        }
+        for frame in [
+            "__ulock_wait",
+            "mach_msg2_trap",
+            "kevent_qos",
+            "__read_nocancel",
+            "__write_nocancel",
+            "__open_nocancel",
+            "__close_nocancel",
+            "__select",
+        ] {
+            assert_eq!(categorize_flamegraph_frame(frame), "Syscall", "{frame}");
+        }
+        for non_syscall in [
+            "read",
+            "write",
+            "open",
+            "close",
+            "read_config",
+            "open_file",
+            "my_kevent",
+            "kevent_handler",
+            "app::kevent",
+            "__read_config",
+            "foo_nocancel",
+            "mach_msg",
+            "__ulock_wait_helper",
+        ] {
+            assert_eq!(super::syscall_name(non_syscall), None, "{non_syscall}");
         }
     }
 }

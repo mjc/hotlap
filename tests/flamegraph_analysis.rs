@@ -61,6 +61,32 @@ fn groups_syscall_entries_without_arch_prefixes() {
 }
 
 #[test]
+fn groups_darwin_syscall_wrappers_and_ignores_plain_user_functions() {
+    let svg = ranged_svg(
+        r#"
+      <g><title>__ulock_wait (25 samples, 25%)</title><rect fg:x="0" fg:w="25" y="80"/></g>
+      <g><title>__read_nocancel (15 samples, 15%)</title><rect fg:x="25" fg:w="15" y="80"/></g>
+      <g><title>__x64_sys_read (10 samples, 10%)</title><rect fg:x="40" fg:w="10" y="80"/></g>
+      <g><title>mach_msg2_trap (20 samples, 20%)</title><rect fg:x="50" fg:w="20" y="80"/></g>
+      <g><title>kevent_qos (10 samples, 10%)</title><rect fg:x="70" fg:w="10" y="80"/></g>
+      <g><title>read_config (10 samples, 10%)</title><rect fg:x="80" fg:w="10" y="80"/></g>
+      <g><title>open_file (10 samples, 10%)</title><rect fg:x="90" fg:w="10" y="80"/></g>"#,
+    );
+    let profile = parse_flamegraph(&svg).expect("profile");
+
+    assert_eq!(
+        profile.syscalls,
+        vec![
+            entry("read", 25, 25.0),
+            entry("ulock_wait", 25, 25.0),
+            entry("mach_msg2_trap", 20, 20.0),
+            entry("kevent_qos", 10, 10.0),
+        ]
+    );
+    assert_eq!(profile.any_syscall_samples, 80);
+}
+
+#[test]
 fn diffs_entries_by_function_name() {
     let before = vec![entry("parse", 80, 80.0), entry("read", 20, 20.0)];
     let after = vec![entry("parse", 50, 50.0), entry("write", 50, 50.0)];
@@ -553,9 +579,14 @@ fn malformed_title_metadata_never_panics_in_analyzer_modes() {
             stderr.contains("malformed flamegraph title metadata"),
             "{mode}: {stderr}"
         );
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("JSON error envelope on stdout");
+        assert_eq!(envelope["status"], "failed", "{mode}: {envelope}");
         assert!(
-            output.stdout.is_empty(),
-            "{mode} must not emit a success report"
+            envelope["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("malformed flamegraph title metadata")),
+            "{mode}: {envelope}"
         );
     }
 }

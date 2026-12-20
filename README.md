@@ -1,140 +1,549 @@
-# Hotlap
+# Hot Lap
 
-Hotlap profiles applications on Linux and macOS using each host's native profiling tools, writes structured run artifacts, renders interactive flamegraph SVGs, and analyzes hotspots directly from the command line.
+Hot Lap helps you find out why a program is slow.
 
-Hotlap ships as one Rust crate with two executables:
+Run your usual command through Hot Lap to see where it spends CPU time, how much
+memory it allocates, which system calls take the longest, or when its threads
+are waiting. Inspect the results in your terminal, open an interactive
+flamegraph, or read the same evidence from a script or coding agent.
 
-- **`hotlap`** — profiles commands, running processes, or threads in any language (Rust, C, C++, Go, Python, services, and other native workloads), renders flamegraphs, analyzes SVGs, and exposes low-level `perf.data` / `xctrace` plumbing.
-- **`cargo-hotlap`** (`cargo hotlap`) — Cargo subcommand that builds a selected Rust binary, example, test, or benchmark and profiles it with Hotlap.
+After you change the program, record another profile and compare the two.
 
-On Linux, Hotlap parses, unwinds, symbolizes (in-process via Rust `addr2line`), and folds completed `perf.data` files directly and renders SVGs with built-in Inferno, avoiding the `perf script | inferno-collapse-perf | inferno-flamegraph` text pipeline.
+Hot Lap 0.1.0 supports native profiling on Linux and macOS. It uses the
+profiling tools available on each platform and saves the recording, summaries,
+and analysis artifacts together. You can return to a capture after the
+program has exited.
 
-## Installation
+It includes two commands:
 
-### From Git or a local checkout
+- `hotlap` profiles an executable or attaches to a running process for CPU
+  sampling. It also analyzes saved recordings and flamegraphs.
+- `cargo hotlap` builds and profiles a Rust binary, example, test, or benchmark.
 
-Requires a Rust toolchain (edition 2024). Installs both `hotlap` and `cargo-hotlap`:
+Your application does not need to use Rust or link a profiling library.
 
-```sh
-cargo install --git https://github.com/mjc/hotlap --locked
-```
+## Install
 
-From a local checkout of this repository:
-
-```sh
-cargo install --path . --locked
-```
-
-### From crates.io
-
-Once `0.1.0` is published to crates.io (see [GitHub Releases](https://github.com/mjc/hotlap/releases)), install both executables with:
+Install both executables from the `hotlap` crate once `0.1.0` is published on
+crates.io (with a Rust toolchain supporting the 2024 edition). Until then, use
+[Installing from source and Nix](#installing-from-source-and-nix).
 
 ```sh
 cargo install hotlap --locked
 ```
 
-### With Nix
-
-The flake supports `x86_64-linux`, `aarch64-linux`, `x86_64-darwin`, and `aarch64-darwin`:
+Check the installation.
 
 ```sh
-nix run github:mjc/hotlap -- --help
+hotlap --version
+cargo hotlap --version
 ```
 
-From a local checkout:
+For CPU profiling, Linux needs `perf` and permission to record performance
+events. macOS needs Xcode with `xctrace` and permission to record the target.
+
+Other measurements use different tools. See
+[Platform requirements](#platform-requirements) for the complete list or
+[Installing from source and Nix](#installing-from-source-and-nix) for other
+installation methods.
+
+## Find your first hotspot
+
+Suppose indexing a directory takes longer than you expect. Replace
+`./indexer data/` with the command you normally run.
 
 ```sh
-nix build .#
-nix run .# -- --help
+hotlap cpu --out hotlap-runs/before -- ./indexer data/
+hotlap analyze hotlap-runs/before top --self
 ```
 
-Flake outputs:
+The first command runs the program and records a CPU profile. The second
+ranks the functions at the deepest visible point in the sampled stacks.
 
-- `packages.<system>.default` — builds `hotlap` and `cargo-hotlap`, including vendored Inferno SVG assets and license notices under `share/doc/hotlap`. Default symbolization stays in-process Rust and does not depend on GNU `addr2line`.
-- `packages.<system>.hotlap-addr2line` — optional private GNU binutils 2.46 helper used only when `--symbolizer addr2line` is explicitly selected.
-- `apps.<system>.default` and `apps.<system>.hotlap` — run the `hotlap` binary.
+To see which functions account for the most work, including the functions
+they call, leave off `--self`.
 
-To add Hotlap to a `devenv` project:
-
-```yaml
-# devenv.yaml
-inputs:
-  hotlap:
-    url: github:mjc/hotlap
+```sh
+hotlap analyze hotlap-runs/before top
 ```
 
-```nix
-# devenv.nix
-{ pkgs, inputs, ... }:
+Open `hotlap-runs/before/flamegraph.svg` in a browser to explore the call
+paths. Each frame's width represents its share of the recorded sample
+weight. A wide frame near the bottom of a stack can lead you to the
+application operation responsible for expensive work further up.
+
+You can also inspect the recording summary and search for a function by
+name.
+
+```sh
+hotlap plumbing summarize hotlap-runs/before
+hotlap analyze hotlap-runs/before search parse
+```
+
+For useful function names and call stacks, profile an optimized build with
+debug information and unwind metadata or frame pointers. Very short runs
+can finish before the sampler observes enough work.
+
+**Keep recordings you want to compare in separate directories.** The
+default output directory is `hotlap-runs/latest`. Reusing a directory
+removes previous Hot Lap artifacts when the directory is prepared for a
+new capture. A failed recording can leave an incomplete result.
+
+## Choose a measurement
+
+Start with the question you want to answer.
+
+| Question | Command | What to inspect |
+| --- | --- | --- |
+| Where does the program spend CPU time? | `hotlap cpu` | Hot functions, call paths, thread activity |
+| How much memory does it allocate and retain? | `hotlap memory` | Allocation counts, peak live heap, temporary allocations, reported leaks |
+| Which system calls take the longest? | `hotlap latency` | Call counts and cumulative time by system call |
+| Why are threads spending time off the CPU? | `hotlap offcpu` | Scheduler waits, scheduling delays, or blocked stacks, depending on the recorder |
+| Are my async runtime's worker threads waiting? | `hotlap async` | OS thread scheduling and waits |
+
+Each profiling command records one kind of measurement. Running another
+profiling command launches the workload again unless you explicitly attach
+to a running process. Take that into account for commands that modify data
+or have other side effects.
+
+### Investigate memory use
+
+If a CPU profile shows substantial allocator activity, or the program's
+memory use grows unexpectedly, record a heap profile.
+
+```sh
+hotlap memory --out hotlap-runs/heap -- ./indexer data/
+hotlap plumbing summarize hotlap-runs/heap
+```
+
+Compare the total allocation count with the peak live heap. A program can
+allocate and free many short-lived objects while keeping relatively little
+memory live at any one time.
+
+Heap measurements describe allocations observed by the recorder. Resident
+memory also includes other resources such as mapped files and thread stacks.
+
+Linux uses `heaptrack` and `heaptrack_print`. Some byte totals come from
+rounded values in the native report. On macOS, Hot Lap collects a memory
+graph at normal process exit and analyzes allocation history and reported
+leaks. The two platforms can report different allocation sizes and totals.
+
+### Investigate system calls
+
+A program can spend much of its elapsed time inside system calls even when
+its CPU profile looks unremarkable.
+
+```sh
+hotlap latency --out hotlap-runs/syscalls -- ./indexer data/
+hotlap plumbing summarize hotlap-runs/syscalls
+```
+
+The summary ranks system calls by cumulative measured duration. Look at both
+the number of calls and the time they account for. Many small reads suggest
+a different investigation from a few long waits.
+
+System call durations from concurrent threads can overlap. Adding them
+together does not give you the program's elapsed time.
+
+### Investigate waiting threads
+
+When a workload is slow and CPU utilization is low, record an off-CPU
+profile.
+
+```sh
+hotlap offcpu --out hotlap-runs/waits -- ./indexer data/
+hotlap plumbing summarize hotlap-runs/waits
+```
+
+The available evidence depends on the host.
+
+- On Linux, Hot Lap probes `perf sched` first and then `bpftrace` if
+  necessary. `perf sched` reports per-thread wait, scheduling delay, and
+  running time in milliseconds. `bpftrace` attributes off-CPU nanoseconds
+  to kernel stacks captured at switch-out.
+- On macOS, Xcode's System Trace reports thread states in nanoseconds.
+  Hot Lap also produces a flamegraph when the trace contains usable
+  blocked user-space stacks.
+
+You can select a Linux recorder explicitly.
+
+```sh
+hotlap offcpu --offcpu-method perf-sched --out hotlap-runs/scheduler -- ./indexer data/
+hotlap offcpu --offcpu-method bpftrace --duration-secs 30 --out hotlap-runs/blocked -- ./indexer data/
+```
+
+**Check whether the workload finished.** A `bpftrace` recording can stop
+the launched workload when its duration limit expires. The command can
+exit successfully with `"workload_outcome": "duration_limited"` in
+`summary.json`. Exclude incomplete workloads from performance comparisons.
+
+For async applications, `hotlap async` uses the same recorders. It measures
+OS worker threads. Hot Lap 0.1.0 cannot attribute a wait to an individual
+future, task, or executor queue.
+
+```sh
+hotlap async --out hotlap-runs/workers -- ./indexer data/
+hotlap plumbing summarize hotlap-runs/workers
+```
+
+## Compare a change
+
+Keep the original CPU profile from the first example. After changing and
+rebuilding the program, run it against the same input.
+
+```sh
+hotlap cpu --out hotlap-runs/after -- ./indexer data/
+hotlap analyze hotlap-runs/before diff hotlap-runs/after --self
+```
+
+The report ranks functions by the absolute change in their share of
+recorded sample weight. Positive values mean the function accounts for a
+larger share in the second profile. Negative values mean its share fell.
+
+For example, a function that goes from 30% to 20% has fallen by 10
+percentage points. The program may have become faster, another operation
+may have become more expensive, or both may have happened.
+
+To check whether your change improved performance:
+
+1. Use equivalent inputs, build settings, features, and warmup conditions.
+2. Confirm that both runs completed the same work and produced the expected
+   result.
+3. Check the recorder, measurement units, and capture quality in both runs.
+4. Measure elapsed time or throughput across repeated runs without the
+   profiler. Repeat the unchanged version to see how much it varies.
+5. Inspect the profiles for an explanation of the timing change. Check
+   memory use or waiting time as well if the change could affect them.
+
+Hot Lap 0.1.0 compares flamegraph coverage. You supply the timing measurements
+and decide whether an improvement exceeds normal variation.
+
+## Profile a Rust project
+
+Run `cargo hotlap` from a Cargo project. It builds the target and passes
+arguments after `--` to the resulting executable.
+
+```sh
+cargo hotlap cpu --bin indexer --out hotlap-runs/rust-cpu -- data/
+hotlap analyze hotlap-runs/rust-cpu top --self
+```
+
+For an application with an unambiguous binary target, you can omit `--bin`.
+
+```sh
+cargo hotlap cpu -- --tui
+```
+
+By default, Hot Lap requests a release build for binaries, examples, and
+tests. Benchmark targets use Cargo's benchmark build. Use `--dev` for a
+development build or `--profile` to select a Cargo profile.
+
+### Keep symbols in an optimized build
+
+Define a profiling configuration in your project's `Cargo.toml`.
+
+```toml
+[profile.profiling]
+inherits = "release"
+debug = 2
+strip = false
+```
+
+Then run the application with that profile.
+
+```sh
+cargo hotlap --profile profiling cpu -- --tui
+```
+
+Hot Lap warns when a non-development build lacks debug information.
+
+### Select a target
+
+```sh
+cargo hotlap memory --example demo --out hotlap-runs/example-heap
+cargo hotlap cpu --test integration --out hotlap-runs/integration -- --nocapture
+cargo hotlap cpu --bench throughput --out hotlap-runs/benchmark
+```
+
+Use the target names from your project.
+
+| Selection | Options |
+| --- | --- |
+| Package and manifest | `-p`, `--package`, `--manifest-path` |
+| Binary or example | `--bin`, `-b`, `--example` |
+| Test | `--test`, `--unit-test`, `--unit-test-kind` |
+| Benchmark | `--bench`, `--unit-bench` |
+| Features | `-F`, `--features`, `--no-default-features` |
+| Build configuration | `--release`, `--dev`, `--profile`, `--target` |
+
+`cargo hotlap` supports the same profiling kinds as `hotlap`. It builds
+and launches a target. Use `hotlap cpu --pid` to sample an existing process.
+
+## Attach to a running process
+
+For a service that is already running, sample its CPU activity while you
+send it representative work.
+
+```sh
+hotlap cpu --pid 1234 --duration-secs 30 --out hotlap-runs/service
+hotlap analyze hotlap-runs/service top --self
+```
+
+Replace `1234` with the process ID. CPU attachment is available on Linux
+and macOS, subject to host permissions.
+
+Linux also supports specific thread IDs and the threads present in a
+process when Hot Lap enumerates `/proc/<pid>/task`.
+
+```sh
+hotlap cpu --tid 1234,1235 --duration-secs 30 --out hotlap-runs/threads
+hotlap cpu --threads-of-pid 1234 --duration-secs 30 --out hotlap-runs/process-threads
+```
+
+Memory, syscall, off-CPU, and async profiling require a launched command
+in 0.1.0.
+
+`--duration-secs` defaults to 3,600 seconds. It limits CPU attachment and
+Linux `bpftrace` recordings. For a launched CPU workload, arrange for the
+program itself to finish after the work you want to measure.
+
+## Read a saved capture
+
+A completed capture includes a manifest, summaries, logs, and the native
+recording. The exact files depend on the recorder.
+
+| File | Contents |
+| --- | --- |
+| `run.json` | Command, target, platform, recorder, requested settings, available native measurement metadata, exit status, diagnostics, and artifact paths |
+| `summary.txt` | Human-readable results for the selected measurement |
+| `summary.json` | Structured results for scripts and further analysis |
+| `flamegraph.svg` | Interactive flamegraph for CPU profiles and available stack-attributed waits |
+| `stacks.folded` | Weighted stacks used to produce a flamegraph |
+| `profile.raw.*` | Native recorder data and exports |
+| `command.txt` | Recorded command or attachment information |
+| `stdout.log`, `stderr.log` | Captured output from the recording |
+| `tool-errors.log` | Recorder diagnostics and warnings |
+
+`--name` adds a label to the manifest. Use `--out` to choose where the
+recording is stored.
+
+A recording can contain useful evidence even when the workload exits
+unsuccessfully. Check the command's exit status, the manifest, and the logs
+before treating a profile as a successful run. If setup or recording fails,
+some artifacts may be missing.
+
+Review logs and raw traces before sharing them. They can contain program
+arguments, output, file paths, symbol names, and other application data.
+
+### Check the quality of a CPU profile
+
+Before optimizing a hotspot, check that the recording covers the work you
+intended to measure.
+
+- Confirm that you sampled the process and threads doing the work. A build
+  tool, shell, or test runner may launch other processes.
+- Check the number of samples, the recorded time span, and the available
+  thread activity. A short or mostly idle capture can be misleading.
+- Look for unresolved symbols, missing stacks, and recorder losses. Keep
+  the matching executable and debug information when you need to process
+  the recording again.
+- Check `measurement` in `run.json` where available. Linux `perf` events
+  and macOS `xctrace` templates can assign different meanings to sample
+  weights.
+
+Linux CPU summaries report lost records, lost samples, and BPF
+dropped-sample payloads separately. These counters can overlap. Adding them
+can overstate the number of lost observations.
+
+A recording's sample span and accumulated thread time measure different
+things from end-to-end elapsed time.
+
+### Analyze a flamegraph
+
+`hotlap analyze` accepts an Inferno SVG with exact frame geometry or a run
+directory containing `flamegraph.svg`.
+
+```sh
+hotlap analyze hotlap-runs/before
+hotlap analyze hotlap-runs/before top --limit 20
+hotlap analyze hotlap-runs/before top --self --min-percent 0.5
+hotlap analyze hotlap-runs/before search parse
+hotlap analyze hotlap-runs/before syscalls
+hotlap analyze hotlap-runs/before summary
+hotlap analyze before.svg diff after.svg --self
+```
+
+| Mode | Interpretation |
+| --- | --- |
+| `top` | Inclusive coverage, including work in callees. Rows can overlap. |
+| `top --self` | Coverage at the deepest visible frame. Frames omitted from the SVG cannot be recovered. |
+| `search` | Case-insensitive substring search over function names. Supports `--self`. |
+| `syscalls` | Coverage of recognized syscall frames in the flamegraph. Use `hotlap latency` to measure syscall durations. |
+| `summary` | Exclusive categories that partition the recorded weight. |
+| `diff` | Percentage-point changes between two flamegraphs. Supports `--self`. |
+
+Use `--limit` to control the number of rows and `--min-percent` to filter
+small entries. For captures without a flamegraph, read the measurement
+summary instead.
+
+```sh
+hotlap plumbing summarize hotlap-runs/heap
+```
+
+You can define your own categories for a full report or category summary
+with `--categories rules.json`.
+
+```json
+[
+  { "name": "Parsing", "contains": ["parse_record", "decode_field"] },
+  { "name": "Storage", "contains": ["write_batch", "flush_page"] }
+]
+```
+
+Rules use case-insensitive substring matching. The first matching rule
+wins, followed by the built-in categories for unmatched frames.
+
+```sh
+hotlap analyze hotlap-runs/before summary --categories rules.json
+```
+
+## Use Hot Lap from scripts and coding agents
+
+The command-line tools can return structured results on stdout. A script
+or coding agent can inspect a saved recording without running the workload
+again.
+
+```sh
+hotlap cpu --json --out hotlap-runs/automated -- ./indexer data/ > capture.json
+hotlap analyze hotlap-runs/automated top --self --limit 10 --json > hotspots.json
+hotlap plumbing summarize hotlap-runs/automated --json > summary.json
+hotlap analyze hotlap-runs/before diff hotlap-runs/after --self --json > changes.json
+```
+
+Profiling with `--json` returns the run manifest. Analysis and summary
+commands return their respective reports.
+
+For a useful investigation, start with the manifest to establish what ran
+and how it was measured. Inspect the summary for coverage and missing
+evidence, then use the ranked functions and flamegraph to investigate a
+specific operation.
+
+When a JSON command reports a CLI or execution error, its failure response
+has this shape.
+
+```json
 {
-  packages = [ inputs.hotlap.packages.${pkgs.system}.default ];
+  "status": "failed",
+  "error": "Description of the failure"
 }
 ```
 
-For source-only consumption without evaluating the Hotlap flake, set `flake: false` and pass Crane to `nix/hotlap.nix`:
+Check the process exit status as well. A completed capture can return a
+manifest and a nonzero exit status when the workload fails.
 
-```yaml
-# devenv.yaml
-inputs:
-  hotlap:
-    url: github:mjc/hotlap
-    flake: false
-  crane:
-    url: github:ipetkov/crane
-```
+## Platform requirements
 
-```nix
-# devenv.nix
-{ pkgs, inputs, ... }:
-{
-  packages = [
-    (pkgs.callPackage "${inputs.hotlap}/nix/hotlap.nix" {
-      crane = inputs.crane;
-      src = inputs.hotlap;
-    })
-  ];
-}
-```
+Hot Lap selects the recorder for the requested measurement and operating
+system. Install the required host tools and make them available in your
+environment before recording.
 
-## Platform Prerequisites
-
-Hotlap does not install or configure host profilers. It checks tool availability before launching your workload and reports missing packages or permission errors up front.
+| Measurement | Linux | macOS |
+| --- | --- | --- |
+| CPU | `perf` | Xcode `xctrace`, CPU Profiler |
+| Memory | `heaptrack`, `heaptrack_print` | `leaks`, `malloc_history` |
+| System calls | `strace` | Xcode `xctrace`, System Trace |
+| Off-CPU and async | `perf sched` or `bpftrace` | Xcode `xctrace`, System Trace |
 
 ### Linux
 
-- **CPU (`cpu`)**: `perf` on `PATH` plus kernel permission for performance counters (typically configured via `/proc/sys/kernel/perf_event_paranoid` or `CAP_PERFMON`; do not assume `sudo` resolves a restricted container or host).
-- **Memory / heap (`memory`, `heap`)**: `heaptrack` and `heaptrack_print` on `PATH` (or resolvable via `nix shell nixpkgs#heaptrack` when `nix` is installed).
-- **Syscalls (`latency`, `syscalls`)**: `strace` on `PATH` with `ptrace` permission.
-- **Off-CPU / async (`offcpu`, `async`)**: `perf` with scheduler tracepoint access (`perf sched record`), or `bpftrace` on `PATH` with eBPF tracepoint permissions.
-- **Optional GNU symbolizer**: `hotlap-addr2line` (from `.#hotlap-addr2line`) if you pass `--symbolizer addr2line` instead of the default in-process `rust-addr2line`.
+- CPU sampling requires access to the requested performance events. Kernel
+  settings and container restrictions can limit access.
+- `strace` needs permission to trace the workload.
+- `perf sched` needs scheduler tracepoint access. `bpftrace` needs the
+  corresponding eBPF and tracepoint permissions.
+- Hot Lap processes completed `perf.data` recordings directly. It unwinds,
+  resolves symbols, folds stacks, and renders flamegraphs without requiring
+  an external `perf script` and Inferno pipeline.
+- Symbol resolution uses Rust `addr2line` in process by default. The optional
+  `--symbolizer addr2line` mode requires the `hotlap-addr2line` helper.
+
+Linux CPU recording accepts `--frequency`, `--event`, `--call-graph`,
+`--no-symbols`, and `--symbolizer`. The defaults are 997 Hz, the recorder's
+default event, DWARF call graphs, and `rust-addr2line` symbolization.
 
 ### macOS
 
-- **CPU, syscalls, off-CPU, async (`cpu`, `latency`/`syscalls`, `offcpu`, `async`)**: Xcode with `xctrace` (configured with `xcode-select`) and recording permission. When invoking `xctrace`, Hotlap unsets `DEVELOPER_DIR` so Nix shells that point `DEVELOPER_DIR` at an SDK-only store path still resolve the host's Xcode installation.
-- **Memory / heap (`memory`, `heap`)**: Apple's `/usr/bin/leaks` and `/usr/bin/malloc_history`. The target executable must permit `DYLD_INSERT_LIBRARIES` and `MallocStackLoggingNoCompact` (not SIP-protected or Hardened Runtime without `com.apple.security.get-task-allow`), and `MallocStackLogging` must be unset in your environment.
+Select a full Xcode installation with `xcode-select` and allow the required
+recording permissions.
 
-Stack and symbol quality depend on debug information (for example `-g` in C/C++ or `debug = true` / `debug = 2` in Rust) and unwind metadata or frame pointers. Sampling profiles can miss very short or inlined work, and native process stacks do not provide managed-runtime method attribution.
+`xctrace` uses the settings of its recording template. Linux-specific
+sampling controls do not apply. CPU recordings preserve the native
+template and weight unit in the manifest. Check the units before comparing
+two captures.
 
-## Quick Start
+Heap profiling uses Apple's allocation logging and captures a memory graph
+at normal process exit. The target must allow library injection and
+uncompacted allocation logging. Protected executables and some hardened
+applications cannot be profiled this way.
 
-Record a CPU profile of a command into a dedicated output directory and inspect its self-time hotspots:
+Leave `MallocStackLogging` unset so Hot Lap can request the required
+uncompacted history. Long heap recordings can consume substantial disk
+space and memory. A process terminated before its exit capture may leave
+no memory graph.
+
+### Runtime and process coverage
+
+You can launch programs written in different languages through `hotlap`.
+The functions visible in a native profile depend on the executable,
+runtime, symbols, and recorder.
+
+For example, a native profile of a Java, Python, or Node.js process may
+show the runtime's interpreter, JIT, allocator, or native libraries while
+missing the application methods that caused the work.
+
+Version 0.1.0 does not integrate runtime-specific profilers or reconstruct
+an entire process tree across every recorder. Check which process actually
+performs the work before interpreting a result.
+
+## Work with existing recordings
+
+The `plumbing` commands let you process saved data independently of
+capture. Keep a completed `perf.data` file unchanged while Hot Lap reads it.
 
 ```sh
-hotlap cpu --out hotlap-runs/cpu-demo -- ./your-program --some-argument
-hotlap analyze hotlap-runs/cpu-demo/flamegraph.svg top --self
+hotlap plumbing fold perf.data > stacks.folded
+hotlap plumbing fold --no-count-periods perf.data > samples.folded
+hotlap plumbing flamegraph perf.data -o cpu.svg
+hotlap plumbing perf-script perf.data > perf.script
+hotlap plumbing parse perf summary perf.data --limit 20
+hotlap analyze cpu.svg top --self
 ```
 
-Profile a Rust binary target from a Cargo project directory:
+By default, folding uses the sample period as the weight. With
+`--no-count-periods`, each sample contributes one.
+
+For `perf.data` processing, use `--no-inline` to omit DWARF inline frames
+or `--no-symbols` to skip symbol resolution.
+
+You can also fold or render exported `xctrace` CPU XML without running
+Xcode again. Supply the PID of the recorded process.
 
 ```sh
-cargo hotlap cpu --bin my-app --out hotlap-runs/cargo-demo -- --some-argument
+hotlap plumbing fold --xctrace-pid 1234 profile.raw.xctrace.xml > mac.folded
+hotlap plumbing flamegraph --xctrace-pid 1234 profile.raw.xctrace.xml -o mac.svg
 ```
 
-When `--out` is omitted, Hotlap writes to `hotlap-runs/latest`. Rerunning into an existing output directory removes prior Hotlap-generated artifacts before recording so failed runs never leave stale results behind; unrelated files in the directory are preserved.
+For a launched `xctrace` capture, the recorded PID is saved in
+`xctrace-target.pid`.
 
-## Profiling Commands (`hotlap`)
+## Command reference
 
-Use either `hotlap profile --kind <kind>` or the equivalent top-level shorthand:
+`hotlap profile` defaults to CPU sampling. The `--kind` form and the
+corresponding top-level commands select the same profiling workflows.
+`heap` is an alias for `memory`, and `syscalls` is an alias for `latency`.
+
+The angle brackets below denote arguments to replace with your own command
+or file.
 
 ```sh
 hotlap profile -- <command...>
@@ -147,8 +556,6 @@ hotlap profile --kind syscalls -- <command...>
 hotlap profile --kind async -- <command...>
 ```
 
-Top-level shorthands:
-
 ```sh
 hotlap cpu -- <command...>
 hotlap memory -- <command...>
@@ -159,157 +566,7 @@ hotlap syscalls -- <command...>
 hotlap async -- <command...>
 ```
 
-(`heap` is an alias for `memory`; `syscalls` is an alias for `latency`.)
-
-### Attaching to a running process or threads
-
-Process attachment is supported for **CPU** profiling on Linux and macOS. Pass `--pid` and `--duration-secs`:
-
-```sh
-hotlap cpu --pid 1234 --duration-secs 30 --out hotlap-runs/attach-cpu
-hotlap analyze hotlap-runs/attach-cpu/flamegraph.svg top --self
-```
-
-Linux CPU profiling also supports targeting specific thread IDs (`--tid`, comma-separated) or every thread currently in `/proc/<pid>/task` (`--threads-of-pid`):
-
-```sh
-hotlap cpu --tid 1234,1235 --duration-secs 30 --out hotlap-runs/attach-tids
-hotlap cpu --threads-of-pid 1234 --duration-secs 30 --out hotlap-runs/attach-threads
-```
-
-All other profile kinds (`memory`, `latency`, `offcpu`, `async`) launch a command and reject attach flags before starting.
-
-### Profiling options
-
-| Flag | Default | Scope / notes |
-| --- | --- | --- |
-| `--out <DIR>` | `hotlap-runs/latest` | Artifact output directory. |
-| `--name <LABEL>` | unset | Optional run label saved in `run.json`. |
-| `--json` | `false` | Prints the `run.json` manifest to stdout and captures workload stdout/stderr into log files. On error, prints `{"status":"failed","error":"..."}` to stdout and exits nonzero. |
-| `--pid <PID>` | unset | Attach to a running PID (CPU only, Linux and macOS). |
-| `--tid <TID>[,<TID>...]` | unset | Attach to specific thread IDs (CPU only, Linux). |
-| `--threads-of-pid <PID>` | unset | Attach to all threads of a PID via `/proc` (CPU only, Linux). |
-| `--duration-secs <SECS>` | `3600` | Bounds CPU attach runs (Linux and macOS) and Linux `bpftrace` off-CPU/async runs. Rejected on macOS launched commands; does not bound launched `perf`, `heaptrack`, `strace`, `perf sched`, or macOS heap workloads. |
-| `--frequency <HZ>` | `997` | Sampling frequency in Hz (Linux `perf` only; rejected on macOS `xctrace`). |
-| `--event <EVENT>` | `default` | `default`, `cpu-clock`, `task-clock`, or `cycles` (Linux `perf` only; rejected on macOS `xctrace`). |
-| `--call-graph <MODE>` | `dwarf` | `dwarf` (passed as `dwarf,64000`) or `fp` (Linux `perf` only; rejected on macOS `xctrace`). |
-| `--no-symbols` | symbols on | Skip symbol resolution while folding (Linux `perf` only; rejected on macOS `xctrace` CPU). |
-| `--symbolizer <KIND>` | `rust-addr2line` | `rust-addr2line` (in-process Rust) or `addr2line` (optional `hotlap-addr2line` helper). Linux `perf` only; rejected on macOS `xctrace`. |
-| `--offcpu-method <METHOD>` | auto | `perf-sched` or `bpftrace` (Linux `offcpu` and `async` only; rejected on macOS and other kinds). |
-
-## Cargo Wrapper (`cargo hotlap`)
-
-`cargo hotlap` mirrors `cargo-flamegraph` target selection and builds the target before profiling it. It supports `cpu`, `memory` (`heap`), `offcpu`, `latency` (`syscalls`), `async`, and `--version` / `-V`:
-
-```sh
-cargo hotlap cpu -- --tui
-cargo hotlap --profile profiling cpu -- --tui
-cargo hotlap memory --example demo --out hotlap-runs/demo-heap -- --serve
-cargo hotlap --version
-```
-
-Build and target selection details:
-
-- **Default build profile**: builds with `--release` for binaries, examples, and tests (or `cargo bench --no-run` for `--bench` / `--unit-bench`), unless `--dev` or `--profile <NAME>` is specified.
-- **Debug info**: if a non-dev target is built without debuginfo, `cargo hotlap` warns and suggests enabling `debug = true` in `[profile.release]` (or `[profile.bench]`) or setting `CARGO_PROFILE_RELEASE_DEBUG=true`.
-- **Custom profiles**: `--profile profiling` requires a `[profile.profiling]` table in your `Cargo.toml`, for example:
-
-  ```toml
-  [profile.profiling]
-  inherits = "release"
-  debug = 2
-  strip = false
-  ```
-
-- **Target flags**: `-p`/`--package`, `--bin`, `--example`, `--test`, `--unit-test [NAME]`, `--unit-test-kind <bin|lib>`, `--unit-bench [NAME]`, `--bench`, `--manifest-path`, `-f`/`--features`, `--no-default-features`, `--target`, `--dev`, `--release`, and `--profile` can be placed either before or after the profile kind subcommand.
-- **Hotlap flags**: supports `--out`, `--name`, `--json`, `--no-symbols`, `--symbolizer`, `--frequency`, `--event`, `--call-graph`, and `--offcpu-method`. Arguments after `--` are passed to the built executable (`--unit-bench` also passes `--bench`).
-- `cargo hotlap` always builds and launches a Cargo target; use `hotlap cpu --pid ...` to attach to an already-running process.
-
-## Platform Support and Limitations
-
-| Profile kind | Linux | macOS | Attach | Primary artifacts |
-| --- | --- | --- | --- | --- |
-| `cpu` | `perf` (direct fold + built-in SVG) | `xctrace` (`CPU Profiler`) | Linux: `--pid`, `--tid`, `--threads-of-pid`; macOS: `--pid` | `stacks.folded`, `flamegraph.svg`, `summary.{txt,json}` |
-| `memory` (`heap`) | `heaptrack` + `heaptrack_print` | `leaks` + `malloc_history` | Command only | `summary.{txt,json}`, raw heap capture |
-| `latency` (`syscalls`) | `strace` | `xctrace` (`System Trace`, `syscall`) | Command only | `summary.{txt,json}`, raw trace |
-| `offcpu` | `perf sched` (auto first), else `bpftrace` | `xctrace` (`System Trace`, `thread-state` + `context-switch-sample`) | Command only | `summary.{txt,json}`; `stacks.folded` + `flamegraph.svg` on `bpftrace` and macOS (when blocked stacks exist) |
-| `async` | Same as `offcpu` | Same as `offcpu` | Command only | Same as `offcpu` |
-
-### Platform-specific notes
-
-- **Linux CPU (`perf`)**:
-  - `summary.txt`, `summary.json`, and `plumbing parse perf summary` report `PERF_RECORD_LOST` payloads, non-BPF `PERF_RECORD_LOST_SAMPLES` payloads, and BPF dropped-sample payloads as three separate counters. These kernel channels can overlap; do not sum or deduplicate them as unique physical losses.
-  - Default CPU profile summaries stream metadata with bounded read windows so memory scales with distinct threads, CPUs, and sparse one-second buckets rather than sample count.
-- **macOS CPU (`xctrace`)**:
-  - `run.json` records the `xctrace` template and native weight unit under `measurement`. `CPU Profiler` reports weights in `cycles`; `Time Profiler` exports use `nanoseconds`; legacy fractional weights fall back to sample counts. Compare flamegraphs with matching units.
-  - Launched workload exit status is recovered from `xctrace` TOC metadata (`return-exit-status`) and propagated by Hotlap.
-  - Overriding Linux `perf` controls (`--frequency`, `--event`, `--call-graph`, `--no-symbols`, `--symbolizer`) or passing `--duration-secs` on a launched command fails explicitly because the selected `xctrace` template controls recording.
-- **Linux memory (`heaptrack`)**:
-  - Byte totals in `summary.json` reflect `heaptrack_print`'s rounded decimal display units rather than exact raw byte counts.
-- **macOS memory (`leaks` + `malloc_history`)**:
-  - Launches the workload with `DYLD_INSERT_LIBRARIES=/usr/lib/libLeaksAtExit.dylib` and `MallocStackLoggingNoCompact=1`, captures a `--noContent --fullStackHistory` memgraph when the process stops at normal exit, parses `malloc_history -allEvents -noContent`, and scans the memgraph with `leaks --noContent -q`.
-  - Reports total allocations, peak live heap bytes (excluding VM regions), process-wide immediately adjacent `ALLOC`/`FREE` temporary allocations (matching `heaptrack` semantics, including runtime/library activity), and leaked bytes (using Apple's block sizes, which can exceed requested sizes).
-  - Propagates the workload's exit status (including nonzero normal exits while preserving the memgraph). Workloads terminated by a signal before reaching at-exit capture produce no memgraph.
-  - `MallocStackLogging` must be unset so compaction does not discard adjacent allocation/free pairs. Full uncompacted logs can use substantial disk and memory. Although `--noContent` omits allocation payloads, artifacts can still contain symbol names and file paths.
-- **Linux off-CPU / async (`perf sched` vs `bpftrace`)**:
-  - Automatic mode runs a brief disposable capability probe for `perf sched record` first, then falls back to probing `bpftrace` (`tracepoint:sched:sched_switch` with `kstack(perf)`) before launching your workload. Post-launch failures are reported without retrying the workload.
-  - `perf sched` reports per-thread scheduler wait, scheduling delay, and on-CPU run times in milliseconds (no folded stacks or SVG).
-  - `bpftrace` captures kernel stacks at switch-out, charges off-CPU nanoseconds on resume, renders `stacks.folded` and `flamegraph.svg`, and stops when the workload exits or `--duration-secs` elapses.
-- **macOS off-CPU / async (`xctrace` System Trace)**:
-  - Reports per-thread nanoseconds in `blocked`, `runnable`, `preempted`, `running`, and `interrupted` states. Charged blocked time excludes initial launch suspension at trace time zero. Multi-thread waits can overlap in wall time.
-  - Joins `context-switch-sample` user-space switch-out frames (kernel frames are not included by System Trace) into `stacks.folded` and `flamegraph.svg` when blocked stacks are observed.
-  - `async` measures OS worker threads and does not attribute waits to individual async tasks or futures.
-
-## Outputs and Manifest
-
-Every profile run creates a directory containing:
-
-- `run.json` — manifest recording `name`, `command`, `cwd`, `profile_kind`, `requested_backend`, `actual_backend`, `fallback_reason`, `platform`, timestamps, `exit_status`, `requested_controls`, native `measurement` metadata (when applicable), `record_target`, `duration_secs`, `tool_versions`, `artifacts`, and `diagnostics`.
-- `command.txt`, `stdout.log`, `stderr.log`, `tool-errors.log`.
-- `summary.txt` and `summary.json` — human-readable and structured summaries for the recorded profile kind (CPU thread/timeline/loss metrics, heap allocation/peak/leak totals, syscall latency rankings, or off-CPU scheduler/wait breakdowns).
-- Raw recorder artifacts (`profile.raw.*`), plus `xctrace-target.pid` (launched macOS `xctrace` runs) or `offcpu-target.pid` (Linux `perf sched` runs).
-- `stacks.folded` and `flamegraph.svg` for CPU profiles and stack-attributed off-CPU/async runs.
-
-Pass `--json` to any profiling command to print the `run.json` manifest on stdout. If profiling fails, `--json` writes `{"status": "failed", "error": "..."}` to stdout and exits nonzero.
-
-## Flamegraph Analysis (`hotlap analyze`)
-
-Inspect Inferno flamegraph SVGs from the terminal without opening a browser:
-
-```sh
-hotlap analyze hotlap-runs/cpu-demo/flamegraph.svg
-hotlap analyze hotlap-runs/cpu-demo/flamegraph.svg --json --limit 10 --min-percent 1
-hotlap analyze hotlap-runs/cpu-demo/flamegraph.svg top --self --limit 30
-hotlap analyze hotlap-runs/cpu-demo/flamegraph.svg search planner
-hotlap analyze hotlap-runs/cpu-demo/flamegraph.svg syscalls
-hotlap analyze hotlap-runs/cpu-demo/flamegraph.svg summary
-hotlap analyze before.svg diff after.svg --self
-```
-
-Behavior and flags:
-
-- Parses Inferno's exact `fg:x`/`fg:w` sample ranges (rejects SVGs without exact Inferno sample geometry) and supports normal, inverted, and differential SVGs.
-- Unions recursive or repeated function frames so inclusive percentages do not double-count. Inclusive rows overlap; category rows partition 100% of samples.
-- `--self` measures the deepest visible frame (frames omitted by SVG minimum-width rendering thresholds cannot be recovered). Counts are raw SVG sample weights even when titles display scaled units.
-- Global options (`--json`, `--limit` default `10`, `--min-percent`, `--categories`) work before or after the mode subcommand.
-- Default `--min-percent`: `1` for full reports, `top`, and `syscalls`; `0` for `search`; `0.01` for `diff`.
-- `search` performs case-insensitive substring matching and accepts `--self`.
-- `diff` reports percentage-point deltas between two SVGs (`--self` supported). Compare equivalent workloads; coverage share shifts are not elapsed-time speedups.
-- `--categories <rules.json>` customizes categories in full reports and `summary`. Rules are ordered case-insensitive substring matches where the first match wins before falling back to built-in categories:
-
-  ```json
-  [
-    {"name": "Writer", "contains": ["build::writer", "copy_from_archive"]},
-    {"name": "Archive", "contains": ["r7z", "zstd", "libarchive"]},
-    {"name": "SQLite", "contains": ["sqlite", "diesel"]}
-  ]
-  ```
-
-  Category totals always cover all samples regardless of `--limit` or `--min-percent`; those filters apply per category to its listed top inclusive functions.
-
-## Plumbing Commands (`hotlap plumbing`)
-
-Process existing `perf.data` recordings, exported `xctrace` XML, saved artifact directories, or flamegraph SVGs directly:
+Low-level processing commands:
 
 ```sh
 hotlap plumbing fold <perf.data>
@@ -324,51 +581,123 @@ hotlap plumbing parse flamegraph syscalls <flamegraph.svg>
 hotlap plumbing parse flamegraph diff <before.svg> <after.svg>
 ```
 
-Useful plumbing options:
-
-- `fold`, `flamegraph`, and `perf-script` enable symbols and DWARF inline frames by default; pass `--no-symbols`, `--no-inline`, or `--symbolizer rust-addr2line|addr2line` to override. `flamegraph` defaults to `-o flamegraph.svg` and `--title "CPU profile"`.
-- `summarize` reads `summary.txt` (or `summary.json` with `--json`) from an artifact directory, falling back to `stacks.folded` or `profile.raw.perf.data` if needed.
-- `parse perf summary` (`--json`, `--limit` default `30`) reports total/weighted samples, separate loss counters, threads, top leaf IPs, top edges, and one-second activity buckets under `profile` (distinguishing recorded sample span from wall time and explicitly reporting untimed samples).
-- Keep completed `perf.data` inputs unchanged until processing finishes; concurrent writes or truncation are not guarded. Folded per-stack counts wrap modulo 2^64 (matching Inferno), while profile summary totals saturate.
-
-### Replaying `xctrace` XML without Xcode
-
-Replay exported `xctrace` CPU XML on any host (Linux or macOS) by supplying the target PID (`xctrace-target.pid` for launched runs, or `command.txt` for attach runs):
+For the available flags on a particular command, use its help output.
 
 ```sh
-hotlap plumbing fold --xctrace-pid 1234 profile.raw.xctrace.xml
-hotlap plumbing flamegraph --xctrace-pid 1234 profile.raw.xctrace.xml -o xctrace-cpu.svg
+hotlap --help
+hotlap cpu --help
+hotlap analyze --help
+cargo hotlap --help
 ```
+
+## Roadmap
+
+The goal is to help a developer or coding agent start with an unfamiliar
+application, find an expensive operation, inspect the evidence behind it,
+and verify whether a change made the program faster and what it cost.
+
+The following capabilities are planned beyond 0.1.0.
+
+- **A more complete first recording.** Detect which measurements the host
+  supports, combine compatible measurements in one application run, and
+  follow work across processes and threads.
+- **Application-level runtime profiling.** Use runtime-specific tools to
+  identify application methods and source locations, starting with the JVM,
+  Python, and Node.js.
+- **Explanations backed by evidence.** Connect hotspots, allocation churn,
+  scheduling delays, I/O, and startup costs to the observations that support
+  each finding. Make missing data and uncertainty visible.
+- **Repeatable comparisons.** Record baselines, measure variation and
+  profiling overhead, compare equivalent workloads, and report resource
+  tradeoffs.
+- **Shared investigations.** Reopen portable recordings in an interactive
+  report and let local coding agents query the same evidence through MCP.
+- **Regression detection.** Compare Git revisions, locate the change that
+  introduced a slowdown, and check performance budgets in CI.
+- **Remote and intermittent problems.** Collect and compare recordings
+  across hosts and preserve recent activity when a stall occurs.
+
+These are development goals. The commands documented above describe the
+current 0.1.0 interface.
+
+## Installing from source and Nix
+
+From a checkout of [Hot Lap](https://github.com/mjc/hotlap):
+
+```sh
+cargo install --path . --locked
+```
+
+To install directly from the Git repository:
+
+```sh
+cargo install --git https://github.com/mjc/hotlap --locked
+```
+
+The Nix flake provides packages for `x86_64-linux`, `aarch64-linux`,
+`x86_64-darwin`, and `aarch64-darwin`.
+
+```sh
+nix run github:mjc/hotlap -- --help
+```
+
+From a local checkout:
+
+```sh
+nix build .#
+nix run .# -- --help
+```
+
+The default package includes both executables. The separate
+`hotlap-addr2line` package provides the optional GNU symbolizer helper.
+
+To add Hot Lap to a `devenv` project, declare the input in `devenv.yaml`.
+
+```yaml
+inputs:
+  hotlap:
+    url: github:mjc/hotlap
+```
+
+Add the package in `devenv.nix`.
+
+```nix
+{ pkgs, inputs, ... }:
+{
+  packages = [ inputs.hotlap.packages.${pkgs.system}.default ];
+}
+```
+
+Make the native recording tools available separately for the measurements
+you plan to use.
 
 ## Development
 
-Enter the repository development shell and run the full test suite:
+From a source checkout, enter the development environment and run the full
+test suite.
 
 ```sh
 devenv shell
 cargo nextest run
 ```
 
-Benchmarks and parity checks:
+The repository also includes `scripts/hotlap-bench` for performance
+measurements and `scripts/check-native-parity` for comparisons against
+native profiling tools.
 
-```sh
-scripts/hotlap-bench [<perf.data>] [--perf-script <perf.script>] [--export-perf-script <out>] [--symbols] [--inline|--no-inline]
-scripts/check-native-parity
-bash scripts/check-heaptrack-parity <artifact-dir> [<evidence-dir>]
-scripts/verify-release-package prepare
-```
+The pre-commit hook runs formatting, Clippy, the test suite, a release
+build of `hotlap`, native parity checks, and `nix flake check --no-build`.
 
-Development environment notes:
-
-- **Pre-commit hook** (`.githooks/pre-commit`, installed on entering `devenv shell`): runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings -W clippy::pedantic ...`, `cargo nextest run`, `scripts/check-native-parity`, and `nix flake check --no-build`.
-- **macOS `devenv`**: uses `llvmPackages_23.clang` (`CC`/`CXX`/`PATH`) to avoid a `nixpkgs` Clang 21.1.8 compiler-rt dyld deadlock/SIGSEGV on macOS 27.3, provides an `xctrace` wrapper that restores Xcode's `DEVELOPER_DIR` for profiling while keeping Nix's SDK for compilation, and sets `PYRO_GNU_ORACLE` to an independent GNU `addr2line` built with x86-64 and aarch64 ELF targets.
-- **Native parity gate (`scripts/check-native-parity`)**:
-  - On Linux (`scripts/check-perf-parity`), compiles and records fresh DWARF and frame-pointer workloads under `target` (or checks `PERF_PARITY_DATA` if set) and requires exact parity against native `perf script`, Inferno folded stacks, and rendered SVGs across both symbolizers and `--inline` / `--no-inline` modes. Requires `cc`, `objcopy`, `addr2line`, `hotlap-addr2line`, `perf`, and `inferno-*` on `PATH` (all supplied by `devenv shell`).
-  - On Darwin, runs `scripts/check-xctrace-parity` (records a fresh `CPU Profiler` trace and compares target-PID rows, leaf symbols, raw weights, and units against an independent `xctrace export` + `xsltproc` XSLT oracle; set `XCTRACE_PARITY_OUT` to retain evidence) and `scripts/check-macos-heap-parity` (records a fresh `memory` run and compares against an independent `malloc_history` / `leaks` re-export; set `MACOS_HEAP_PARITY_OUT` to retain evidence).
-- **ELF unwinding and optional GNU helper**: x86-64 ELF unwinding uses Gimli with an evaluator aligned to `perf`'s `libdw` / `elfutils 0.195` register and fallback rules, while Mach-O unwinding uses Framehop. The optional `--symbolizer addr2line` backend invokes `hotlap-addr2line` and passes selected primary object bytes over an inherited descriptor (sealed `memfd` on Linux, unlinked read-only backing on Darwin); see [vendor/binutils-provider/README.md](vendor/binutils-provider/README.md) for the provider contract and provenance.
+Native checks require the host's recording tools and permissions. Linux
+checks compare `perf` processing and flamegraph output. macOS checks
+include fresh `xctrace` CPU and heap recordings.
 
 ## License
 
-Hotlap is dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+Hot Lap is available under either the [Apache License 2.0](LICENSE-APACHE)
+or the [MIT License](LICENSE-MIT), at your option.
 
-Third-party and vendored components retain their own licenses and notices; see the vendored license files and [vendor/binutils-provider/licenses/upstream-notices.txt](vendor/binutils-provider/licenses/upstream-notices.txt). The Nix package installs project and vendored Rust license notices under `share/doc/hotlap`, and the optional `.#hotlap-addr2line` package installs GNU notices under `share/doc/hotlap-addr2line`.
+Third-party components retain their respective licenses and notices. See
+the [GNU helper documentation](vendor/binutils-provider/README.md) and
+[upstream notices](vendor/binutils-provider/licenses/upstream-notices.txt)
+for the optional GNU symbolizer.

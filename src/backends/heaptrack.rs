@@ -3,6 +3,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::artifacts::ArtifactLayout;
 use crate::backends::{BackendResult, ProfileRequest, ProfileResult, ProfilerBackend};
+use crate::cli::{
+    DEFAULT_PROFILE_DURATION_SECS, DEFAULT_SAMPLE_FREQUENCY, PerfCallGraph, PerfEvent,
+    SymbolizerKind,
+};
 use crate::manifest::{BackendName, RunManifest};
 use crate::parsers::heaptrack::{parse_heaptrack_summary, render_heaptrack_summary_text};
 use crate::process::CommandRunner;
@@ -46,19 +50,15 @@ where
     R: CommandRunner,
 {
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
-        request.ensure_command_target("heaptrack")?;
+        validate_controls(request)?;
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
-        layout.prepare()?;
         let tool_versions = resolve_required_tools(self.runner, &[HEAPTRACK, HEAPTRACK_PRINT])?;
+        layout.prepare()?;
 
         let raw_heaptrack = layout.raw_profile("heaptrack");
-        let command = build_heaptrack_command(&raw_heaptrack, request.command.clone());
-        let command = if request.json {
-            command.capture_output()
-        } else {
-            command
-        };
+        let command =
+            build_heaptrack_command(&raw_heaptrack, request.command.clone()).capture_output();
         let output = self.runner.run(&command)?;
         // Snapshot cancellation at recorder return; this only permits artifact
         // finalization and does not classify the workload's exit status.
@@ -72,7 +72,9 @@ where
 
         let matching_parent_cancellation =
             matching_parent_cancellation(recorder_cancellation_signal, output.status_code);
-        if !output.succeeded_or_interrupted() && !matching_parent_cancellation {
+        let recorder_failed = !output.succeeded_or_interrupted() && !matching_parent_cancellation;
+        let raw_output = locate_heaptrack_output(&raw_heaptrack)?;
+        if recorder_failed && !is_non_empty_file(&raw_output) {
             let error = format!(
                 "heaptrack exited with {:?}: {}",
                 output.status_code,
@@ -82,7 +84,6 @@ where
             return Err(error.into());
         }
 
-        let raw_output = locate_heaptrack_output(&raw_heaptrack)?;
         let print_output = self
             .runner
             .run(&build_heaptrack_print_command(&raw_output))?;
@@ -107,7 +108,7 @@ where
             layout.summary_json(),
             format!("{}\n", serde_json::to_string_pretty(&heap_summary)?),
         )?;
-        std::fs::write(layout.tool_errors_log(), "")?;
+        write_tool_errors(&layout, output.status_code, &output.stderr, recorder_failed)?;
 
         let manifest = RunManifest {
             name: request.name.clone(),
@@ -131,7 +132,7 @@ where
                 artifacts.push(raw_output);
                 artifacts
             },
-            diagnostics: vec!["heaptrack executed".to_string()],
+            diagnostics: heaptrack_diagnostics(output.status_code, recorder_failed),
         };
         std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
 
@@ -144,6 +145,66 @@ where
             manifest,
         })
     }
+}
+
+fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {
+    request.ensure_command_target("heaptrack")?;
+    let unsupported = if request.frequency != DEFAULT_SAMPLE_FREQUENCY {
+        Some("--frequency")
+    } else if request.event != PerfEvent::Default {
+        Some("--event")
+    } else if request.call_graph != PerfCallGraph::Dwarf {
+        Some("--call-graph")
+    } else if request.symbols {
+        Some("--symbols")
+    } else if request.symbolizer != SymbolizerKind::RustAddr2line {
+        Some("--symbolizer")
+    } else if request.duration_secs != DEFAULT_PROFILE_DURATION_SECS {
+        Some("--duration-secs")
+    } else if request.offcpu_method.is_some() {
+        Some("--offcpu-method")
+    } else {
+        None
+    };
+    if let Some(control) = unsupported {
+        return Err(format!("heaptrack does not support overriding {control}").into());
+    }
+    Ok(())
+}
+
+fn write_tool_errors(
+    layout: &ArtifactLayout,
+    status_code: Option<i32>,
+    stderr: &[u8],
+    recorder_failed: bool,
+) -> std::io::Result<()> {
+    if recorder_failed {
+        std::fs::write(
+            layout.tool_errors_log(),
+            format!(
+                "heaptrack exited with {status_code:?}: {}\n",
+                String::from_utf8_lossy(stderr).trim_end_matches('\n')
+            ),
+        )
+    } else if !stderr.is_empty() {
+        std::fs::write(layout.tool_errors_log(), stderr)
+    } else {
+        std::fs::write(layout.tool_errors_log(), "")
+    }
+}
+
+fn heaptrack_diagnostics(status_code: Option<i32>, recorder_failed: bool) -> Vec<String> {
+    let mut diagnostics = vec!["heaptrack executed".to_string()];
+    if recorder_failed {
+        diagnostics.push(format!(
+            "heaptrack exited with {status_code:?}; raw heaptrack artifacts were preserved"
+        ));
+    }
+    diagnostics
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
 #[cfg(unix)]

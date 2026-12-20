@@ -458,13 +458,24 @@ fn parses_top_level_profiler_commands() {
 fn parses_plumbing_fold_and_summarize_commands() {
     let fold = Cli::parse_from(["hotlap", "plumbing", "fold", "perf.data"]);
     assert!(
-        matches!(fold.command, CliCommand::Plumbing { command: PlumbingCommand::Fold(command) } if command.input == std::path::Path::new("perf.data") && command.count_periods)
+        matches!(fold.command, CliCommand::Plumbing { command: PlumbingCommand::Fold(command) } if command.input == std::path::Path::new("perf.data") && command.count_periods && command.count_periods_enabled())
     );
 
     let weighted_fold =
         Cli::parse_from(["hotlap", "plumbing", "fold", "--count-periods", "perf.data"]);
     assert!(
-        matches!(weighted_fold.command, CliCommand::Plumbing { command: PlumbingCommand::Fold(command) } if command.input == std::path::Path::new("perf.data") && command.count_periods && command.symbols)
+        matches!(weighted_fold.command, CliCommand::Plumbing { command: PlumbingCommand::Fold(command) } if command.input == std::path::Path::new("perf.data") && command.count_periods && command.count_periods_enabled() && command.symbols)
+    );
+
+    let unweighted_fold = Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "fold",
+        "--no-count-periods",
+        "perf.data",
+    ]);
+    assert!(
+        matches!(unweighted_fold.command, CliCommand::Plumbing { command: PlumbingCommand::Fold(command) } if command.input == std::path::Path::new("perf.data") && !command.count_periods_enabled())
     );
 
     let symbolized_fold = Cli::parse_from(["hotlap", "plumbing", "fold", "perf.data"]);
@@ -606,6 +617,197 @@ fn parses_plumbing_parse_commands() {
     assert!(
         matches!(perfdata_analysis.command, CliCommand::Plumbing { command: PlumbingCommand::Parse { command: ParseCommand::Perf { command: ParsePerfCommand::Summary(command) } } } if command.json && command.limit == 20 && command.input == std::path::Path::new("perf.data"))
     );
+}
+
+#[test]
+fn fold_xctrace_pid_conflicts_with_count_period_flags() {
+    assert!(
+        Cli::try_parse_from(["hotlap", "plumbing", "fold", "--xctrace-pid", "42", "x.xml"]).is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hotlap",
+            "plumbing",
+            "fold",
+            "--xctrace-pid",
+            "42",
+            "--count-periods",
+            "x.xml",
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hotlap",
+            "plumbing",
+            "fold",
+            "--xctrace-pid",
+            "42",
+            "--no-count-periods",
+            "x.xml",
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn parse_flamegraph_analyze_args_match_execution_defaults() {
+    let search = Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "flamegraph",
+        "search",
+        "graph.svg",
+        "work",
+    ]);
+    let CliCommand::Plumbing {
+        command:
+            PlumbingCommand::Parse {
+                command:
+                    ParseCommand::Flamegraph {
+                        command: ParseFlamegraphCommand::Search(search),
+                    },
+            },
+    } = search.command
+    else {
+        panic!("expected search");
+    };
+    let args = search.analyze_args();
+    assert_eq!(args.limit, usize::MAX);
+    assert!(args.min_percent.abs() < f64::EPSILON);
+
+    let syscalls = Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "flamegraph",
+        "syscalls",
+        "graph.svg",
+    ]);
+    let CliCommand::Plumbing {
+        command:
+            PlumbingCommand::Parse {
+                command:
+                    ParseCommand::Flamegraph {
+                        command: ParseFlamegraphCommand::Syscalls(syscalls),
+                    },
+            },
+    } = syscalls.command
+    else {
+        panic!("expected syscalls");
+    };
+    let args = syscalls.analyze_args();
+    assert_eq!(args.limit, usize::MAX);
+    assert!(args.min_percent.abs() < f64::EPSILON);
+
+    let diff = Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "flamegraph",
+        "diff",
+        "--min-percent",
+        "0.25",
+        "before.svg",
+        "after.svg",
+    ]);
+    let CliCommand::Plumbing {
+        command:
+            PlumbingCommand::Parse {
+                command:
+                    ParseCommand::Flamegraph {
+                        command: ParseFlamegraphCommand::Diff(diff),
+                    },
+            },
+    } = diff.command
+    else {
+        panic!("expected diff");
+    };
+    let args = diff.analyze_args();
+    assert_eq!(args.limit, usize::MAX);
+    assert!((args.min_percent - 0.25).abs() < f64::EPSILON);
+}
+
+#[test]
+fn cli_command_requests_json_covers_all_json_commands() {
+    for args in [
+        vec!["hotlap", "cpu", "--json", "--", "true"],
+        vec!["hotlap", "analyze", "graph.svg", "--json"],
+        vec!["hotlap", "plumbing", "summarize", "--json", "run-dir"],
+        vec![
+            "hotlap",
+            "plumbing",
+            "parse",
+            "perf",
+            "summary",
+            "--json",
+            "perf.data",
+        ],
+        vec![
+            "hotlap",
+            "plumbing",
+            "parse",
+            "flamegraph",
+            "top",
+            "--json",
+            "graph.svg",
+        ],
+        vec![
+            "hotlap",
+            "plumbing",
+            "parse",
+            "flamegraph",
+            "search",
+            "--json",
+            "graph.svg",
+            "work",
+        ],
+        vec![
+            "hotlap",
+            "plumbing",
+            "parse",
+            "flamegraph",
+            "syscalls",
+            "--json",
+            "graph.svg",
+        ],
+        vec![
+            "hotlap",
+            "plumbing",
+            "parse",
+            "flamegraph",
+            "summary",
+            "--json",
+            "graph.svg",
+        ],
+        vec![
+            "hotlap",
+            "plumbing",
+            "parse",
+            "flamegraph",
+            "diff",
+            "--json",
+            "a.svg",
+            "b.svg",
+        ],
+    ] {
+        let cli = Cli::parse_from(&args);
+        assert!(cli.command.requests_json(), "expected json for {args:?}");
+    }
+
+    for args in [
+        vec!["hotlap", "cpu", "--", "true", "--json"],
+        vec!["hotlap", "analyze", "graph.svg"],
+        vec!["hotlap", "plumbing", "summarize", "run-dir"],
+        vec!["hotlap", "plumbing", "fold", "perf.data"],
+    ] {
+        let cli = Cli::parse_from(&args);
+        assert!(
+            !cli.command.requests_json(),
+            "expected non-json for {args:?}"
+        );
+    }
 }
 
 #[test]

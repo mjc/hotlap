@@ -11932,7 +11932,7 @@ mod tests {
     #[test]
     fn object_unwind_acceptance_keeps_user_mode_executable_frames_like_libdw_entry() {
         // Real period 4633851 sample from target/profiling-runs/octo-latest-fold/profile.raw.perf.data:
-        // perf script prints no frames for add_fold_stack in the Hotlap
+        // perf script prints no frames for add_fold_stack in the Hot Lap
         // executable because the full unwind path rejects that synthesized
         // stack before this acceptance step. tools/perf/util/unwind-libdw.c's
         // entry callback does not drop already-accepted executable frames.

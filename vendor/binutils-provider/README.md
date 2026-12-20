@@ -2,7 +2,7 @@
 
 `nix/binutils-provider.nix` packages `hotlap-addr2line` separately from GNU
 `addr2line`. It does not override `pkgs.binutils`, shadow the independent
-oracle, or change Hotlap's in-process Rust default.
+oracle, or change Hot Lap's in-process Rust default.
 
 Default symbolization remains in-process `rust-addr2line`. This helper is an
 optional GNU backend component, not a replacement default or an automatic
@@ -34,7 +34,7 @@ native platform flags and the source patch set remain unchanged.
 
 `licenses/` contains verbatim upstream COPYING files and extracted component
 copyright/license notices from the exact archive. These notices describe the
-GNU components, not a license choice for Hotlap or its newly authored files.
+GNU components, not a license choice for Hot Lap or its newly authored files.
 The project's license-policy decision remains separate.
 
 ## Bootstrap Contract
@@ -65,7 +65,7 @@ stdin address (`binutils/addr2line.c:287-430`). The real Unix runner keeps stdin
 open and exchanges one such framed response per address. A five-second deadline
 covers each response, not an entire batch or the helper's idle lifetime. The
 duration follows perf's default in `tools/perf/util/symbol.c:72`; perf's command
-backend applies it to read waits in `util/addr2line.c:335`, whereas Hotlap
+backend applies it to read waits in `util/addr2line.c:335`, whereas Hot Lap
 uses a total request/response budget. Neither is a real-time filesystem bound.
 Malformed replies, EOF, cancellation or timeout close/reap the owned session
 and report an error; no partial response, live reopen, or automatic restart is

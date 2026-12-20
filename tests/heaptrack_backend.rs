@@ -18,10 +18,10 @@ fn heaptrack_backend_writes_heap_summary_artifacts() {
         name: None,
         json: false,
         symbols: false,
-        symbolizer: SymbolizerKind::Addr2line,
+        symbolizer: SymbolizerKind::RustAddr2line,
         frequency: 997,
-        event: PerfEvent::CpuClock,
-        call_graph: PerfCallGraph::Fp,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
         pid: None,
         tids: Vec::new(),
         threads_of_pid: None,
@@ -32,6 +32,8 @@ fn heaptrack_backend_writes_heap_summary_artifacts() {
     let result = HeaptrackBackend::new(&runner)
         .profile(&request)
         .expect("heaptrack profile");
+
+    assert!(runner.first_heaptrack_capture_output());
 
     assert!(result.layout.raw_profile("heaptrack").is_file());
     assert_eq!(
@@ -86,10 +88,10 @@ fn heaptrack_backend_uses_suffixed_raw_output_when_heaptrack_creates_one() {
         name: None,
         json: false,
         symbols: false,
-        symbolizer: SymbolizerKind::Addr2line,
+        symbolizer: SymbolizerKind::RustAddr2line,
         frequency: 997,
-        event: PerfEvent::CpuClock,
-        call_graph: PerfCallGraph::Fp,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
         pid: None,
         tids: Vec::new(),
         threads_of_pid: None,
@@ -116,18 +118,20 @@ fn heaptrack_backend_uses_suffixed_raw_output_when_heaptrack_creates_one() {
 fn heaptrack_backend_preflights_heaptrack_print_before_launch() {
     let root = tempfile::tempdir().expect("tempdir");
     let out = root.path().join("heap");
+    std::fs::create_dir_all(&out).expect("out dir");
+    std::fs::write(out.join("run.json"), "previous run").expect("previous run.json");
     let runner = MissingHeaptrackPrintRunner::default();
     let request = ProfileRequest {
         kind: ProfileKind::Memory,
         command: vec!["target/release/app".to_string(), "--serve".to_string()],
-        out_dir: out,
+        out_dir: out.clone(),
         name: None,
         json: false,
         symbols: false,
-        symbolizer: SymbolizerKind::Addr2line,
+        symbolizer: SymbolizerKind::RustAddr2line,
         frequency: 997,
-        event: PerfEvent::CpuClock,
-        call_graph: PerfCallGraph::Fp,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
         pid: None,
         tids: Vec::new(),
         threads_of_pid: None,
@@ -142,6 +146,179 @@ fn heaptrack_backend_preflights_heaptrack_print_before_launch() {
     assert!(error.to_string().contains("heaptrack_print"));
     assert!(runner.programs().is_empty());
     assert!(!root.path().join("heap/profile.raw.heaptrack").exists());
+    assert_eq!(
+        std::fs::read_to_string(out.join("run.json")).expect("preserved run.json"),
+        "previous run"
+    );
+}
+
+#[test]
+fn heaptrack_backend_preserves_artifacts_and_exit_status_on_nonzero_with_raw_output() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let out = root.path().join("heap");
+    let runner = NonzeroHeaptrackRunner {
+        status_code: Some(5),
+        write_raw: true,
+        stderr: b"heaptrack warning\n".to_vec(),
+    };
+    let request = ProfileRequest {
+        kind: ProfileKind::Memory,
+        command: vec!["false".to_string()],
+        out_dir: out,
+        name: None,
+        json: false,
+        symbols: false,
+        symbolizer: SymbolizerKind::RustAddr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 3600,
+        offcpu_method: None,
+    };
+
+    let result = HeaptrackBackend::new(&runner)
+        .profile(&request)
+        .expect("preserve artifacts");
+    assert_eq!(result.manifest.exit_status, Some(5));
+    assert_eq!(result.completion.exit_code().unwrap(), 5);
+    assert!(result.layout.summary_json().is_file());
+    assert!(result.layout.run_json().is_file());
+    assert_eq!(
+        std::fs::read_to_string(result.layout.tool_errors_log()).expect("tool errors"),
+        "heaptrack exited with Some(5): heaptrack warning\n"
+    );
+}
+
+#[test]
+fn heaptrack_backend_fails_on_nonzero_without_raw_output() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let out = root.path().join("heap");
+    let runner = NonzeroHeaptrackRunner {
+        status_code: Some(2),
+        write_raw: false,
+        stderr: b"launch failed".to_vec(),
+    };
+    let request = ProfileRequest {
+        kind: ProfileKind::Memory,
+        command: vec!["missing".to_string()],
+        out_dir: out.clone(),
+        name: None,
+        json: false,
+        symbols: false,
+        symbolizer: SymbolizerKind::RustAddr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 3600,
+        offcpu_method: None,
+    };
+
+    let error = HeaptrackBackend::new(&runner)
+        .profile(&request)
+        .expect_err("missing raw output");
+    assert!(error.to_string().contains("heaptrack exited with Some(2)"));
+    assert_eq!(
+        std::fs::read_to_string(out.join("tool-errors.log")).expect("tool errors"),
+        "heaptrack exited with Some(2): launch failed\n"
+    );
+}
+
+#[test]
+fn heaptrack_backend_rejects_unsupported_controls_and_preserves_existing_artifacts() {
+    type ControlCase = (&'static str, fn(&mut ProfileRequest));
+    let runner = RecordingHeaptrackRunner::default();
+    let cases: [ControlCase; 7] = [
+        ("--frequency", |r| r.frequency = 99),
+        ("--event", |r| r.event = PerfEvent::Cycles),
+        ("--call-graph", |r| r.call_graph = PerfCallGraph::Fp),
+        ("--symbols", |r| r.symbols = true),
+        ("--symbolizer", |r| {
+            r.symbolizer = SymbolizerKind::Addr2line;
+        }),
+        ("--duration-secs", |r| r.duration_secs = 15),
+        ("--offcpu-method", |r| {
+            r.offcpu_method = Some(hotlap::backends::offcpu::OffcpuMethod::Bpftrace);
+        }),
+    ];
+    for (flag, mutate) in cases {
+        let root = tempfile::tempdir().expect("tempdir");
+        let out = root.path().join("heap");
+        std::fs::create_dir_all(&out).expect("out dir");
+        std::fs::write(out.join("run.json"), "previous run").expect("previous run.json");
+        let mut request = ProfileRequest {
+            kind: ProfileKind::Memory,
+            command: vec!["true".to_string()],
+            out_dir: out.clone(),
+            name: None,
+            json: false,
+            symbols: false,
+            symbolizer: SymbolizerKind::RustAddr2line,
+            frequency: 997,
+            event: PerfEvent::Default,
+            call_graph: PerfCallGraph::Dwarf,
+            pid: None,
+            tids: Vec::new(),
+            threads_of_pid: None,
+            duration_secs: 3600,
+            offcpu_method: None,
+        };
+        mutate(&mut request);
+        let error = HeaptrackBackend::new(&runner)
+            .profile(&request)
+            .expect_err("unsupported control");
+        assert!(error.to_string().contains(flag), "{flag}: {error}");
+        assert_eq!(
+            std::fs::read_to_string(out.join("run.json")).expect("preserved"),
+            "previous run"
+        );
+    }
+    assert!(runner.programs().is_empty());
+}
+
+struct NonzeroHeaptrackRunner {
+    status_code: Option<i32>,
+    write_raw: bool,
+    stderr: Vec<u8>,
+}
+
+impl CommandRunner for NonzeroHeaptrackRunner {
+    fn run(&self, command: &CommandSpec) -> std::io::Result<CommandOutput> {
+        match command.program.as_str() {
+            "heaptrack" if command.args == ["--version"] => Ok(CommandOutput {
+                status_code: Some(0),
+                stdout: b"heaptrack fake version\n".to_vec(),
+                stderr: Vec::new(),
+            }),
+            "heaptrack" => {
+                if self.write_raw {
+                    let output_prefix = command
+                        .args
+                        .windows(2)
+                        .find(|window| window[0] == "-o")
+                        .map(|window| window[1].as_str())
+                        .expect("heaptrack output prefix");
+                    std::fs::write(output_prefix, b"raw heaptrack bytes")?;
+                }
+                Ok(CommandOutput {
+                    status_code: self.status_code,
+                    stdout: Vec::new(),
+                    stderr: self.stderr.clone(),
+                })
+            }
+            "heaptrack_print" => Ok(CommandOutput {
+                status_code: Some(0),
+                stdout: b"total allocations: 7\npeak heap memory consumption: 64 bytes\n".to_vec(),
+                stderr: Vec::new(),
+            }),
+            program => panic!("unexpected command: {program}"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -157,6 +334,15 @@ impl RecordingHeaptrackRunner {
             .iter()
             .map(|command| command.program.clone())
             .collect()
+    }
+
+    fn first_heaptrack_capture_output(&self) -> bool {
+        self.commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|command| command.program == "heaptrack")
+            .is_some_and(|command| command.capture_output)
     }
 }
 

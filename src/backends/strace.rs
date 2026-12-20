@@ -3,6 +3,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::artifacts::ArtifactLayout;
 use crate::backends::{BackendResult, ProfileRequest, ProfileResult, ProfilerBackend};
+use crate::cli::{
+    DEFAULT_PROFILE_DURATION_SECS, DEFAULT_SAMPLE_FREQUENCY, PerfCallGraph, PerfEvent,
+    SymbolizerKind,
+};
 use crate::manifest::{BackendName, RunManifest};
 use crate::parsers::strace::{parse_strace_summary, render_strace_summary_text};
 use crate::process::CommandRunner;
@@ -61,19 +65,14 @@ where
     R: CommandRunner,
 {
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
-        request.ensure_command_target("strace")?;
+        validate_controls(request)?;
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
-        layout.prepare()?;
         let tool_versions = resolve_required_tools(self.runner, &[STRACE])?;
+        layout.prepare()?;
 
         let raw_strace = layout.raw_profile("strace");
-        let command = build_strace_command(&raw_strace, request.command.clone());
-        let command = if request.json {
-            command.capture_output()
-        } else {
-            command
-        };
+        let command = build_strace_command(&raw_strace, request.command.clone()).capture_output();
         let output = self.runner.run(&command)?;
         std::fs::write(layout.stdout_log(), &output.stdout)?;
         std::fs::write(layout.stderr_log(), &output.stderr)?;
@@ -82,7 +81,8 @@ where
             format!("{}\n", request.command.join(" ")),
         )?;
 
-        if !output.succeeded_or_interrupted() {
+        let recorder_failed = !output.succeeded_or_interrupted();
+        if recorder_failed && !is_non_empty_file(&raw_strace) {
             let error = format!(
                 "strace exited with {:?}: {}",
                 output.status_code,
@@ -95,7 +95,28 @@ where
         let raw_output = std::fs::read_to_string(&raw_strace)?;
         let summary = parse_strace_summary(&raw_output);
         write_syscalls(&layout, &summary)?;
-        std::fs::write(layout.tool_errors_log(), "")?;
+        if recorder_failed {
+            std::fs::write(
+                layout.tool_errors_log(),
+                format!(
+                    "strace exited with {:?}: {}\n",
+                    output.status_code,
+                    String::from_utf8_lossy(&output.stderr).trim_end_matches('\n')
+                ),
+            )?;
+        } else if !output.stderr.is_empty() {
+            std::fs::write(layout.tool_errors_log(), &output.stderr)?;
+        } else {
+            std::fs::write(layout.tool_errors_log(), "")?;
+        }
+
+        let mut diagnostics = vec!["strace executed".to_string()];
+        if recorder_failed {
+            diagnostics.push(format!(
+                "strace exited with {:?}; raw trace artifacts were preserved",
+                output.status_code
+            ));
+        }
 
         let manifest = RunManifest {
             name: request.name.clone(),
@@ -119,7 +140,7 @@ where
                 artifacts.push(raw_strace);
                 artifacts
             },
-            diagnostics: vec!["strace executed".to_string()],
+            diagnostics,
         };
         std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
 
@@ -132,6 +153,35 @@ where
             manifest,
         })
     }
+}
+
+fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {
+    request.ensure_command_target("strace")?;
+    let unsupported = if request.frequency != DEFAULT_SAMPLE_FREQUENCY {
+        Some("--frequency")
+    } else if request.event != PerfEvent::Default {
+        Some("--event")
+    } else if request.call_graph != PerfCallGraph::Dwarf {
+        Some("--call-graph")
+    } else if request.symbols {
+        Some("--symbols")
+    } else if request.symbolizer != SymbolizerKind::RustAddr2line {
+        Some("--symbolizer")
+    } else if request.duration_secs != DEFAULT_PROFILE_DURATION_SECS {
+        Some("--duration-secs")
+    } else if request.offcpu_method.is_some() {
+        Some("--offcpu-method")
+    } else {
+        None
+    };
+    if let Some(control) = unsupported {
+        return Err(format!("strace does not support overriding {control}").into());
+    }
+    Ok(())
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
 fn unix_ms_now() -> u128 {

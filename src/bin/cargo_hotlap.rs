@@ -26,12 +26,17 @@ fn main() {
 fn run() -> hotlap::backends::BackendResult<u8> {
     let mut stdout = CliWriter::stdout()?;
     let mut stderr = CliWriter::stderr()?;
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let json_arg = hotlap::raw_args_request_json(&raw_args);
     let cli = match hotlap::cargo_cli::CargoCli::try_parse_from(
-        hotlap::cargo_cli::normalize_cargo_args(std::env::args_os()),
+        hotlap::cargo_cli::normalize_cargo_args(raw_args),
     ) {
         Ok(cli) => cli,
         Err(error) => {
-            let output = hotlap::cli_parse_output(&error);
+            let mut output = hotlap::cli_parse_output(&error);
+            if error.use_stderr() && json_arg {
+                output.stdout = hotlap::json_error_envelope(&error);
+            }
             hotlap::write_cli_output(&output, &mut stdout, &mut stderr)?;
             stdout.flush()?;
             stderr.flush()?;
@@ -48,11 +53,8 @@ fn run() -> hotlap::backends::BackendResult<u8> {
         }
         Err(error) => {
             if json {
-                let _ = serde_json::to_writer(
-                    &mut stdout,
-                    &serde_json::json!({"status": "failed", "error": error.to_string()}),
-                );
-                let _ = stdout.write_all(b"\n");
+                let _ = stdout.write_all(hotlap::json_error_envelope(&error).as_bytes());
+                let _ = stdout.flush();
             }
             Err(error)
         }

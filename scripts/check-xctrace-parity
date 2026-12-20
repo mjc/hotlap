@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Record through Hotlap; independently export and query Apple's trace with XSLT.
+# Record through Hot Lap; independently export and query Apple's trace with XSLT.
 set -euo pipefail
 export LC_ALL=C
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -23,7 +23,7 @@ echo "native xctrace parity capture: $scratch" >&2
 cc -O2 -g -fno-omit-frame-pointer "$repo/scripts/oracle/xctrace-workload.c" -o "$scratch/workload"
 "$hotlap" cpu --json --out "$scratch/run" -- "$scratch/workload" "$scratch/workload.pid" > "$scratch/manifest.json"
 trace="$scratch/run/profile.raw.xctrace.trace"
-[ -d "$trace" ] || { echo 'Hotlap produced no native trace bundle' >&2; exit 1; }
+[ -d "$trace" ] || { echo 'Hot Lap produced no native trace bundle' >&2; exit 1; }
 pid=$(cat "$scratch/run/xctrace-target.pid")
 case "$pid" in ''|*[!0-9]*) echo 'invalid recorded target PID' >&2; exit 1 ;; esac
 [ "$pid" -gt 0 ] && [ "$pid" = "$(cat "$scratch/workload.pid")" ] || {
@@ -32,7 +32,7 @@ case "$pid" in ''|*[!0-9]*) echo 'invalid recorded target PID' >&2; exit 1 ;; es
 jq -e '.actual_backend == "macos_xctrace" and .platform == "macos" and
     .exit_status == 0 and .measurement.source == "xctrace" and
     .measurement.template == "CPU Profiler"' "$scratch/run/run.json" >/dev/null
-# Use a second Apple export, not Hotlap's XML or its XML parser.
+# Use a second Apple export, not Hot Lap's XML or its XML parser.
 xctrace export --input "$trace" --output "$scratch/native.xml" \
     --xpath '//table[@schema="cpu-profile" or @schema="time-profile"]'
 if ! xsltproc --nonet --stringparam target-pid "$pid" \

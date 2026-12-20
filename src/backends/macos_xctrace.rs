@@ -119,11 +119,8 @@ where
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
-        layout.prepare()?;
         validate_controls(request)?;
 
-        let trace_path = layout.raw_profile("xctrace.trace");
-        let target_pid_path = layout.root().join("xctrace-target.pid");
         let (template, xpath) = match request.kind {
             ProfileKind::Cpu => ("CPU Profiler", None),
             ProfileKind::Latency => ("System Trace", Some(r#"//table[@schema="syscall"]"#)),
@@ -137,6 +134,9 @@ where
             }
         };
         let tool_versions = resolve_required_tools(self.runner, &[XCTRACE])?;
+        layout.prepare()?;
+        let trace_path = layout.raw_profile("xctrace.trace");
+        let target_pid_path = layout.root().join("xctrace-target.pid");
         let record_command = target_command(request, &trace_path, template);
         let xml_path = layout.raw_profile("xctrace.xml");
         let export = match xpath {
@@ -394,7 +394,7 @@ fn summarize(
             std::fs::write(layout.summary_txt(), profile.text())?;
             std::fs::write(
                 layout.summary_json(),
-                serde_json::to_string_pretty(&profile)?,
+                format!("{}\n", serde_json::to_string_pretty(&profile)?),
             )?;
             Ok((XctraceWeightUnit::Nanoseconds, wrote_flamegraph))
         }
@@ -453,7 +453,7 @@ pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
         *samples += 1;
         // Native weights are integral. Older exports can contain fractional
         // weights, which Inferno cannot represent. Count samples in that case.
-        if let Ok(value) = raw.parse::<u64>() {
+        if let Some(value) = parse_integral_weight(raw) {
             total = total.checked_add(value).ok_or("xctrace weight overflow")?;
             *weight += value;
             location.weight = value;
@@ -485,6 +485,67 @@ pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
         folded,
         count_name,
     })
+}
+
+fn parse_integral_weight(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (mantissa, exp) = match raw.find(['e', 'E']) {
+        Some(idx) => {
+            let exp_str = &raw[idx + 1..];
+            if exp_str.is_empty() {
+                return None;
+            }
+            (&raw[..idx], Some(exp_str.parse::<i64>().ok()?))
+        }
+        None => (raw, None),
+    };
+    let (int_part, frac_part) = if let Some((int_part, frac_part)) = mantissa.split_once('.') {
+        if int_part.is_empty() || frac_part.is_empty() {
+            return None;
+        }
+        (int_part, frac_part)
+    } else {
+        if mantissa.is_empty() {
+            return None;
+        }
+        (mantissa, "")
+    };
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let Some(exp) = exp else {
+        if !frac_part.bytes().all(|b| b == b'0') {
+            return None;
+        }
+        return int_part.parse::<u64>().ok();
+    };
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let sig = trimmed.trim_end_matches('0');
+    let trailing_zeros = trimmed.len() - sig.len();
+    let frac_len = i128::try_from(frac_part.len()).ok()?;
+    let shift = i128::from(exp)
+        .checked_sub(frac_len)?
+        .checked_add(i128::try_from(trailing_zeros).ok()?)?;
+    // A non-zero significant digit shifted left by > 19 places always overflows u64.
+    if !(0..=19).contains(&shift) {
+        return None;
+    }
+    let mut value = sig.parse::<u64>().ok()?;
+    for _ in 0..shift {
+        value = value.checked_mul(10)?;
+    }
+    Some(value)
 }
 
 fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {
@@ -533,4 +594,92 @@ fn unix_ms_now() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fold_cpu, parse_integral_weight};
+
+    #[test]
+    fn parses_exact_integral_weights_without_lossy_float_rounding() {
+        assert_eq!(parse_integral_weight("0"), Some(0));
+        assert_eq!(parse_integral_weight("0.000"), Some(0));
+        assert_eq!(parse_integral_weight("0e50"), Some(0));
+        assert_eq!(parse_integral_weight("1000"), Some(1000));
+        assert_eq!(parse_integral_weight("1000.0"), Some(1000));
+        assert_eq!(parse_integral_weight("1000.000"), Some(1000));
+        assert_eq!(parse_integral_weight("2500.000"), Some(2500));
+        assert_eq!(parse_integral_weight("1e3"), Some(1000));
+        assert_eq!(parse_integral_weight("1.5e3"), Some(1500));
+        assert_eq!(parse_integral_weight("1.0e+3"), Some(1000));
+        assert_eq!(parse_integral_weight("1000e-2"), Some(10));
+        assert_eq!(
+            parse_integral_weight("18446744073709551615"),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            parse_integral_weight("18446744073709551615.000"),
+            Some(u64::MAX)
+        );
+        assert_eq!(
+            parse_integral_weight("18446744073709551615e0"),
+            Some(u64::MAX)
+        );
+
+        // Fractional, malformed, negative, or overflowing values must return None.
+        for raw in [
+            "1.5",
+            "1.5e0",
+            "1005e-2",
+            "18446744073709551616",
+            "18446744073709551616.0",
+            "1e20",
+            "1e9999999999999999999999999",
+            "-1",
+            "",
+            ".",
+            "1.",
+            ".0",
+            "1e",
+            "1e+",
+            "abc",
+        ] {
+            assert_eq!(parse_integral_weight(raw), None, "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn fold_cpu_preserves_weights_for_decimal_and_scientific_integers() {
+        let xml = r#"<table>
+            <row><process pid="42"/><symbol>app::a</symbol><weight>1000.0</weight></row>
+            <row><process pid="42"/><symbol>app::b</symbol><weight>2500.000</weight></row>
+            <row><process pid="42"/><symbol>app::c</symbol><weight>1e3</weight></row>
+            <row><process pid="42"/><symbol>app::d</symbol><weight>500</weight></row>
+        </table>"#;
+        let folded = fold_cpu(xml, 42).unwrap();
+        assert_eq!(folded.count_name, "nanoseconds");
+        assert_eq!(
+            folded.folded,
+            "app::a 1000\napp::b 2500\napp::c 1000\napp::d 500\n"
+        );
+    }
+
+    #[test]
+    fn fold_cpu_falls_back_to_sample_counts_for_mixed_fractional_or_overflowing_rows() {
+        let mixed = r#"<table>
+            <row><process pid="42"/><symbol>app::a</symbol><weight>1000.0</weight></row>
+            <row><process pid="42"/><symbol>app::b</symbol><weight>1.5</weight></row>
+        </table>"#;
+        let folded = fold_cpu(mixed, 42).unwrap();
+        assert_eq!(folded.count_name, "samples");
+        assert_eq!(folded.folded, "app::a 1\napp::b 1\n");
+
+        let overflow = r#"<table>
+            <row><process pid="42"/><symbol>app::a</symbol><weight>1000</weight></row>
+            <row><process pid="42"/><symbol>app::b</symbol><weight>1e20</weight></row>
+        </table>"#;
+        let folded = fold_cpu(overflow, 42).unwrap();
+        assert_eq!(folded.count_name, "samples");
+        assert_eq!(folded.folded, "app::a 1\napp::b 1\n");
+    }
 }

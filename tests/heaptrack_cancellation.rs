@@ -259,9 +259,9 @@ fn spawn_profile(root: &Path, mode: &str) -> Probe {
         ));
 
     let child =
-        ChildGuard::new(command.spawn().expect("start Hotlap")).track_recorder(heaptrack.clone());
+        ChildGuard::new(command.spawn().expect("start Hot Lap")).track_recorder(heaptrack.clone());
     let leader = ProcessIdentity::read(i32::try_from(child.child.as_ref().unwrap().id()).unwrap())
-        .expect("read Hotlap identity");
+        .expect("read Hot Lap identity");
     let mut probe = Probe {
         child: child.into_inner(),
         leader,
@@ -284,7 +284,7 @@ fn spawn_profile(root: &Path, mode: &str) -> Probe {
         probe.exit_code(),
         std::fs::read_to_string(root.join("stderr")).unwrap_or_default()
     );
-    let cli = ProcessIdentity::read(probe.leader.pid).expect("refreshed Hotlap identity");
+    let cli = ProcessIdentity::read(probe.leader.pid).expect("refreshed Hot Lap identity");
     assert_eq!(cli.start, probe.leader.start);
     assert_eq!(cli.group, probe.leader.group);
     let cli_args: Vec<_> = cli.command.split(|byte| *byte == 0).collect();
@@ -293,7 +293,7 @@ fn spawn_profile(root: &Path, mode: &str) -> Probe {
             .iter()
             .any(|arg| { *arg == env!("CARGO_BIN_EXE_hotlap").as_bytes() })
             && cli_args.iter().any(|arg| *arg == b"memory"),
-        "Hotlap command line was not ready at actor barrier: {}",
+        "Hot Lap command line was not ready at actor barrier: {}",
         String::from_utf8_lossy(&cli.command)
     );
     probe.leader = cli;
@@ -518,7 +518,7 @@ fn parent_sigint_with_graceful_actor_exit_130_finalizes_native_heaptrack_data() 
     let probe = spawn_profile(root.path(), "handled-sigint");
     assert!(
         probe.leader.signal(libc::SIGINT),
-        "verified Hotlap SIGINT; captured={:?}, current={:?}",
+        "verified Hot Lap SIGINT; captured={:?}, current={:?}",
         probe.leader,
         ProcessIdentity::read(probe.leader.pid)
     );
@@ -711,14 +711,14 @@ fn policy_request(out_dir: PathBuf, json: bool) -> ProfileRequest {
         name: None,
         json,
         symbols: false,
-        symbolizer: SymbolizerKind::Addr2line,
+        symbolizer: SymbolizerKind::RustAddr2line,
         frequency: 997,
-        event: PerfEvent::CpuClock,
-        call_graph: PerfCallGraph::Fp,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
         pid: None,
         tids: Vec::new(),
         threads_of_pid: None,
-        duration_secs: 1,
+        duration_secs: 3600,
         offcpu_method: None,
     }
 }
@@ -749,7 +749,13 @@ fn heaptrack_policy_permits_only_matching_parent_cancel_status_pairs() {
     for json in [false, true] {
         for (recorder_status, parent_signal, succeeds) in cases {
             let root = tempfile::tempdir().unwrap();
-            let runner = PolicyRunner::new(recorder_status, parent_signal);
+            let raw = if succeeds {
+                RawArtifact::Valid
+            } else {
+                RawArtifact::Missing
+            };
+            let runner =
+                PolicyRunner::new(recorder_status, parent_signal).with_artifact(raw, Some(0));
             let result = HeaptrackBackend::new(&runner)
                 .profile(&policy_request(root.path().join("profile"), json));
             assert_eq!(
@@ -861,7 +867,8 @@ fn heaptrack_policy_fails_when_print_cannot_spawn() {
 #[test]
 fn heaptrack_policy_snapshots_cancellation_before_finalization() {
     let root = tempfile::tempdir().unwrap();
-    let mut runner = PolicyRunner::new(Some(130), None);
+    let mut runner =
+        PolicyRunner::new(Some(130), None).with_artifact(RawArtifact::Missing, Some(0));
     runner.signal_after_snapshot = Some(libc::SIGINT);
     assert!(
         HeaptrackBackend::new(&runner)
@@ -951,11 +958,11 @@ fn actual_completed_workload_130_and_143_keep_typed_status_with_parent_cause() {
             out_dir: root.path().join("offcpu"),
             name: None,
             json: true,
-            symbols: false,
-            symbolizer: SymbolizerKind::Addr2line,
+            symbols: true,
+            symbolizer: SymbolizerKind::RustAddr2line,
             frequency: 997,
             event: PerfEvent::Default,
-            call_graph: PerfCallGraph::Fp,
+            call_graph: PerfCallGraph::Dwarf,
             pid: None,
             tids: Vec::new(),
             threads_of_pid: None,
