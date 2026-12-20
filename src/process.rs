@@ -646,6 +646,8 @@ impl OwnedProcess {
             if unsafe { consumed.si_pid() } == 0 {
                 return Ok(ChildState::Running);
             }
+            #[cfg(target_os = "macos")]
+            wait_until_stopped_threads_settled(self.child.id());
             // SAFETY: si_pid != 0 means waitid populated si_status.
             return Ok(ChildState::Stopped(unsafe { consumed.si_status() }));
         }
@@ -655,6 +657,120 @@ impl OwnedProcess {
     fn resume_leader(&self) {
         // SAFETY: The unreaped child pins its PID.
         unsafe { libc::kill(self.group, libc::SIGCONT) };
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_until_stopped_threads_settled(pid: u32) {
+    use std::time::{Duration, Instant};
+
+    // On XNU, stop() marks p_stat = SSTOP and wakes the waiting parent before
+    // task_suspend_internal() finishes suspending the child's threads. Sending
+    // SIGCONT during that window transitions p_stat back to SRUN while
+    // task_resume_internal() is still a no-op, leaving the task permanently
+    // suspended when stop() finishes. Wait until XNU reports no runnable or
+    // uninterruptible threads in the stopped child.
+    const PROC_PIDLISTTHREADS: libc::c_int = 6;
+    const SSTOP: u32 = 4;
+    const TH_STATE_RUNNING: i32 = 1;
+    const TH_STATE_UNINTERRUPTIBLE: i32 = 4;
+
+    let Ok(pid) = i32::try_from(pid) else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let mut tids = Vec::new();
+    loop {
+        let mut bsd = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let bsd_size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).unwrap_or(0);
+        // SAFETY: bsd is writable for bsd_size bytes and pid is an owned child.
+        let bsd_bytes = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                bsd.as_mut_ptr().cast(),
+                bsd_size,
+            )
+        };
+        if bsd_bytes < bsd_size {
+            return;
+        }
+        // SAFETY: proc_pidinfo wrote a full proc_bsdinfo struct.
+        let bsd = unsafe { bsd.assume_init() };
+        if bsd.pbi_status != SSTOP {
+            return;
+        }
+
+        let mut task = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+        let task_size = i32::try_from(std::mem::size_of::<libc::proc_taskinfo>()).unwrap_or(0);
+        // SAFETY: task is writable for task_size bytes and pid is an owned child.
+        let task_bytes = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                task.as_mut_ptr().cast(),
+                task_size,
+            )
+        };
+        if task_bytes < task_size {
+            return;
+        }
+        // SAFETY: proc_pidinfo wrote a full proc_taskinfo struct.
+        let task = unsafe { task.assume_init() };
+
+        let mut settled = task.pti_numrunning == 0;
+        if settled && task.pti_threadnum > 0 {
+            let thread_count = usize::try_from(task.pti_threadnum).unwrap_or(0);
+            tids.resize(thread_count.saturating_add(4), 0_u64);
+            let list_size =
+                i32::try_from(tids.len().saturating_mul(std::mem::size_of::<u64>())).unwrap_or(0);
+            // SAFETY: tids buffer is writable for list_size bytes.
+            let list_bytes = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    PROC_PIDLISTTHREADS,
+                    0,
+                    tids.as_mut_ptr().cast(),
+                    list_size,
+                )
+            };
+            if list_bytes > 0 {
+                let count = usize::try_from(list_bytes).unwrap_or(0) / std::mem::size_of::<u64>();
+                let thread_size =
+                    i32::try_from(std::mem::size_of::<libc::proc_threadinfo>()).unwrap_or(0);
+                for &tid in &tids[..count] {
+                    let mut info = std::mem::MaybeUninit::<libc::proc_threadinfo>::zeroed();
+                    // SAFETY: info is writable for thread_size bytes.
+                    let bytes = unsafe {
+                        libc::proc_pidinfo(
+                            pid,
+                            libc::PROC_PIDTHREADINFO,
+                            tid,
+                            info.as_mut_ptr().cast(),
+                            thread_size,
+                        )
+                    };
+                    if bytes >= thread_size {
+                        // SAFETY: proc_pidinfo wrote a full proc_threadinfo struct.
+                        let info = unsafe { info.assume_init() };
+                        if matches!(
+                            info.pth_run_state,
+                            TH_STATE_RUNNING | TH_STATE_UNINTERRUPTIBLE
+                        ) {
+                            settled = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if settled || Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_micros(100));
     }
 }
 
