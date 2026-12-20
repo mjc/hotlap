@@ -19,6 +19,13 @@ jobs:
           toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: taiki-e/install-action@nextest
+      - name: Install Linux oracle tools
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends elfutils
+      - name: Install Inferno CLI for benchmark comparison tests
+        run: cargo install --locked inferno --version 0.12.8
       - name: Check formatting
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --check
