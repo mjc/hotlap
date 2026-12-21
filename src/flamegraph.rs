@@ -5,7 +5,10 @@ use crate::process::{CommandRunner, CommandSpec};
 use crate::tools::{INFERNO_FLAMEGRAPH, ToolSpec};
 
 pub mod analysis;
+mod layout;
 pub mod render;
+mod style;
+mod viewer;
 
 pub const INFERNO_DEFAULT_TITLE: &str = "Flame Graph";
 
