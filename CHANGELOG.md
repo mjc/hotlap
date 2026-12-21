@@ -6,7 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For changes specific to the companion Tokio instrumentation crate, see [crates/hotlap-tokio/CHANGELOG.md](https://github.com/mjc/hotlap/blob/main/crates/hotlap-tokio/CHANGELOG.md).
 
-## [0.2.0] - Unreleased
+## [0.2.1] - Unreleased
+
+### Changed
+
+- **Redesigned single- and multi-lane SVG flamegraphs**:
+  - Split styling/themes, geometry/label layout, and viewer scripts into `src/flamegraph/{style,layout,viewer}.rs` wired into `src/flamegraph/render.rs`, with light and dark theme CSS (`prefers-color-scheme: dark` plus `.dark`/`.light` overrides and a sun/moon toggle), 24px rounded rows (`22.5` height, up to `3px` radius and `1.3px` gap), deterministic warm/cool palettes with adjacent-sibling collision avoidance, vertical dashed gridlines, and axis ticks.
+  - Matched the two-row chrome: `Hot Lap | Flame graph` brand bar, 26px heading and subtitle, wide `Search frames` box with magnifier icon and `/` keycap, inline frame/lane count, always-visible dimmed `Reset zoom` control, 53px status card pre-populated with the dominant frame and `<tspan>`-spaced `Inclusive`/`Self` counts, and keyboard shortcut keycaps (`←`, `→`, `Enter`, `Esc`). Multi-lane SVGs add accent lane icons, 2px dividers, independent `Reset lane` buttons, and per-lane status cards.
+  - Computed exact exclusive (`self`) weights before `min_width` display pruning (`data-self` and `aria-label`), truncated labels with a single ellipsis (`…`) while preserving `task <id>` suffixes when tight, and kept `fg:x`/`fg:w`/`total_samples` contracts, differential colors, inverted layout, and placeholder markers intact.
+  - Updated macOS `xctrace` captures to emit descriptive flamegraph titles (for example, `CPU profile · du`, `Off-CPU time · ...`, `OS worker threads · ...`).
+
+### Added
+
+- **Companion `flamegraph.html` wrapper**: Emitted a sibling `flamegraph.html` wrapper embedding the SVG via `<object type="image/svg+xml">` with matching light/dark background, percent-encoded href, and XML-escaped title, tracked in `ArtifactLayout::prepare` and `macos_xctrace` artifact output.
+
+### Fixed
+
+- **Flamegraph viewer zooming and cross-browser safety**: Renamed global `frames` to `frameNodes` to avoid shadowing `window.frames`, added an `initialized` guard with `DOMContentLoaded`/`readyState` fallback and a `getAttributeNS` fallback for `fg:x`/`fg:w`, preserved the search button chrome during updates, and created `<text>` labels dynamically when zooming expands previously unlabeled narrow bars.
+
+## [0.2.0] - 2026-12-21
 
 ### Breaking & Behavior Changes
 
@@ -58,5 +76,6 @@ Initial release ([`v0.1.0`](https://github.com/mjc/hotlap/releases/tag/v0.1.0)):
 - `hotlap` and `cargo-hotlap` executables for native Linux (`perf`, `heaptrack`, `strace`, `perf sched`/`bpftrace`) and macOS (`xctrace`, `leaks`/`malloc_history`) CPU, memory, syscall, off-CPU, and OS-thread async profiling.
 - Direct single-threaded Linux `perf.data` folding and DWARF inline symbolization (`rust-addr2line` default, optional `hotlap-addr2line` helper), built-in flamegraph SVG rendering, and `hotlap analyze` / `hotlap plumbing` offline workflows.
 
-[0.2.0]: https://github.com/mjc/hotlap/compare/v0.1.0...HEAD
+[0.2.1]: https://github.com/mjc/hotlap/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/mjc/hotlap/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/mjc/hotlap/releases/tag/v0.1.0
