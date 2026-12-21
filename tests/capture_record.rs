@@ -389,7 +389,7 @@ fn disjoint_series_fixture() -> CaptureRecord {
             status,
             observed_records: total_value,
             dropped_records,
-            unresolved_frames: Some(0),
+            unresolved_frames: (status != CoverageStatus::Unavailable).then_some(0),
             total_value,
             notes: Vec::new(),
         },
@@ -974,4 +974,481 @@ fn validation_rejects_bad_schema_duplicates_inverted_windows_and_unavailable_dat
         fake_unavail.validate(),
         Err(CaptureValidationError::UnavailableSeriesHasData { .. })
     ));
+
+    let mut fake_unavail_obs = native_plus_jfr_capture();
+    fake_unavail_obs.series[2].coverage.observed_records = Some(0);
+    assert!(matches!(
+        fake_unavail_obs.validate(),
+        Err(CaptureValidationError::UnavailableSeriesHasData { .. })
+    ));
+
+    let mut fake_unavail_drop = native_plus_jfr_capture();
+    fake_unavail_drop.series[2].coverage.dropped_records = Some(0);
+    assert!(matches!(
+        fake_unavail_drop.validate(),
+        Err(CaptureValidationError::UnavailableSeriesHasData { .. })
+    ));
+
+    let mut fake_unavail_unres = native_plus_jfr_capture();
+    fake_unavail_unres.series[2].coverage.unresolved_frames = Some(0);
+    assert!(matches!(
+        fake_unavail_unres.validate(),
+        Err(CaptureValidationError::UnavailableSeriesHasData { .. })
+    ));
+
+    let mut fake_unavail_records = native_plus_jfr_capture();
+    fake_unavail_records.series[2]
+        .observations
+        .push(SeriesObservation {
+            value: 1,
+            window: None,
+            process: None,
+            execution_unit: None,
+            stack: vec!["f".to_owned()],
+            raw_ref: None,
+            uncertainty: None,
+        });
+    assert!(matches!(
+        fake_unavail_records.validate(),
+        Err(CaptureValidationError::UnavailableSeriesHasData { .. })
+    ));
+
+    let mut bad_capture_window = native_plus_jfr_capture();
+    bad_capture_window.started_at_unix_ms = 2_000;
+    bad_capture_window.ended_at_unix_ms = Some(1_000);
+    assert!(matches!(
+        bad_capture_window.validate(),
+        Err(CaptureValidationError::InvalidCaptureWindow)
+    ));
+}
+
+#[test]
+fn legacy_xctrace_maps_profile_kind_and_template_without_mislabelling_cpu() {
+    let cases = [
+        (
+            ProfileKind::Cpu,
+            "CPU Profiler",
+            XctraceWeightUnit::Cycles,
+            MeasurementQuantity::CpuCycles,
+            MeasurementUnit::Cycles,
+            "sampled",
+        ),
+        (
+            ProfileKind::Cpu,
+            "Time Profiler",
+            XctraceWeightUnit::Nanoseconds,
+            MeasurementQuantity::CpuTime,
+            MeasurementUnit::Nanoseconds,
+            "sampled",
+        ),
+        (
+            ProfileKind::Latency,
+            "System Trace",
+            XctraceWeightUnit::Nanoseconds,
+            MeasurementQuantity::SyscallTime,
+            MeasurementUnit::Nanoseconds,
+            "exact",
+        ),
+        (
+            ProfileKind::Offcpu,
+            "System Trace",
+            XctraceWeightUnit::Nanoseconds,
+            MeasurementQuantity::OffCpuWait,
+            MeasurementUnit::Nanoseconds,
+            "exact",
+        ),
+        (
+            ProfileKind::Async,
+            "System Trace",
+            XctraceWeightUnit::Nanoseconds,
+            MeasurementQuantity::OffCpuWait,
+            MeasurementUnit::Nanoseconds,
+            "exact",
+        ),
+        (
+            ProfileKind::Latency,
+            "System Trace",
+            XctraceWeightUnit::Cycles,
+            MeasurementQuantity::Unknown,
+            MeasurementUnit::Cycles,
+            "exact",
+        ),
+        (
+            ProfileKind::Cpu,
+            "System Trace",
+            XctraceWeightUnit::Nanoseconds,
+            MeasurementQuantity::Unknown,
+            MeasurementUnit::Nanoseconds,
+            "unknown",
+        ),
+        (
+            ProfileKind::Memory,
+            "System Trace",
+            XctraceWeightUnit::Nanoseconds,
+            MeasurementQuantity::Unknown,
+            MeasurementUnit::Nanoseconds,
+            "unknown",
+        ),
+    ];
+
+    for (kind, template, weight_unit, expected_qty, expected_unit, expected_method) in cases {
+        let manifest = RunManifest {
+            profile_kind: kind,
+            requested_backend: BackendName::MacosXctrace,
+            actual_backend: BackendName::MacosXctrace,
+            platform: "macos".to_owned(),
+            measurement: Some(NativeMeasurement::Xctrace {
+                template: template.to_owned(),
+                weight_unit,
+            }),
+            ..legacy_perf_manifest()
+        };
+        let cap = CaptureRecord::from_legacy_manifest(&manifest);
+        cap.validate().expect("valid legacy xctrace capture");
+        let s = &cap.series[0];
+        assert_eq!(
+            s.quantity, expected_qty,
+            "kind={kind:?} template={template}"
+        );
+        assert_eq!(s.unit, expected_unit, "kind={kind:?} template={template}");
+        assert_eq!(
+            s.method.kind_str(),
+            expected_method,
+            "kind={kind:?} template={template}"
+        );
+        if kind == ProfileKind::Async && template == "System Trace" {
+            assert!(
+                s.stack
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("OS worker-thread scheduling"))
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_async_empty_and_conflicting_scopes_produce_valid_captures() {
+    let dual = Some(DualCompletion {
+        tasks: ProfileCompletion {
+            recorder_status: Some(0),
+            workload: WorkloadOutcome::Unobserved,
+            cancellation_signal: None,
+        },
+        os_threads: ProfileCompletion {
+            recorder_status: Some(0),
+            workload: WorkloadOutcome::Completed(0),
+            cancellation_signal: None,
+        },
+        exit_code: 0,
+    });
+
+    let blank_scope = RunManifest {
+        profile_kind: ProfileKind::Async,
+        requested_backend: BackendName::TokioConsole,
+        actual_backend: BackendName::TokioConsole,
+        record_target: "command_dual".to_owned(),
+        measurement: Some(NativeMeasurement::AsyncRuntime {
+            runtime: "tokio".to_owned(),
+            collector: "console_subscriber".to_owned(),
+            scope: "   ".to_owned(),
+            unit: "nanoseconds".to_owned(),
+            method: "grpc_watch_updates".to_owned(),
+            dual_completion: dual,
+        }),
+        ..legacy_perf_manifest()
+    };
+    let blank_cap = CaptureRecord::from_legacy_manifest(&blank_scope);
+    blank_cap
+        .validate()
+        .expect("blank async scope must validate");
+    assert_eq!(blank_cap.series.len(), 2);
+    assert_eq!(blank_cap.series[0].id, "tasks");
+    assert_eq!(blank_cap.series[0].source.scope, None);
+    assert_eq!(blank_cap.series[1].id, "os_threads");
+
+    let conflicting_scope = RunManifest {
+        profile_kind: ProfileKind::Async,
+        requested_backend: BackendName::TokioConsole,
+        actual_backend: BackendName::TokioConsole,
+        record_target: "command_dual".to_owned(),
+        measurement: Some(NativeMeasurement::AsyncRuntime {
+            runtime: "tokio".to_owned(),
+            collector: "console_subscriber".to_owned(),
+            scope: "os_threads".to_owned(),
+            unit: "nanoseconds".to_owned(),
+            method: "grpc_watch_updates".to_owned(),
+            dual_completion: dual,
+        }),
+        ..legacy_perf_manifest()
+    };
+    let conflict_cap = CaptureRecord::from_legacy_manifest(&conflicting_scope);
+    conflict_cap
+        .validate()
+        .expect("conflicting async scope must validate");
+    assert_eq!(conflict_cap.series.len(), 2);
+    assert_eq!(conflict_cap.series[0].id, "os_threads");
+    assert_eq!(conflict_cap.series[1].id, "os_threads_companion");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn safe_sum_rejects_retained_bytes_event_runtime_method_clock_invalid_capture_and_dropped_overflow()
+{
+    let base = || {
+        let mut cap = disjoint_series_fixture();
+        cap.series.truncate(2);
+        cap.series[0].window.start_ns = Some(0);
+        cap.series[0].window.end_ns = Some(500);
+        cap.series[1].window.start_ns = Some(500);
+        cap.series[1].window.end_ns = Some(1000);
+        cap.series[0].execution_unit = ExecutionUnit::ProcessWide;
+        cap.series[1].execution_unit = ExecutionUnit::ProcessWide;
+        cap
+    };
+
+    // RetainedBytes is non-additive across windows and threads of the same process.
+    let mut retained_windows = base();
+    retained_windows.series[0].quantity = MeasurementQuantity::RetainedBytes;
+    retained_windows.series[1].quantity = MeasurementQuantity::RetainedBytes;
+    retained_windows.series[0].unit = MeasurementUnit::Bytes;
+    retained_windows.series[1].unit = MeasurementUnit::Bytes;
+    assert_eq!(
+        retained_windows
+            .try_sum_series(&["tid_1"])
+            .expect("single retained series allowed")
+            .total,
+        400
+    );
+    assert!(matches!(
+        retained_windows.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::NonAdditiveQuantity {
+            quantity: MeasurementQuantity::RetainedBytes,
+            ..
+        })
+    ));
+
+    let mut retained_threads = retained_windows.clone();
+    retained_threads.series[0].execution_unit = ExecutionUnit::OsThread {
+        tid: Some(1),
+        name: None,
+    };
+    retained_threads.series[1].execution_unit = ExecutionUnit::OsThread {
+        tid: Some(2),
+        name: None,
+    };
+    assert!(matches!(
+        retained_threads.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::NonAdditiveQuantity {
+            quantity: MeasurementQuantity::RetainedBytes,
+            ..
+        })
+    ));
+
+    // Distinct processes can sum RetainedBytes.
+    retained_windows.series[1].process.lifetime_id = Some("proc-2".to_owned());
+    assert_eq!(
+        retained_windows
+            .try_sum_series(&["tid_1", "tid_2"])
+            .expect("distinct processes retained sum")
+            .total,
+        750
+    );
+
+    // Source event and runtime mismatches.
+    let mut diff_event = base();
+    diff_event.series[0].source.event = Some("cpu-clock".to_owned());
+    diff_event.series[1].source.event = Some("task-clock".to_owned());
+    assert!(matches!(
+        diff_event.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::IncompatibleEvent { .. })
+    ));
+
+    let mut diff_runtime = base();
+    diff_runtime.series[0].source.runtime = Some("jvm".to_owned());
+    diff_runtime.series[1].source.runtime = Some("cpython".to_owned());
+    assert!(matches!(
+        diff_runtime.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::IncompatibleRuntime { .. })
+    ));
+
+    // Sampled and exact method parameter mismatches.
+    let mut diff_freq = base();
+    diff_freq.series[1].method = CollectionMethod::Sampled {
+        mechanism: "perf_event".to_owned(),
+        frequency_hz: Some(100),
+        interval_ns: None,
+    };
+    assert!(matches!(
+        diff_freq.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::IncompatibleMethodParameters { .. })
+    ));
+
+    let mut diff_mech = base();
+    diff_mech.series[0].method = CollectionMethod::Exact {
+        mechanism: "tracepoint_a".to_owned(),
+    };
+    diff_mech.series[1].method = CollectionMethod::Exact {
+        mechanism: "tracepoint_b".to_owned(),
+    };
+    assert!(matches!(
+        diff_mech.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::IncompatibleMethodParameters { .. })
+    ));
+
+    // Non-comparable clocks cannot prove window disjointness.
+    for clock in [
+        ClockDomain::WallUnixMs,
+        ClockDomain::Monotonic { source: None },
+        ClockDomain::Monotonic {
+            source: Some("  ".to_owned()),
+        },
+        ClockDomain::DeviceTicks {
+            source: Some("cntvct".to_owned()),
+        },
+    ] {
+        let mut cap = base();
+        cap.series[0].clock = clock.clone();
+        cap.series[1].clock = clock;
+        assert!(matches!(
+            cap.try_sum_series(&["tid_1", "tid_2"]),
+            Err(SumRejection::OverlappingOrAmbiguousPopulation { .. })
+        ));
+    }
+
+    // Record validation runs before summing.
+    let mut dup_cap = base();
+    let dup_id = dup_cap.series[0].id.clone();
+    dup_cap.series[1].id = dup_id;
+    assert!(matches!(
+        dup_cap.try_sum_series(&["tid_1"]),
+        Err(SumRejection::InvalidCapture(
+            CaptureValidationError::DuplicateSeriesId { .. }
+        ))
+    ));
+
+    let mut inv_win = base();
+    inv_win.series[0].window.start_ns = Some(999);
+    inv_win.series[0].window.end_ns = Some(1);
+    assert!(matches!(
+        inv_win.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::InvalidCapture(
+            CaptureValidationError::InvalidWindow { .. }
+        ))
+    ));
+
+    // Dropped-record overflow is explicit rather than silently becoming None.
+    let mut drop_overflow = base();
+    drop_overflow.series[0].coverage.dropped_records = Some(u64::MAX);
+    drop_overflow.series[1].coverage.dropped_records = Some(1);
+    assert!(matches!(
+        drop_overflow.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::DroppedRecordsOverflow { .. })
+    ));
+}
+
+#[test]
+fn summarize_preserves_unknown_denominator_for_partial_or_unknown_and_rejects_overflow() {
+    let mut cap = native_plus_jfr_capture();
+    // Series 0 is Partial with observations; clearing total_value must NOT fabricate a complete denominator.
+    cap.series[0].coverage.status = CoverageStatus::Partial;
+    cap.series[0].coverage.total_value = None;
+    let summary = cap.summarize().expect("summarize partial without total");
+    assert_eq!(summary.series[0].denominator, None);
+    assert!(summary.series[0].shares.is_empty());
+
+    // Unknown with observations also must NOT fabricate a denominator.
+    cap.series[0].coverage.status = CoverageStatus::Unknown;
+    let summary_unknown = cap.summarize().expect("summarize unknown without total");
+    assert_eq!(summary_unknown.series[0].denominator, None);
+    assert!(summary_unknown.series[0].shares.is_empty());
+
+    // Complete without total_value may derive the denominator from complete observations.
+    cap.series[0].coverage.status = CoverageStatus::Complete;
+    let summary_complete = cap.summarize().expect("summarize complete without total");
+    assert_eq!(summary_complete.series[0].denominator, Some(231_000_000));
+
+    // Frame aggregation overflow returns Err instead of saturating.
+    let mut frame_overflow = native_plus_jfr_capture();
+    frame_overflow.series[1].observations[0].value = u64::MAX;
+    frame_overflow.series[1].observations[1].value = 1;
+    let frame_name = frame_overflow.series[1].observations[0].stack.clone();
+    frame_overflow.series[1].observations[1].stack = frame_name;
+    assert!(matches!(
+        frame_overflow.summarize(),
+        Err(CaptureValidationError::ArithmeticOverflow { .. })
+    ));
+
+    // Denominator fallback overflow returns Err instead of saturating.
+    let mut denom_overflow = native_plus_jfr_capture();
+    denom_overflow.series[1].coverage.status = CoverageStatus::Complete;
+    denom_overflow.series[1].coverage.total_value = None;
+    denom_overflow.series[1].observations[0].value = u64::MAX;
+    denom_overflow.series[1].observations[1].value = 1;
+    assert!(matches!(
+        denom_overflow.summarize(),
+        Err(CaptureValidationError::ArithmeticOverflow { .. })
+    ));
+}
+
+#[test]
+fn summarize_prefers_capture_json_when_only_one_legacy_summary_exists() {
+    let capture = native_plus_jfr_capture();
+    let cap_json = capture.to_json_pretty().expect("serialize capture");
+    let expected_summary = capture.summarize().expect("expected summary");
+    let expected_text = render_capture_summary_text(&expected_summary);
+
+    // Case 1: capture.json + summary.txt (no summary.json).
+    let dir_txt = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir_txt.path().join("capture.json"), &cap_json).expect("write capture.json");
+    std::fs::write(dir_txt.path().join("summary.txt"), "stale legacy text\n")
+        .expect("write summary.txt");
+
+    let text_out = hotlap::run_parsed_cli(Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        dir_txt.path().to_str().unwrap(),
+    ]))
+    .expect("summarize text");
+    let json_out = hotlap::run_parsed_cli(Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        "--json",
+        dir_txt.path().to_str().unwrap(),
+    ]))
+    .expect("summarize json");
+    assert_eq!(text_out.stdout, expected_text);
+    assert_eq!(
+        serde_json::from_str::<CaptureSummary>(&json_out.stdout).expect("parse capture summary"),
+        expected_summary
+    );
+
+    // Case 2: capture.json + summary.json (no summary.txt).
+    let dir_json = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir_json.path().join("capture.json"), &cap_json).expect("write capture.json");
+    std::fs::write(dir_json.path().join("summary.json"), "{\"legacy\":true}\n")
+        .expect("write summary.json");
+
+    let text_out = hotlap::run_parsed_cli(Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        dir_json.path().to_str().unwrap(),
+    ]))
+    .expect("summarize text");
+    let json_out = hotlap::run_parsed_cli(Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        "--json",
+        dir_json.path().to_str().unwrap(),
+    ]))
+    .expect("summarize json");
+    assert_eq!(text_out.stdout, expected_text);
+    assert_eq!(
+        serde_json::from_str::<CaptureSummary>(&json_out.stdout).expect("parse capture summary"),
+        expected_summary
+    );
 }

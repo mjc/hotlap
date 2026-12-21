@@ -1791,6 +1791,30 @@ fn summarize_artifact_dir(path: &std::path::Path, json: bool) -> backends::Backe
         );
     }
     let layout = ArtifactLayout::new(path.to_path_buf());
+    let has_legacy_json = layout.summary_json().is_file();
+    let has_legacy_txt = layout.summary_txt().is_file();
+    let has_capture = layout.capture_json().is_file();
+
+    // Keep text and JSON bound to the same source: only prefer legacy summaries
+    // when both formats exist together, otherwise prefer capture.json when present.
+    if has_legacy_json && has_legacy_txt {
+        let summary_path = if json {
+            layout.summary_json()
+        } else {
+            layout.summary_txt()
+        };
+        return Ok(std::fs::read_to_string(summary_path)?);
+    }
+    if has_capture {
+        let capture_json = std::fs::read_to_string(layout.capture_json())?;
+        let record = capture::CaptureRecord::from_json_str(&capture_json)?;
+        let summary = record.summarize()?;
+        return if json {
+            Ok(format!("{}\n", serde_json::to_string_pretty(&summary)?))
+        } else {
+            Ok(capture::render_capture_summary_text(&summary))
+        };
+    }
     let summary_path = if json {
         layout.summary_json()
     } else {
@@ -1799,21 +1823,7 @@ fn summarize_artifact_dir(path: &std::path::Path, json: bool) -> backends::Backe
     match std::fs::read_to_string(&summary_path) {
         Ok(summary) => Ok(summary),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::read_to_string(layout.capture_json()) {
-                Ok(capture_json) => {
-                    let record = capture::CaptureRecord::from_json_str(&capture_json)?;
-                    let summary = record.summarize();
-                    if json {
-                        Ok(format!("{}\n", serde_json::to_string_pretty(&summary)?))
-                    } else {
-                        Ok(capture::render_capture_summary_text(&summary))
-                    }
-                }
-                Err(cap_err) if cap_err.kind() == std::io::ErrorKind::NotFound => {
-                    summarize_folded_artifact(&layout, json)
-                }
-                Err(cap_err) => Err(cap_err.into()),
-            }
+            summarize_folded_artifact(&layout, json)
         }
         Err(error) => Err(error.into()),
     }

@@ -223,6 +223,12 @@ pub enum ClockDomain {
     Unknown,
 }
 
+impl ClockDomain {
+    fn is_comparable_monotonic(&self) -> bool {
+        matches!(self, Self::Monotonic { source: Some(source) } if !source.trim().is_empty())
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProcessLifetime {
     /// Stable process identity across spawn/exec/PID reuse when known.
@@ -428,13 +434,32 @@ pub struct SeriesObservation {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CaptureValidationError {
-    UnsupportedSchemaVersion { found: u32, expected: u32 },
+    UnsupportedSchemaVersion {
+        found: u32,
+        expected: u32,
+    },
+    InvalidCaptureWindow,
     EmptySeriesId,
-    DuplicateSeriesId { id: String },
-    InvalidWindow { series_id: String },
-    InvalidProcessLifetime { series_id: String },
-    InvalidUncertainty { series_id: String, detail: String },
-    UnavailableSeriesHasData { series_id: String },
+    DuplicateSeriesId {
+        id: String,
+    },
+    InvalidWindow {
+        series_id: String,
+    },
+    InvalidProcessLifetime {
+        series_id: String,
+    },
+    InvalidUncertainty {
+        series_id: String,
+        detail: String,
+    },
+    UnavailableSeriesHasData {
+        series_id: String,
+    },
+    ArithmeticOverflow {
+        series_id: String,
+        detail: &'static str,
+    },
     Json(String),
 }
 
@@ -446,6 +471,9 @@ impl fmt::Display for CaptureValidationError {
                     f,
                     "unsupported capture schema_version {found} (expected {expected})"
                 )
+            }
+            Self::InvalidCaptureWindow => {
+                f.write_str("capture has an inverted start/end unix timestamp window")
             }
             Self::EmptySeriesId => f.write_str("measurement series id must not be empty"),
             Self::DuplicateSeriesId { id } => write!(f, "duplicate measurement series id '{id}'"),
@@ -460,8 +488,11 @@ impl fmt::Display for CaptureValidationError {
             }
             Self::UnavailableSeriesHasData { series_id } => write!(
                 f,
-                "series '{series_id}' is marked unavailable but carries observed records or a total value"
+                "series '{series_id}' is marked unavailable but carries observed/loss/total data"
             ),
+            Self::ArithmeticOverflow { series_id, detail } => {
+                write!(f, "series '{series_id}' overflowed u64: {detail}")
+            }
             Self::Json(message) => write!(f, "invalid capture JSON: {message}"),
         }
     }
@@ -486,6 +517,7 @@ pub struct SeriesSum {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SumRejection {
+    InvalidCapture(CaptureValidationError),
     EmptySelection,
     UnknownSeriesId {
         id: String,
@@ -501,6 +533,11 @@ pub enum SumRejection {
     },
     UnknownMethod {
         id: String,
+    },
+    NonAdditiveQuantity {
+        first_id: String,
+        second_id: String,
+        quantity: MeasurementQuantity,
     },
     IncompatibleQuantity {
         first_id: String,
@@ -520,6 +557,11 @@ pub enum SumRejection {
         first: &'static str,
         second: &'static str,
     },
+    IncompatibleMethodParameters {
+        first_id: String,
+        second_id: String,
+        detail: String,
+    },
     IncompatibleCollector {
         first_id: String,
         second_id: String,
@@ -527,6 +569,18 @@ pub enum SumRejection {
         second: String,
     },
     IncompatibleScope {
+        first_id: String,
+        second_id: String,
+        first: Option<String>,
+        second: Option<String>,
+    },
+    IncompatibleEvent {
+        first_id: String,
+        second_id: String,
+        first: Option<String>,
+        second: Option<String>,
+    },
+    IncompatibleRuntime {
         first_id: String,
         second_id: String,
         first: Option<String>,
@@ -549,11 +603,17 @@ pub enum SumRejection {
         first_id: String,
         second_id: String,
     },
+    DroppedRecordsOverflow {
+        first_id: String,
+        second_id: String,
+    },
 }
 
 impl fmt::Display for SumRejection {
+    #[allow(clippy::too_many_lines)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidCapture(error) => write!(f, "invalid capture record: {error}"),
             Self::EmptySelection => f.write_str("cannot sum an empty selection of series"),
             Self::UnknownSeriesId { id } => write!(f, "unknown measurement series '{id}'"),
             Self::DuplicateSeriesId { id } => {
@@ -571,6 +631,15 @@ impl fmt::Display for SumRejection {
                     "series '{id}' has unknown collection method and cannot be summed"
                 )
             }
+            Self::NonAdditiveQuantity {
+                first_id,
+                second_id,
+                quantity,
+            } => write!(
+                f,
+                "cannot sum non-additive quantity '{}' across '{first_id}' and '{second_id}'",
+                quantity.as_str()
+            ),
             Self::IncompatibleQuantity {
                 first_id,
                 second_id,
@@ -602,6 +671,14 @@ impl fmt::Display for SumRejection {
                 f,
                 "cannot sum incompatible collection methods: '{first_id}' ({first}) vs '{second_id}' ({second})"
             ),
+            Self::IncompatibleMethodParameters {
+                first_id,
+                second_id,
+                detail,
+            } => write!(
+                f,
+                "cannot sum incompatible collection method parameters between '{first_id}' and '{second_id}': {detail}"
+            ),
             Self::IncompatibleCollector {
                 first_id,
                 second_id,
@@ -619,6 +696,24 @@ impl fmt::Display for SumRejection {
             } => write!(
                 f,
                 "cannot sum across different scopes: '{first_id}' ({first:?}) vs '{second_id}' ({second:?})"
+            ),
+            Self::IncompatibleEvent {
+                first_id,
+                second_id,
+                first,
+                second,
+            } => write!(
+                f,
+                "cannot sum across different source events: '{first_id}' ({first:?}) vs '{second_id}' ({second:?})"
+            ),
+            Self::IncompatibleRuntime {
+                first_id,
+                second_id,
+                first,
+                second,
+            } => write!(
+                f,
+                "cannot sum across different runtimes: '{first_id}' ({first:?}) vs '{second_id}' ({second:?})"
             ),
             Self::IncompatibleClock {
                 first_id,
@@ -646,6 +741,13 @@ impl fmt::Display for SumRejection {
             } => write!(
                 f,
                 "sum overflowed u64 while combining '{first_id}' and '{second_id}'"
+            ),
+            Self::DroppedRecordsOverflow {
+                first_id,
+                second_id,
+            } => write!(
+                f,
+                "dropped_records sum overflowed u64 while combining '{first_id}' and '{second_id}'"
             ),
         }
     }
@@ -730,6 +832,11 @@ impl CaptureRecord {
                 expected: CAPTURE_SCHEMA_VERSION,
             });
         }
+        if let Some(ended) = self.ended_at_unix_ms
+            && self.started_at_unix_ms > ended
+        {
+            return Err(CaptureValidationError::InvalidCaptureWindow);
+        }
         let mut seen = BTreeSet::new();
         for series in &self.series {
             if series.id.trim().is_empty() {
@@ -752,7 +859,9 @@ impl CaptureRecord {
             }
             validate_uncertainty(&series.id, &series.uncertainty)?;
             if series.coverage.status == CoverageStatus::Unavailable
-                && (series.coverage.observed_records.is_some_and(|n| n > 0)
+                && (series.coverage.observed_records.is_some()
+                    || series.coverage.dropped_records.is_some()
+                    || series.coverage.unresolved_frames.is_some()
                     || series.coverage.total_value.is_some()
                     || !series.observations.is_empty())
             {
@@ -811,6 +920,7 @@ impl CaptureRecord {
     /// # Errors
     /// Returns a [`SumRejection`] describing why the selected series cannot be summed safely.
     pub fn try_sum_series(&self, series_ids: &[&str]) -> Result<SeriesSum, SumRejection> {
+        self.validate().map_err(SumRejection::InvalidCapture)?;
         if series_ids.is_empty() {
             return Err(SumRejection::EmptySelection);
         }
@@ -835,6 +945,15 @@ impl CaptureRecord {
         for (idx, right) in selected.iter().enumerate().skip(1) {
             check_pair_compatible(first, right)?;
             for left in &selected[..idx] {
+                if left.quantity == MeasurementQuantity::RetainedBytes
+                    && !left.process.is_disjoint_from(&right.process)
+                {
+                    return Err(SumRejection::NonAdditiveQuantity {
+                        first_id: left.id.clone(),
+                        second_id: right.id.clone(),
+                        quantity: left.quantity,
+                    });
+                }
                 check_pair_disjoint(left, right)?;
             }
         }
@@ -861,7 +980,12 @@ impl CaptureRecord {
                 has_partial_coverage = true;
             }
             dropped_records = match (dropped_records, series.coverage.dropped_records) {
-                (Some(acc), Some(cur)) => acc.checked_add(cur),
+                (Some(acc), Some(cur)) => Some(acc.checked_add(cur).ok_or_else(|| {
+                    SumRejection::DroppedRecordsOverflow {
+                        first_id: first.id.clone(),
+                        second_id: series.id.clone(),
+                    }
+                })?),
                 _ => None,
             };
         }
@@ -880,15 +1004,22 @@ impl CaptureRecord {
     }
 
     /// Computes canonical per-series denominators and shares shared by CLI text and JSON output.
-    #[must_use]
-    pub fn summarize(&self) -> CaptureSummary {
-        let series = self.series.iter().map(summarize_series).collect::<Vec<_>>();
-        CaptureSummary {
+    ///
+    /// # Errors
+    /// Returns an error if validation fails or observation accumulation overflows `u64`.
+    pub fn summarize(&self) -> Result<CaptureSummary, CaptureValidationError> {
+        self.validate()?;
+        let series = self
+            .series
+            .iter()
+            .map(summarize_series)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(CaptureSummary {
             schema_version: self.schema_version,
             capture_id: self.capture_id.clone(),
             series_count: series.len(),
             series,
-        }
+        })
     }
 }
 
@@ -957,18 +1088,28 @@ pub fn render_capture_summary_text(summary: &CaptureSummary) -> String {
 }
 
 #[allow(clippy::cast_precision_loss)] // Percentages are display ratios derived from exact integer numerator/denominator.
-fn summarize_series(series: &MeasurementSeries) -> CaptureSeriesSummary {
-    let denominator = if series.coverage.status == CoverageStatus::Unavailable {
-        None
-    } else if let Some(total) = series.coverage.total_value {
-        Some(total)
-    } else if !series.observations.is_empty() {
-        series
-            .observations
-            .iter()
-            .try_fold(0_u64, |acc, obs| acc.checked_add(obs.value))
-    } else {
-        None
+fn summarize_series(
+    series: &MeasurementSeries,
+) -> Result<CaptureSeriesSummary, CaptureValidationError> {
+    let denominator = match series.coverage.status {
+        CoverageStatus::Unavailable => None,
+        CoverageStatus::Complete => {
+            if let Some(total) = series.coverage.total_value {
+                Some(total)
+            } else if !series.observations.is_empty() {
+                Some(series.observations.iter().try_fold(0_u64, |acc, obs| {
+                    acc.checked_add(obs.value).ok_or_else(|| {
+                        CaptureValidationError::ArithmeticOverflow {
+                            series_id: series.id.clone(),
+                            detail: "observation sum overflowed while computing denominator",
+                        }
+                    })
+                })?)
+            } else {
+                None
+            }
+        }
+        CoverageStatus::Partial | CoverageStatus::Unknown => series.coverage.total_value,
     };
 
     let mut shares = Vec::new();
@@ -983,7 +1124,12 @@ fn summarize_series(series: &MeasurementSeries) -> CaptureSeriesSummary {
                 .map_or("(unknown stack)", String::as_str)
                 .to_owned();
             let entry = by_frame.entry(label).or_insert(0);
-            *entry = entry.saturating_add(obs.value);
+            *entry = entry.checked_add(obs.value).ok_or_else(|| {
+                CaptureValidationError::ArithmeticOverflow {
+                    series_id: series.id.clone(),
+                    detail: "observation sum overflowed while aggregating frame share",
+                }
+            })?;
         }
         shares = by_frame
             .into_iter()
@@ -1009,7 +1155,7 @@ fn summarize_series(series: &MeasurementSeries) -> CaptureSeriesSummary {
         });
     }
 
-    CaptureSeriesSummary {
+    Ok(CaptureSeriesSummary {
         id: series.id.clone(),
         collector: series.source.collector.clone(),
         scope: series.source.scope.clone(),
@@ -1022,7 +1168,7 @@ fn summarize_series(series: &MeasurementSeries) -> CaptureSeriesSummary {
         unresolved_frames: series.coverage.unresolved_frames,
         denominator,
         shares,
-    }
+    })
 }
 
 fn validate_uncertainty(
@@ -1092,14 +1238,6 @@ fn check_pair_compatible(
             second: right.unit,
         });
     }
-    if left.method.kind_str() != right.method.kind_str() {
-        return Err(SumRejection::IncompatibleMethod {
-            first_id: left.id.clone(),
-            second_id: right.id.clone(),
-            first: left.method.kind_str(),
-            second: right.method.kind_str(),
-        });
-    }
     if left.source.collector != right.source.collector {
         return Err(SumRejection::IncompatibleCollector {
             first_id: left.id.clone(),
@@ -1115,6 +1253,63 @@ fn check_pair_compatible(
             first: left.source.scope.clone(),
             second: right.source.scope.clone(),
         });
+    }
+    if left.source.event != right.source.event {
+        return Err(SumRejection::IncompatibleEvent {
+            first_id: left.id.clone(),
+            second_id: right.id.clone(),
+            first: left.source.event.clone(),
+            second: right.source.event.clone(),
+        });
+    }
+    if left.source.runtime != right.source.runtime {
+        return Err(SumRejection::IncompatibleRuntime {
+            first_id: left.id.clone(),
+            second_id: right.id.clone(),
+            first: left.source.runtime.clone(),
+            second: right.source.runtime.clone(),
+        });
+    }
+    if left.method.kind_str() != right.method.kind_str() {
+        return Err(SumRejection::IncompatibleMethod {
+            first_id: left.id.clone(),
+            second_id: right.id.clone(),
+            first: left.method.kind_str(),
+            second: right.method.kind_str(),
+        });
+    }
+    match (&left.method, &right.method) {
+        (
+            CollectionMethod::Exact { mechanism: left_m },
+            CollectionMethod::Exact { mechanism: right_m },
+        ) if left_m != right_m => {
+            return Err(SumRejection::IncompatibleMethodParameters {
+                first_id: left.id.clone(),
+                second_id: right.id.clone(),
+                detail: format!("exact mechanism '{left_m}' vs '{right_m}'"),
+            });
+        }
+        (
+            CollectionMethod::Sampled {
+                mechanism: left_m,
+                frequency_hz: left_f,
+                interval_ns: left_i,
+            },
+            CollectionMethod::Sampled {
+                mechanism: right_m,
+                frequency_hz: right_f,
+                interval_ns: right_i,
+            },
+        ) if left_m != right_m || left_f != right_f || left_i != right_i => {
+            return Err(SumRejection::IncompatibleMethodParameters {
+                first_id: left.id.clone(),
+                second_id: right.id.clone(),
+                detail: format!(
+                    "sampled parameters '{left_m}'/{left_f:?}Hz/{left_i:?}ns vs '{right_m}'/{right_f:?}Hz/{right_i:?}ns"
+                ),
+            });
+        }
+        _ => {}
     }
     if left.clock != right.clock {
         return Err(SumRejection::IncompatibleClock {
@@ -1135,11 +1330,14 @@ fn check_pair_disjoint(
     if left.execution_unit.is_disjoint_from(&right.execution_unit) {
         return Ok(());
     }
-    if left.clock != ClockDomain::Unknown && left.window.is_disjoint_from(&right.window) {
+    if left.clock.is_comparable_monotonic()
+        && left.clock == right.clock
+        && left.window.is_disjoint_from(&right.window)
+    {
         return Ok(());
     }
-    let reason = if left.clock == ClockDomain::Unknown {
-        "clock domain is unknown and process/execution identities are not provably disjoint"
+    let reason = if !left.clock.is_comparable_monotonic() {
+        "clock domain is not a named comparable monotonic clock and process/execution identities are not provably disjoint"
     } else if left.window.start_ns.is_none()
         || left.window.end_ns.is_none()
         || right.window.start_ns.is_none()
@@ -1351,6 +1549,100 @@ fn legacy_perf_series(
     }
 }
 
+fn xctrace_semantics(
+    profile_kind: ProfileKind,
+    template: &str,
+    weight_unit: XctraceWeightUnit,
+) -> (
+    MeasurementQuantity,
+    CollectionMethod,
+    Uncertainty,
+    Option<String>,
+) {
+    match (profile_kind, template) {
+        (ProfileKind::Cpu, "CPU Profiler" | "Time Profiler") => (
+            match weight_unit {
+                XctraceWeightUnit::Nanoseconds => MeasurementQuantity::CpuTime,
+                XctraceWeightUnit::Cycles => MeasurementQuantity::CpuCycles,
+            },
+            CollectionMethod::Sampled {
+                mechanism: format!("xctrace:{template}"),
+                frequency_hz: None,
+                interval_ns: None,
+            },
+            Uncertainty::SampledInterval {
+                nominal_period: None,
+                relative_error_bound: None,
+            },
+            None,
+        ),
+        (ProfileKind::Latency, "System Trace") => (
+            match weight_unit {
+                XctraceWeightUnit::Nanoseconds => MeasurementQuantity::SyscallTime,
+                XctraceWeightUnit::Cycles => MeasurementQuantity::Unknown,
+            },
+            CollectionMethod::Exact {
+                mechanism: format!("xctrace:{template}"),
+            },
+            Uncertainty::Unknown {
+                reason: Some(
+                    "legacy xctrace System Trace run.json does not record export drop counts"
+                        .to_owned(),
+                ),
+            },
+            None,
+        ),
+        (ProfileKind::Offcpu, "System Trace") => (
+            match weight_unit {
+                XctraceWeightUnit::Nanoseconds => MeasurementQuantity::OffCpuWait,
+                XctraceWeightUnit::Cycles => MeasurementQuantity::Unknown,
+            },
+            CollectionMethod::Exact {
+                mechanism: format!("xctrace:{template}"),
+            },
+            Uncertainty::Unknown {
+                reason: Some(
+                    "legacy xctrace System Trace run.json does not record scheduler drop counts"
+                        .to_owned(),
+                ),
+            },
+            None,
+        ),
+        (ProfileKind::Async, "System Trace") => (
+            match weight_unit {
+                XctraceWeightUnit::Nanoseconds => MeasurementQuantity::OffCpuWait,
+                XctraceWeightUnit::Cycles => MeasurementQuantity::Unknown,
+            },
+            CollectionMethod::Exact {
+                mechanism: format!("xctrace:{template}"),
+            },
+            Uncertainty::Unknown {
+                reason: Some(
+                    "legacy xctrace async fallback records OS worker-thread scheduling and waits only"
+                        .to_owned(),
+                ),
+            },
+            Some("measures OS worker-thread scheduling and waits only; individual tasks are not attributed".to_owned()),
+        ),
+        _ => (
+            MeasurementQuantity::Unknown,
+            CollectionMethod::Unknown {
+                reason: Some(format!(
+                    "unrecognized legacy xctrace profile_kind/template pair: {}/{template}",
+                    profile_kind_scope(profile_kind)
+                )),
+            },
+            Uncertainty::Unknown {
+                reason: Some(
+                    "legacy xctrace profile_kind/template pair does not establish measurement semantics"
+                        .to_owned(),
+                ),
+            },
+            None,
+        ),
+    }
+}
+
 fn legacy_xctrace_series(
     manifest: &RunManifest,
     template: &str,
@@ -1359,21 +1651,23 @@ fn legacy_xctrace_series(
     process: ProcessLifetime,
     raw_refs: Vec<RawRecordRef>,
 ) -> MeasurementSeries {
-    let (quantity, unit) = match weight_unit {
-        XctraceWeightUnit::Nanoseconds => {
-            (MeasurementQuantity::CpuTime, MeasurementUnit::Nanoseconds)
-        }
-        XctraceWeightUnit::Cycles => (MeasurementQuantity::CpuCycles, MeasurementUnit::Cycles),
+    let unit = match weight_unit {
+        XctraceWeightUnit::Nanoseconds => MeasurementUnit::Nanoseconds,
+        XctraceWeightUnit::Cycles => MeasurementUnit::Cycles,
     };
+    let (quantity, method, uncertainty, extra_note) =
+        xctrace_semantics(manifest.profile_kind, template, weight_unit);
+    let mut stack_notes = vec![
+        "imported from legacy run.json without clock, lifetime_id, or sample totals".to_owned(),
+    ];
+    if let Some(note) = extra_note {
+        stack_notes.push(note);
+    }
     MeasurementSeries {
         id: "macos_xctrace".to_owned(),
         quantity,
         unit,
-        method: CollectionMethod::Sampled {
-            mechanism: format!("xctrace:{template}"),
-            frequency_hz: None,
-            interval_ns: None,
-        },
+        method,
         source: CollectorSource {
             collector: "macos_xctrace".to_owned(),
             backend: Some(manifest.actual_backend),
@@ -1389,15 +1683,9 @@ fn legacy_xctrace_series(
         stack: StackInfo {
             mode: StackCaptureMode::Unknown,
             symbolized: SymbolizationState::Unknown,
-            notes: vec![
-                "imported from legacy run.json without clock, lifetime_id, or sample totals"
-                    .to_owned(),
-            ],
+            notes: stack_notes,
         },
-        uncertainty: Uncertainty::SampledInterval {
-            nominal_period: None,
-            relative_error_bound: None,
-        },
+        uncertainty,
         coverage: CoverageInfo {
             status: CoverageStatus::Unknown,
             observed_records: None,
@@ -1433,11 +1721,22 @@ fn legacy_async_series(
         "cycles" => MeasurementUnit::Cycles,
         _ => MeasurementUnit::Unknown,
     };
+    let task_id = if scope.trim().is_empty() {
+        "tasks".to_owned()
+    } else {
+        scope.to_owned()
+    };
+    let normalized_scope = (!scope.trim().is_empty()).then(|| scope.to_owned());
+    let os_id = if task_id == "os_threads" {
+        "os_threads_companion".to_owned()
+    } else {
+        "os_threads".to_owned()
+    };
     let task_status = dual_completion.map_or(CoverageStatus::Unknown, |d| {
         completion_coverage_status(d.tasks)
     });
     let mut series = vec![MeasurementSeries {
-        id: scope.to_owned(),
+        id: task_id,
         quantity: MeasurementQuantity::Unknown,
         unit: parsed_unit,
         method: CollectionMethod::Exact {
@@ -1447,7 +1746,7 @@ fn legacy_async_series(
             collector: collector.to_owned(),
             backend: Some(manifest.actual_backend),
             runtime: Some(runtime.to_owned()),
-            scope: Some(scope.to_owned()),
+            scope: normalized_scope,
             event: None,
             tool_version: None,
         },
@@ -1480,48 +1779,64 @@ fn legacy_async_series(
         observations: Vec::new(),
     }];
     if let Some(dual) = dual_completion {
-        series.push(MeasurementSeries {
-            id: "os_threads".to_owned(),
-            quantity: MeasurementQuantity::Unknown,
-            unit: MeasurementUnit::Unknown,
-            method: CollectionMethod::Unknown {
-                reason: Some(
-                    "dual legacy run.json does not inline OS-thread collector settings".to_owned(),
-                ),
-            },
-            source: CollectorSource {
-                collector: "os_threads".to_owned(),
-                backend: None,
-                runtime: None,
-                scope: Some("os_threads".to_owned()),
-                event: None,
-                tool_version: None,
-            },
+        series.push(legacy_os_threads_companion(
+            os_id,
+            dual.os_threads,
             window,
-            clock: ClockDomain::Unknown,
             process,
-            execution_unit: ExecutionUnit::ProcessWide,
-            stack: StackInfo {
-                mode: StackCaptureMode::Unknown,
-                symbolized: SymbolizationState::Unknown,
-                notes: vec!["companion OS-thread lane in legacy dual capture".to_owned()],
-            },
-            uncertainty: Uncertainty::Unknown {
-                reason: Some("OS-thread lane summary lives in a separate artifact".to_owned()),
-            },
-            coverage: CoverageInfo {
-                status: completion_coverage_status(dual.os_threads),
-                observed_records: None,
-                dropped_records: None,
-                unresolved_frames: None,
-                total_value: None,
-                notes: vec!["legacy dual run.json does not carry OS-thread totals".to_owned()],
-            },
             raw_refs,
-            observations: Vec::new(),
-        });
+        ));
     }
     series
+}
+
+fn legacy_os_threads_companion(
+    id: String,
+    completion: ProfileCompletion,
+    window: TimeWindow,
+    process: ProcessLifetime,
+    raw_refs: Vec<RawRecordRef>,
+) -> MeasurementSeries {
+    MeasurementSeries {
+        id,
+        quantity: MeasurementQuantity::Unknown,
+        unit: MeasurementUnit::Unknown,
+        method: CollectionMethod::Unknown {
+            reason: Some(
+                "dual legacy run.json does not inline OS-thread collector settings".to_owned(),
+            ),
+        },
+        source: CollectorSource {
+            collector: "os_threads".to_owned(),
+            backend: None,
+            runtime: None,
+            scope: Some("os_threads".to_owned()),
+            event: None,
+            tool_version: None,
+        },
+        window,
+        clock: ClockDomain::Unknown,
+        process,
+        execution_unit: ExecutionUnit::ProcessWide,
+        stack: StackInfo {
+            mode: StackCaptureMode::Unknown,
+            symbolized: SymbolizationState::Unknown,
+            notes: vec!["companion OS-thread lane in legacy dual capture".to_owned()],
+        },
+        uncertainty: Uncertainty::Unknown {
+            reason: Some("OS-thread lane summary lives in a separate artifact".to_owned()),
+        },
+        coverage: CoverageInfo {
+            status: completion_coverage_status(completion),
+            observed_records: None,
+            dropped_records: None,
+            unresolved_frames: None,
+            total_value: None,
+            notes: vec!["legacy dual run.json does not carry OS-thread totals".to_owned()],
+        },
+        raw_refs,
+        observations: Vec::new(),
+    }
 }
 
 fn legacy_fallback_series(
