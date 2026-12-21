@@ -135,6 +135,10 @@ where
     F: FlamegraphRenderer,
 {
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
+        crate::backends::capabilities::validate_request_controls(
+            request,
+            crate::backends::capabilities::LINUX_PERF_CAPABILITIES,
+        )?;
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
         let target = self.perf_record_target(request)?;

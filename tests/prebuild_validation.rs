@@ -444,3 +444,290 @@ fn backend_capabilities_table_matches_supported_platforms_and_controls() {
     assert!(backend_capabilities("freebsd", ProfileKind::Cpu).is_none());
     assert!(backend_capabilities("linux", ProfileKind::Async).is_none());
 }
+
+fn default_async_rejection_cases() -> Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
+    let mut cases: Vec<(&str, Vec<&str>, Vec<&str>)> = vec![
+        (
+            "linux",
+            vec!["async", "--bin", "alpha", "--no-symbols"],
+            vec!["--no-symbols"],
+        ),
+        (
+            "linux",
+            vec![
+                "async",
+                "--bin",
+                "alpha",
+                "--offcpu-method",
+                "bpftrace",
+                "--no-symbols",
+            ],
+            vec!["--no-symbols", "bpftrace"],
+        ),
+        (
+            "linux",
+            vec![
+                "async",
+                "--bin",
+                "alpha",
+                "--offcpu-method",
+                "perf-sched",
+                "--duration-secs",
+                "5",
+            ],
+            vec!["--duration-secs", "perf-sched"],
+        ),
+        (
+            "linux",
+            vec![
+                "async",
+                "--tokio-console-addr",
+                "http://127.0.0.1:6669",
+                "--duration-secs",
+                "0",
+            ],
+            vec!["--duration-secs"],
+        ),
+        (
+            "macos",
+            vec![
+                "async",
+                "--async-endpoint",
+                "http://127.0.0.1:6669",
+                "--duration-secs",
+                "0",
+            ],
+            vec!["--duration-secs"],
+        ),
+        (
+            "linux",
+            vec![
+                "async",
+                "--bin",
+                "alpha",
+                "--tokio-console-addr",
+                "http://127.0.0.1:6669",
+                "--duration-secs",
+                "0",
+            ],
+            vec!["--duration-secs"],
+        ),
+    ];
+
+    if cfg!(not(feature = "tokio-console")) {
+        cases.push((
+            "macos",
+            vec!["async", "--bin", "alpha", "--duration-secs", "5"],
+            vec!["--duration-secs", "macos_xctrace"],
+        ));
+    }
+    if cfg!(feature = "tokio-console") {
+        cases.push((
+            "linux",
+            vec![
+                "async",
+                "--bin",
+                "alpha",
+                "--with-os-threads",
+                "--no-symbols",
+            ],
+            vec!["--no-symbols", "bpftrace"],
+        ));
+    }
+    cases
+}
+
+#[test]
+fn cargo_async_routes_reject_unsupported_controls_before_build() {
+    for (platform, extra_args, expected_substrings) in default_async_rejection_cases() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let previous = seed_previous_run(&root.path().join("latest"));
+        let mut argv = vec!["cargo".to_string(), "hotlap".to_string()];
+        argv.extend(extra_args.iter().map(|s| (*s).to_string()));
+        argv.extend([
+            "--out".to_string(),
+            root.path().join("latest").display().to_string(),
+        ]);
+
+        let cli = CargoCli::parse_from(normalize_cargo_args(argv));
+        let error = hotlap::run_parsed_cargo_cli_with_runner_on_platform(
+            cli,
+            &ForbidBuildAndLaunch,
+            platform,
+        )
+        .expect_err("expected pre-build async validation failure")
+        .to_string();
+
+        for expected in expected_substrings {
+            assert!(
+                error.contains(expected),
+                "platform={platform} args={extra_args:?}: expected `{expected}` in `{error}`"
+            );
+        }
+        assert_previous_run_intact(&previous);
+    }
+}
+
+#[test]
+fn direct_async_and_attach_cli_validate_constraints_and_duration() {
+    let cli_cases: &[(&str, &[&str], &str)] = &[
+        (
+            "linux",
+            &[
+                "async",
+                "--tokio-console-addr",
+                "http://127.0.0.1:6669",
+                "--duration-secs",
+                "0",
+            ],
+            "--duration-secs",
+        ),
+        (
+            "linux",
+            &["async", "--no-symbols", "--", "must-not-run"],
+            "--no-symbols",
+        ),
+        (
+            "linux",
+            &[
+                "async",
+                "--offcpu-method",
+                "bpftrace",
+                "--no-symbols",
+                "--",
+                "must-not-run",
+            ],
+            "--no-symbols",
+        ),
+        (
+            "linux",
+            &["cpu", "--tid", "0", "--duration-secs", "5"],
+            "positive TIDs",
+        ),
+        (
+            "linux",
+            &["cpu", "--tid", "101", "--duration-secs", "0"],
+            "--duration-secs",
+        ),
+        (
+            "linux",
+            &[
+                "cpu",
+                "--tid",
+                "101",
+                "--duration-secs",
+                "5",
+                "--",
+                "must-not-run",
+            ],
+            "no command",
+        ),
+        (
+            "linux",
+            &["cpu", "--threads-of-pid", "0", "--duration-secs", "5"],
+            "positive PID",
+        ),
+        (
+            "linux",
+            &["cpu", "--threads-of-pid", "99", "--duration-secs", "0"],
+            "--duration-secs",
+        ),
+        (
+            "linux",
+            &[
+                "cpu",
+                "--threads-of-pid",
+                "99",
+                "--duration-secs",
+                "5",
+                "--",
+                "must-not-run",
+            ],
+            "no command",
+        ),
+    ];
+
+    for (platform, extra_args, expected) in cli_cases {
+        let root = tempfile::tempdir().expect("tempdir");
+        let previous = seed_previous_run(&root.path().join("latest"));
+        let mut argv = vec!["hotlap".to_string()];
+        argv.extend(extra_args.iter().map(|s| (*s).to_string()));
+        argv.extend([
+            "--out".to_string(),
+            root.path().join("latest").display().to_string(),
+        ]);
+
+        let cli = Cli::parse_from(argv);
+        let error =
+            hotlap::run_parsed_cli_with_runner_on_platform(cli, &ForbidBuildAndLaunch, platform)
+                .expect_err("expected validation failure")
+                .to_string();
+        assert!(
+            error.contains(expected),
+            "platform={platform} args={extra_args:?}: expected `{expected}` in `{error}`"
+        );
+        assert_previous_run_intact(&previous);
+    }
+}
+
+#[test]
+fn linux_perf_backend_uses_shared_request_validator() {
+    use hotlap::backends::linux_perf::LinuxPerfBackend;
+    use hotlap::backends::{ProfileRequest, ProfilerBackend};
+    use hotlap::cli::{PerfCallGraph, PerfEvent, SymbolizerKind};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let previous = seed_previous_run(&root.path().join("latest"));
+    let base = ProfileRequest {
+        kind: ProfileKind::Cpu,
+        command: Vec::new(),
+        out_dir: root.path().join("latest"),
+        name: None,
+        json: false,
+        symbols: true,
+        symbolizer: SymbolizerKind::RustAddr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 5,
+        offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
+    };
+
+    let mut invalid_cases = Vec::new();
+    let mut mixed = base.clone();
+    mixed.pid = Some(99);
+    mixed.tids = vec![101];
+    invalid_cases.push((mixed, "only one of"));
+
+    let mut zero_tid = base.clone();
+    zero_tid.tids = vec![101, 0];
+    invalid_cases.push((zero_tid, "positive TIDs"));
+
+    let mut overflow_tid = base.clone();
+    overflow_tid.tids = vec![u32::MAX];
+    invalid_cases.push((overflow_tid, "positive TIDs"));
+
+    let mut zero_duration = base.clone();
+    zero_duration.threads_of_pid = Some(99);
+    zero_duration.duration_secs = 0;
+    invalid_cases.push((zero_duration, "--duration-secs"));
+
+    invalid_cases.push((base, "requires a workload command"));
+
+    for (req, expected) in invalid_cases {
+        let error = LinuxPerfBackend::new(&ForbidBuildAndLaunch)
+            .profile(&req)
+            .expect_err("expected linux_perf validation failure")
+            .to_string();
+        assert!(
+            error.contains(expected),
+            "expected `{expected}` in `{error}`"
+        );
+        assert_previous_run_intact(&previous);
+    }
+}

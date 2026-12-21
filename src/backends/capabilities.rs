@@ -225,7 +225,7 @@ pub(crate) fn validate_static_invocation(
 
     let check_command = matches!(mode, ValidationMode::Direct);
     if invocation.kind == ProfileKind::Async {
-        return validate_async_controls(invocation, platform, check_command);
+        return validate_async_controls(invocation, platform, mode);
     }
 
     let caps = match (platform, invocation.kind) {
@@ -336,23 +336,42 @@ fn validate_tokio_console_addr(
     Ok(())
 }
 
+fn async_os_threads_capabilities(
+    platform: &str,
+    offcpu_method: Option<OffcpuChoice>,
+) -> BackendCapabilities {
+    match platform {
+        "macos" => macos_xctrace_capabilities(ProfileKind::Async, false),
+        "linux" => match offcpu_method {
+            Some(OffcpuChoice::PerfSched) => linux_offcpu_capabilities(OffcpuMethod::PerfSched),
+            Some(OffcpuChoice::Bpftrace) => linux_offcpu_capabilities(OffcpuMethod::Bpftrace),
+            None => BackendCapabilities {
+                supports_offcpu_method: true,
+                ..backend_capabilities("linux", ProfileKind::Offcpu)
+                    .expect("linux offcpu capabilities")
+            },
+        },
+        _ => unreachable!("platform checked above"),
+    }
+}
+
 fn validate_async_controls(
     invocation: &ProfileInvocation,
     platform: &str,
-    check_command: bool,
+    mode: ValidationMode,
 ) -> BackendResult<()> {
+    let check_command = matches!(mode, ValidationMode::Direct);
+    let attach_only = matches!(mode, ValidationMode::CargoPreBuild { attach_only: true });
+    let values = ControlValues::from_invocation(invocation);
+    let tokio_available = !async_collectors().is_empty();
+
     if invocation.with_os_threads {
-        if invocation.async_backend == Some(AsyncBackendChoice::OsThreads)
-            || (platform == "linux"
-                && !invocation.with_os_threads
-                && invocation.tokio_console_addr.is_none()
-                && invocation.offcpu_method == Some(OffcpuChoice::PerfSched))
-        {
+        if invocation.async_backend == Some(AsyncBackendChoice::OsThreads) {
             return Err(
                 "--with-os-threads cannot be combined with --async-backend os-threads".into(),
             );
         }
-        if async_collectors().is_empty() {
+        if !tokio_available {
             return Err(
                 "--with-os-threads requires an async task collector (build hotlap with `--features tokio-console`)"
                     .into(),
@@ -367,71 +386,72 @@ fn validate_async_controls(
                     .into(),
             );
         }
+        let os_caps = match platform {
+            "macos" => macos_xctrace_capabilities(ProfileKind::Async, true),
+            "linux" => linux_offcpu_capabilities(OffcpuMethod::Bpftrace),
+            _ => unreachable!("platform checked above"),
+        };
+        return validate_controls_with_caps(values, os_caps, check_command);
     }
-    if invocation.async_backend == Some(AsyncBackendChoice::TokioConsole) {
-        if async_collectors().is_empty() {
+
+    if invocation.async_backend == Some(AsyncBackendChoice::TokioConsole) && !tokio_available {
+        return Err(
+            "tokio-console profiling requires building hotlap with `--features tokio-console`; install with `cargo install hotlap --features tokio-console` or pass `--async-backend os-threads`"
+                .into(),
+        );
+    }
+
+    let endpoint_requested = invocation.tokio_console_addr.is_some();
+    if (invocation.async_backend == Some(AsyncBackendChoice::TokioConsole) || endpoint_requested)
+        && invocation.duration_secs == 0
+    {
+        return Err("--duration-secs must be positive for tokio-console profiling".into());
+    }
+
+    let explicit_os_threads = invocation.async_backend == Some(AsyncBackendChoice::OsThreads);
+    let linux_forced_offcpu = platform == "linux"
+        && !endpoint_requested
+        && invocation.offcpu_method.is_some()
+        && invocation.async_backend != Some(AsyncBackendChoice::TokioConsole);
+    let auto_falls_back_to_os_threads =
+        !tokio_available && invocation.async_backend != Some(AsyncBackendChoice::TokioConsole);
+    if explicit_os_threads || linux_forced_offcpu || auto_falls_back_to_os_threads {
+        if auto_falls_back_to_os_threads
+            && endpoint_requested
+            && (attach_only || (check_command && invocation.command.is_empty()))
+        {
             return Err(
-                "tokio-console profiling requires building hotlap with `--features tokio-console`; install with `cargo install hotlap --features tokio-console` or pass `--async-backend os-threads`"
+                "OS worker-thread async profiling requires a workload command; pass `-- <command>` or use `--tokio-console-addr <URI>` with `--features tokio-console`"
                     .into(),
             );
         }
-        if invocation.duration_secs == 0 {
-            return Err("--duration-secs must be positive for tokio-console profiling".into());
-        }
-    }
-
-    let values = ControlValues::from_invocation(invocation);
-    if invocation.async_backend == Some(AsyncBackendChoice::OsThreads)
-        || (platform == "linux"
-            && !invocation.with_os_threads
-            && invocation.tokio_console_addr.is_none()
-            && invocation.offcpu_method == Some(OffcpuChoice::PerfSched))
-    {
-        let caps = match platform {
-            "macos" => macos_xctrace_capabilities(ProfileKind::Async, false),
-            "linux" => match invocation.offcpu_method {
-                Some(OffcpuChoice::PerfSched) => linux_offcpu_capabilities(OffcpuMethod::PerfSched),
-                Some(OffcpuChoice::Bpftrace) => linux_offcpu_capabilities(OffcpuMethod::Bpftrace),
-                None => BackendCapabilities {
-                    supports_offcpu_method: true,
-                    ..backend_capabilities("linux", ProfileKind::Offcpu)
-                        .expect("linux offcpu capabilities")
-                },
-            },
-            _ => unreachable!("platform checked above"),
-        };
+        let caps = async_os_threads_capabilities(platform, invocation.offcpu_method);
         return validate_controls_with_caps(values, caps, check_command);
     }
 
-    // Async runtime collectors (and auto mode) do not use sampling controls.
-    if let Some(control) = unsupported_sampling_control(
-        values,
-        BackendCapabilities {
-            platform: match platform {
-                "macos" => "macos",
-                _ => "linux",
-            },
-            kind: ProfileKind::Async,
-            backend: "async",
-            supports_pid: false,
-            supports_threads: false,
-            supports_frequency: false,
-            supports_event: false,
-            supports_call_graph: false,
-            supports_no_symbols: true,
-            supports_symbols_override: true,
-            supports_symbolizer: false,
-            duration: DurationSupport::Always,
-            supports_offcpu_method: platform == "linux",
-            unsupported_remedy: "remove the flag; async profiling does not support sampling overrides",
+    // Tokio console (or auto mode with tokio-console compiled in): neither route supports
+    // sampling overrides, and Linux OS-thread fallback also rejects `--no-symbols`.
+    let caps = BackendCapabilities {
+        platform: if platform == "macos" {
+            "macos"
+        } else {
+            "linux"
         },
-    ) {
-        return Err(format!(
-            "async profiling does not support overriding {control} on {platform}; remove {control}"
-        )
-        .into());
-    }
-    Ok(())
+        kind: ProfileKind::Async,
+        backend: "async",
+        supports_pid: false,
+        supports_threads: false,
+        supports_frequency: false,
+        supports_event: false,
+        supports_call_graph: false,
+        supports_no_symbols: platform != "linux",
+        supports_symbols_override: true,
+        supports_symbolizer: false,
+        duration: DurationSupport::Always,
+        supports_offcpu_method: platform == "linux",
+        unsupported_remedy: "remove the flag; async profiling does not support this override",
+    };
+    validate_controls_with_caps(values, caps, check_command && !endpoint_requested)
 }
 
 #[derive(Clone, Copy)]
@@ -495,6 +515,33 @@ fn validate_controls_with_caps(
     caps: BackendCapabilities,
     check_command: bool,
 ) -> BackendResult<()> {
+    validate_attach_target(values, caps, check_command)?;
+
+    if let Some(control) = unsupported_control(values, caps) {
+        return Err(format!(
+            "{} does not support overriding {control} on {}; {}",
+            caps.backend, caps.platform, caps.unsupported_remedy
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn validate_attach_target(
+    values: ControlValues<'_>,
+    caps: BackendCapabilities,
+    check_command: bool,
+) -> BackendResult<()> {
+    let attach_modes = usize::from(values.pid.is_some())
+        + usize::from(!values.tids.is_empty())
+        + usize::from(values.threads_of_pid.is_some());
+    if attach_modes > 1 {
+        return Err(format!(
+            "{} accepts only one of --pid, --tid, or --threads-of-pid",
+            caps.backend
+        )
+        .into());
+    }
     if !caps.supports_threads && (values.threads_of_pid.is_some() || !values.tids.is_empty()) {
         return Err(format!(
             "{} cannot attach to individual threads; {}",
@@ -507,6 +554,8 @@ fn validate_controls_with_caps(
         )
         .into());
     }
+    let has_attach =
+        values.pid.is_some() || values.threads_of_pid.is_some() || !values.tids.is_empty();
     if let Some(pid) = values.pid {
         if !caps.supports_pid {
             return Err(format!(
@@ -515,36 +564,51 @@ fn validate_controls_with_caps(
             )
             .into());
         }
-        if (check_command && !values.command_empty) || pid == 0 || i32::try_from(pid).is_err() {
+        if (check_command && !values.command_empty) || !is_positive_i32_id(pid) {
             return Err(format!(
                 "{} attach requires a positive PID and no command",
                 caps.backend
             )
             .into());
         }
-        if values.duration_secs == 0 {
+    } else if let Some(pid) = values.threads_of_pid {
+        if (check_command && !values.command_empty) || !is_positive_i32_id(pid) {
             return Err(format!(
-                "--duration-secs must be positive for {} attach",
+                "{} attach requires a positive PID for --threads-of-pid and no command",
                 caps.backend
             )
             .into());
         }
-    } else if check_command
-        && values.command_empty
-        && values.tids.is_empty()
-        && values.threads_of_pid.is_none()
-    {
+    } else if !values.tids.is_empty() {
+        if (check_command && !values.command_empty)
+            || values
+                .tids
+                .iter()
+                .copied()
+                .any(|tid| !is_positive_i32_id(tid))
+        {
+            return Err(format!(
+                "{} attach requires positive TIDs and no command",
+                caps.backend
+            )
+            .into());
+        }
+    } else if check_command && values.command_empty {
         return Err(format!("{} requires a workload command", caps.backend).into());
     }
 
-    if let Some(control) = unsupported_control(values, caps) {
+    if has_attach && values.duration_secs == 0 {
         return Err(format!(
-            "{} does not support overriding {control} on {}; {}",
-            caps.backend, caps.platform, caps.unsupported_remedy
+            "--duration-secs must be positive for {} attach",
+            caps.backend
         )
         .into());
     }
     Ok(())
+}
+
+fn is_positive_i32_id(id: u32) -> bool {
+    id > 0 && i32::try_from(id).is_ok()
 }
 
 fn unsupported_sampling_control(
