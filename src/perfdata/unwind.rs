@@ -555,7 +555,7 @@ impl FramehopUnwinder {
             .file_name()
             .unwrap_or(path.as_os_str())
             .to_string_lossy();
-        self.report_object_mapping(path, &name, start, len, pgoff, None)
+        self.report_object_mapping_inner(path, &name, start, len, pgoff, None, true)
             .map(|result| matches!(result, ObjectMappingResult::Added(_)))
     }
 
@@ -568,6 +568,20 @@ impl FramehopUnwinder {
         pgoff: u64,
         prot: Option<u32>,
     ) -> Result<ObjectMappingResult, String> {
+        self.report_object_mapping_inner(path, name, start, len, pgoff, prot, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn report_object_mapping_inner(
+        &mut self,
+        path: &Path,
+        name: &str,
+        start: u64,
+        len: u64,
+        pgoff: u64,
+        prot: Option<u32>,
+        prefer_exact_offset: bool,
+    ) -> Result<ObjectMappingResult, String> {
         if len == 0 || start.checked_add(len).is_none() {
             return Ok(ObjectMappingResult::Rejected);
         }
@@ -579,7 +593,8 @@ impl FramehopUnwinder {
         let object = object::File::parse(cache.range(0, file_len)).map_err(|error| {
             format!("failed to parse unwind object {}: {error}", path.display())
         })?;
-        let Some(addresses) = object_mapping_addresses(&object, path, start, len, pgoff, prot)
+        let Some(addresses) =
+            object_mapping_addresses(&object, path, start, len, pgoff, prot, prefer_exact_offset)
         else {
             return Ok(ObjectMappingResult::Rejected);
         };
@@ -768,6 +783,7 @@ impl FramehopUnwinder {
                 pgoff,
                 len,
                 prot,
+                false,
             )
         {
             return i128::from(start) - i128::from(pgoff)
@@ -1296,6 +1312,7 @@ fn matching_elf_load_segment(
     pgoff: u64,
     len: u64,
     prot: Option<u32>,
+    prefer_exact_offset: bool,
 ) -> Option<ElfSegmentMatchResult> {
     let map_end = pgoff.saturating_add(len);
     let want_exec = prot.map(|prot| prot & PROT_EXEC != 0);
@@ -1309,10 +1326,12 @@ fn matching_elf_load_segment(
             continue;
         }
         let prot_matches = want_exec.is_some_and(|exec| exec == segment.executable);
-        // Without prot metadata (e.g. PERF_RECORD_MMAP or whole-object
-        // mappings starting at pgoff == 0), prefer a segment starting exactly
-        // at pgoff before falling back to largest overlap.
-        let exact_start = want_exec.is_none() && segment.file_offset == pgoff;
+        // Only whole-object/explicit-offset callers (add_object_mapping) may
+        // prefer an exact p_offset == pgoff match when prot is absent; real
+        // PERF_RECORD_MMAP executable mappings can also start at pgoff == 0
+        // when LOAD[0] is smaller than one page.
+        let exact_start =
+            prefer_exact_offset && want_exec.is_none() && segment.file_offset == pgoff;
         let candidate_key = (prot_matches, exact_start, overlap);
         match best {
             None => best = Some((prot_matches, exact_start, overlap, segment)),
@@ -1342,6 +1361,7 @@ fn object_mapping_addresses<'a>(
     len: u64,
     pgoff: u64,
     prot: Option<u32>,
+    prefer_exact_offset: bool,
 ) -> Option<ModuleAddresses> {
     // perf reports start-pgoff (start for JIT). elfutils 0.195
     // dwfl_report_elf.c:170-201 ignores that base for ET_EXEC/ET_CORE.
@@ -1379,6 +1399,7 @@ fn object_mapping_addresses<'a>(
             pgoff,
             len,
             prot,
+            prefer_exact_offset,
         ) {
             let seg_bias = i128::from(segment.address) - i128::from(segment.file_offset);
             let bias = i128::from(start) - i128::from(pgoff) - seg_bias + i128::from(linked_base);
@@ -2158,6 +2179,7 @@ mod tests {
             0x0030_7000,
             0x0098_c000,
             Some(super::PROT_EXEC | 1),
+            false,
         )
         .expect("exec full match");
         assert_eq!(exec_full.address - exec_full.file_offset, 0x1000);
@@ -2169,28 +2191,70 @@ mod tests {
             0x0030_7000,
             0x1000,
             Some(super::PROT_EXEC | 1),
+            false,
         )
         .expect("exec single-page match");
         assert_eq!(exec_one_page.address - exec_one_page.file_offset, 0x1000);
 
         // Read-only mapping picks LOAD[0].
-        let ro = super::matching_elf_load_segment(segments.into_iter(), 0x0, 0x0030_8000, Some(1))
-            .expect("ro match");
+        let ro = super::matching_elf_load_segment(
+            segments.into_iter(),
+            0x0,
+            0x0030_8000,
+            Some(1),
+            false,
+        )
+        .expect("ro match");
         assert_eq!(ro.address - ro.file_offset, 0);
 
         // Without prot (PERF_RECORD_MMAP), larger file overlap wins when no
         // segment starts exactly at pgoff.
-        let no_prot =
-            super::matching_elf_load_segment(segments.into_iter(), 0x0030_7000, 0x0098_c000, None)
-                .expect("no-prot match");
+        let no_prot = super::matching_elf_load_segment(
+            segments.into_iter(),
+            0x0030_7000,
+            0x0098_c000,
+            None,
+            false,
+        )
+        .expect("no-prot match");
         assert_eq!(no_prot.address - no_prot.file_offset, 0x1000);
 
-        // Without prot, a whole-object mapping starting at pgoff == 0 must
-        // pick LOAD[0] (exact start match) even though LOAD[1] is larger.
+        // Whole-object callers (add_object_mapping, prefer_exact_offset = true)
+        // starting at pgoff == 0 must pick LOAD[0] even though LOAD[1] is larger.
         let whole_no_prot =
-            super::matching_elf_load_segment(segments.into_iter(), 0x0, 0x1000_0000, None)
+            super::matching_elf_load_segment(segments.into_iter(), 0x0, 0x1000_0000, None, true)
                 .expect("whole no-prot match");
         assert_eq!(whole_no_prot.address - whole_no_prot.file_offset, 0);
+
+        // A real PERF_RECORD_MMAP executable mapping (prefer_exact_offset = false,
+        // prot = None) can also have pgoff == 0 when LOAD[0] is smaller than one
+        // page; overlap must still select LOAD[1].
+        let small_ro_segments = [
+            super::ElfLoadSegment {
+                file_offset: 0x0,
+                file_len: 0x2a8,
+                address: 0x0,
+                executable: false,
+            },
+            super::ElfLoadSegment {
+                file_offset: 0x2a8,
+                file_len: 0x3001,
+                address: 0x12a8,
+                executable: true,
+            },
+        ];
+        let pgoff_zero_exec = super::matching_elf_load_segment(
+            small_ro_segments.into_iter(),
+            0x0,
+            0x4000,
+            None,
+            false,
+        )
+        .expect("pgoff-zero executable match");
+        assert_eq!(
+            pgoff_zero_exec.address - pgoff_zero_exec.file_offset,
+            0x1000
+        );
     }
 
     #[test]
