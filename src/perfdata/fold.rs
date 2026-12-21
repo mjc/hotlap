@@ -6712,7 +6712,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(delivered.is_empty());
+        assert_eq!(delivered, [] as [usize; 0]);
         let record = ordered_record(32, &mut queue);
         queue.queue(record, 30);
         queue
@@ -7227,7 +7227,7 @@ mod tests {
             .collect();
         let ids = super::recorded_build_ids_by_filename(events).unwrap();
         assert_eq!(ids.len(), 2);
-        assert!(ids["/object-0"].bytes.is_empty());
+        assert_eq!(ids["/object-0"].bytes, [] as [u8; 0]);
         assert_eq!(ids["/object-1"].bytes, [0; 20]);
     }
 
@@ -8077,7 +8077,7 @@ mod tests {
         inferno::collapse::perf::Folder::default()
             .collapse(std::io::Cursor::new(&script), &mut expected)
             .unwrap();
-        assert!(!expected.is_empty());
+        assert_ne!(expected, [] as [u8; 0]);
         let mut actual = Vec::new();
         super::write_fold_counts(direct.buffers.counts, &mut actual).unwrap();
         assert_eq!(
@@ -8774,7 +8774,7 @@ mod tests {
                 ));
                 output.write_sample_event(&mut state, &sample).unwrap();
             }
-            assert!(!output.buffers.counts.scratch_stack.is_empty());
+            assert_ne!(output.buffers.counts.scratch_stack, [] as [usize; 0]);
             super::EVENT_NAME_PARSES.with(|parses| assert_eq!(parses.get(), 0, "{name:?}"));
         }
     }
@@ -8987,7 +8987,7 @@ mod tests {
             .unwrap();
         let mut actual = Vec::new();
         super::write_fold_counts(buffers.counts, &mut actual).unwrap();
-        assert!(!expected.is_empty());
+        assert_ne!(expected, [] as [u8; 0]);
         assert_eq!(actual, expected);
     }
 
@@ -13071,7 +13071,7 @@ mod tests {
             .unwrap();
         let mut actual = Vec::new();
         super::write_fold_counts(output.buffers.counts, &mut actual).unwrap();
-        assert!(!expected.is_empty());
+        assert_ne!(expected, [] as [u8; 0]);
         assert_eq!(actual, expected);
     }
 
@@ -13192,8 +13192,9 @@ mod tests {
             ),
             vec![0x4000, 0x1233]
         );
-        assert!(
-            super::perf_accepted_object_unwind_frames(&test_regs(0), true, Vec::new()).is_empty()
+        assert_eq!(
+            super::perf_accepted_object_unwind_frames(&test_regs(0), true, Vec::new()),
+            [] as [u64; 0]
         );
     }
 
@@ -13225,7 +13226,10 @@ mod tests {
         );
         // A non-leaf-only sample with no accepted frames stays empty: the
         // sampled IP is never invented absent the leaf-only predicate.
-        assert!(super::perf_accepted_object_unwind_frames(&regs, false, Vec::new()).is_empty());
+        assert_eq!(
+            super::perf_accepted_object_unwind_frames(&regs, false, Vec::new()),
+            [] as [u64; 0]
+        );
     }
 
     #[test]

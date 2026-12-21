@@ -1,4 +1,6 @@
+use std::fmt::Write as _;
 use std::io::{ErrorKind, Write};
+use std::path::Path;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CliOutput {
@@ -65,5 +67,360 @@ fn write_all_or_ignore_broken_pipe(writer: &mut impl Write, bytes: &[u8]) -> std
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
         Err(error) => Err(error),
+    }
+}
+
+/// Stable machine-readable classifier carried by JSON failure envelopes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorReason {
+    MissingInput,
+    InvalidArgument,
+    InvalidData,
+    IncompatibleComparison,
+    PermissionDenied,
+    MissingTool,
+    UnsupportedOption,
+    Interrupted,
+    WorkloadFailed,
+    IoError,
+    InternalError,
+}
+
+impl ErrorReason {
+    /// Returns the stable `snake_case` name used in machine output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MissingInput => "missing_input",
+            Self::InvalidArgument => "invalid_argument",
+            Self::InvalidData => "invalid_data",
+            Self::IncompatibleComparison => "incompatible_comparison",
+            Self::PermissionDenied => "permission_denied",
+            Self::MissingTool => "missing_tool",
+            Self::UnsupportedOption => "unsupported_option",
+            Self::Interrupted => "interrupted",
+            Self::WorkloadFailed => "workload_failed",
+            Self::IoError => "io_error",
+            Self::InternalError => "internal_error",
+        }
+    }
+
+    /// Classifies an error by I/O kind first, then by the full message chain.
+    ///
+    /// Lossy heuristics are confined to this classifier; the original error is
+    /// never rewritten, so its text stays available to callers and tests.
+    #[must_use]
+    pub fn from_error(error: &(dyn std::error::Error + 'static)) -> Self {
+        let mut message = String::new();
+        let mut io_kind = None;
+        let mut current = Some(error);
+        while let Some(error) = current {
+            if io_kind.is_none() {
+                io_kind = error
+                    .downcast_ref::<std::io::Error>()
+                    .map(std::io::Error::kind);
+            }
+            if !message.is_empty() {
+                message.push_str(": ");
+            }
+            message.push_str(&error.to_string());
+            current = error.source();
+        }
+        if let Some(kind) = io_kind {
+            match kind {
+                ErrorKind::NotFound => return Self::MissingInput,
+                ErrorKind::PermissionDenied => return Self::PermissionDenied,
+                ErrorKind::Interrupted => return Self::Interrupted,
+                ErrorKind::InvalidData => {
+                    return if message.to_ascii_lowercase().contains("incompatible") {
+                        Self::IncompatibleComparison
+                    } else {
+                        Self::InvalidData
+                    };
+                }
+                _ => {}
+            }
+        }
+        Self::from_message(&message)
+    }
+
+    /// Classifies an error from its rendered message alone.
+    #[must_use]
+    pub fn from_message(message: &str) -> Self {
+        let lower = message.to_ascii_lowercase();
+        let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(*needle));
+        if lower.contains("incompatible") {
+            return Self::IncompatibleComparison;
+        }
+        if has(&[
+            "permission denied",
+            "not permitted",
+            "operation not permitted",
+            "requires root",
+            "cap_perfmon",
+            "sudo",
+        ]) {
+            return Self::PermissionDenied;
+        }
+        if has(&[
+            "not found on path",
+            "missing recorder",
+            "is required on macos",
+            "install the matching",
+            "no usable",
+            "tool not found",
+            "requires a usable",
+            "requires hotlap-addr2line",
+            "is required but was not found",
+        ]) {
+            return Self::MissingTool;
+        }
+        if has(&[
+            "not supported",
+            "unsupported",
+            "does not support",
+            "has no folded stacks",
+        ]) {
+            return Self::UnsupportedOption;
+        }
+        if has(&[
+            "cannot be combined",
+            "cannot be used with",
+            "cannot pair",
+            "is not allowed with",
+            "unexpected argument",
+            "invalid value",
+            "invalid argument",
+            "must be positive",
+            "requires a positive",
+            "requires a workload",
+            "requires a command",
+            "requires an async task collector",
+        ]) {
+            return Self::InvalidArgument;
+        }
+        if has(&["interrupted", "cancelled", "canceled"]) {
+            return Self::Interrupted;
+        }
+        if has(&[
+            "no such file",
+            "not found",
+            "does not contain",
+            "does not exist",
+        ]) {
+            return Self::MissingInput;
+        }
+        if has(&[
+            "workload",
+            "child exited",
+            "exited with",
+            "capture failed",
+            "recorder",
+        ]) {
+            return Self::WorkloadFailed;
+        }
+        if has(&["invalid", "malformed", "corrupt", "parse", "expected"]) {
+            return Self::InvalidData;
+        }
+        Self::InternalError
+    }
+
+    /// Returns the stage that usually produces this reason.
+    #[must_use]
+    pub const fn default_stage(self) -> ErrorStage {
+        match self {
+            Self::MissingTool
+            | Self::PermissionDenied
+            | Self::UnsupportedOption
+            | Self::InvalidArgument
+            | Self::MissingInput
+            | Self::IoError => ErrorStage::Preflight,
+            Self::InvalidData | Self::IncompatibleComparison => ErrorStage::Analyze,
+            Self::Interrupted | Self::WorkloadFailed | Self::InternalError => ErrorStage::Capture,
+        }
+    }
+
+    /// Returns an actionable remedy for non-JSON stderr, if one is known.
+    #[must_use]
+    pub const fn remedy(self) -> &'static str {
+        match self {
+            Self::MissingInput => {
+                "check that the input path exists, or pass an artifact directory written by `hotlap`"
+            }
+            Self::InvalidArgument => {
+                "run `hotlap <command> --help` to see valid arguments and values"
+            }
+            Self::InvalidData => {
+                "check that the input is a valid perf.data, folded-stack, flamegraph SVG, or artifact directory"
+            }
+            Self::IncompatibleComparison => {
+                "diff only captures with the same unit, measurement quantity, and scope; compare matching lanes"
+            }
+            Self::PermissionDenied => {
+                "re-run with the privileges the recorder needs (for example sudo for perf) or fix file permissions"
+            }
+            Self::MissingTool => {
+                "install the required profiler/tool, or select a backend that is available on this host"
+            }
+            Self::UnsupportedOption => {
+                "remove the conflicting option or choose a supported combination (`hotlap <command> --help`)"
+            }
+            Self::Interrupted => {
+                "the capture was interrupted; re-run if you need a complete recording"
+            }
+            Self::WorkloadFailed => {
+                "inspect the workload output under the artifact directory's stdout.log and stderr.log"
+            }
+            Self::IoError => {
+                "check filesystem permissions, free space, and that the path is readable"
+            }
+            Self::InternalError => {
+                "re-run the same command and report its stderr if it keeps failing"
+            }
+        }
+    }
+}
+
+/// Pipeline stage that produced a CLI failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ErrorStage {
+    CliParse,
+    Preflight,
+    Capture,
+    Analyze,
+    Plumbing,
+    Cargo,
+}
+
+impl ErrorStage {
+    /// Returns the stable `snake_case` name used in machine output.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CliParse => "cli_parse",
+            Self::Preflight => "preflight",
+            Self::Capture => "capture",
+            Self::Analyze => "analyze",
+            Self::Plumbing => "plumbing",
+            Self::Cargo => "cargo",
+        }
+    }
+}
+
+/// Formats a CLI failure for non-JSON stderr, naming the stage and a remedy.
+#[must_use]
+pub fn format_cli_error(error: &(dyn std::error::Error + 'static)) -> String {
+    let reason = ErrorReason::from_error(error);
+    let mut text = format!(
+        "error: {}: {}\n",
+        reason.default_stage().as_str(),
+        crate::folded::printable_field(&error.to_string())
+    );
+    let _ = writeln!(text, "hint: {}", reason.remedy());
+    text
+}
+
+/// Adds the failing operation and path to an I/O error while keeping its kind.
+#[must_use]
+pub fn with_path_context(context: &str, path: &Path, error: &std::io::Error) -> std::io::Error {
+    std::io::Error::new(
+        error.kind(),
+        format!("{context} '{}': {error}", path.display()),
+    )
+}
+
+/// Quotes a path for a POSIX shell only when it needs quoting.
+#[must_use]
+pub fn quote_path(path: &Path) -> String {
+    quote_shell_word(&path.to_string_lossy())
+}
+
+fn quote_shell_word(word: &str) -> String {
+    let safe = !word.is_empty()
+        && word.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'_' | b'-' | b'.' | b'/' | b':' | b'@' | b'%' | b'+' | b',' | b'='
+                )
+        });
+    if safe {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// Data for the post-capture completion report written to stderr.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CompletionSummary {
+    pub kind: String,
+    pub backend: String,
+    pub artifact_dir: std::path::PathBuf,
+    pub exit_code: u8,
+    pub workload_outcome: Option<crate::backends::WorkloadOutcome>,
+    pub duration_limited: bool,
+    pub duration_secs: Option<u32>,
+    pub loss_reported: bool,
+    pub flamegraph_available: bool,
+    pub lane: Option<String>,
+}
+
+impl CompletionSummary {
+    /// Renders the multi-line report with one runnable follow-up command.
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut text = String::new();
+        let _ = writeln!(
+            text,
+            "hotlap: {} capture complete ({})",
+            self.kind, self.backend
+        );
+        let _ = writeln!(text, "artifacts: {}", quote_path(&self.artifact_dir));
+        let _ = writeln!(text, "quality: {}", self.quality());
+        let _ = writeln!(text, "Next: {}", self.next_command());
+        text
+    }
+
+    fn quality(&self) -> String {
+        let mut quality = match self.workload_outcome {
+            Some(crate::backends::WorkloadOutcome::Completed(code)) => {
+                format!("workload exit {code}")
+            }
+            Some(crate::backends::WorkloadOutcome::DurationLimited) => self.duration_limited_text(),
+            Some(crate::backends::WorkloadOutcome::Interrupted) => {
+                "interrupted; capture may be partial".to_owned()
+            }
+            Some(crate::backends::WorkloadOutcome::Incomplete) => {
+                "incomplete capture; results may be partial".to_owned()
+            }
+            Some(crate::backends::WorkloadOutcome::Unobserved) => {
+                "recorder finished (workload unobserved)".to_owned()
+            }
+            None if self.duration_limited => self.duration_limited_text(),
+            None => format!("workload exit {}", self.exit_code),
+        };
+        if self.loss_reported {
+            quality.push_str("; loss counters reported (see summary.json; counters may overlap)");
+        }
+        quality
+    }
+
+    fn duration_limited_text(&self) -> String {
+        match self.duration_secs {
+            Some(secs) => format!("duration limited after {secs}s; capture may be partial"),
+            None => "duration limited; capture may be partial".to_owned(),
+        }
+    }
+
+    fn next_command(&self) -> String {
+        let dir = quote_path(&self.artifact_dir);
+        if let Some(lane) = &self.lane {
+            format!("hotlap analyze {dir} --lane {} top", quote_shell_word(lane))
+        } else if self.flamegraph_available {
+            format!("hotlap analyze {dir} top --self")
+        } else {
+            format!("hotlap plumbing summarize {dir}")
+        }
     }
 }

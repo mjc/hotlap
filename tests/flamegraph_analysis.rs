@@ -105,7 +105,10 @@ fn diffs_entries_by_function_name() {
 fn diff_aggregates_disjoint_occurrences_of_the_same_function() {
     let before = vec![entry("work", 60, 60.0), entry("work", 40, 40.0)];
     let after = vec![entry("work", 80, 80.0), entry("work", 20, 20.0)];
-    assert!(diff_flamegraphs(&before, &after, 0.01).is_empty());
+    assert_eq!(
+        diff_flamegraphs(&before, &after, 0.01),
+        [] as [hotlap::flamegraph::analysis::FlamegraphDelta; 0]
+    );
 }
 
 #[test]
@@ -503,7 +506,7 @@ fn analyze_binary_prints_compact_text_report_without_running_a_profiler() {
     assert!(report.contains("Exclusive categories (all samples)"));
     assert!(report.contains("Syscall coverage (rows may overlap)"));
     assert!(report.contains("Any syscall: 30 sample units"));
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr, [] as [u8; 0]);
 }
 
 #[test]

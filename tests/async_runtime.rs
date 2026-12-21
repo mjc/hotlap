@@ -413,7 +413,7 @@ fn cli_accepts_async_backend_and_console_addr_without_command() {
         Some("http://127.0.0.1:6669")
     );
     assert!(invocation.symbols);
-    assert!(invocation.command.is_empty());
+    assert_eq!(invocation.command, [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -464,7 +464,7 @@ fn cli_rejects_async_flags_on_non_async_kind_and_conflicting_options() {
     let error = hotlap::run_parsed_cli_with_runner_on_platform(bad_uri, &runner, "linux")
         .expect_err("https attach must fail");
     assert!(error.to_string().contains("TLS"));
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 fn run_isolated_without_tokio_console_bind(test_name: &str) -> bool {
@@ -604,7 +604,7 @@ fn explicit_tokio_console_backend_explains_missing_feature() {
     let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux")
         .expect_err("explicit tokio-console must fail without feature");
     assert!(error.to_string().contains("--features tokio-console"));
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -766,12 +766,12 @@ fn cargo_async_tokio_console_addr_attaches_without_building() {
         .into_profile_invocation(&runner)
         .expect("attach invocation");
     assert_eq!(invocation.kind, ProfileKind::Async);
-    assert!(invocation.command.is_empty());
+    assert_eq!(invocation.command, [] as [std::string::String; 0]);
     assert_eq!(
         invocation.tokio_console_addr.as_deref(),
         Some("http://127.0.0.1:6669")
     );
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -830,7 +830,7 @@ fn with_os_threads_rejects_non_async_and_missing_command() {
     let err = hotlap::run_parsed_cli_with_runner_on_platform(attach, &runner, "linux")
         .expect_err("attach --with-os-threads must fail");
     assert!(err.to_string().contains("requires a workload command"));
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -850,7 +850,7 @@ fn cargo_async_with_target_and_tokio_console_addr_does_not_skip_build() {
     let err = cmd
         .into_profile_invocation(&runner)
         .expect_err("explicit --target must not silently attach without building");
-    assert!(!err.to_string().is_empty());
+    assert_ne!(err.to_string(), "");
 }
 
 #[test]
@@ -949,7 +949,7 @@ fn dual_linux_uses_bpftrace_by_default_and_accepts_an_explicit_override() {
                 .to_string();
         if method == Some("perf-sched") {
             assert!(error.contains("no folded stacks"), "{error}");
-            assert!(runner.programs().is_empty());
+            assert_eq!(runner.programs(), [] as [&str; 0]);
         } else {
             assert!(error.contains("nonzero"), "{error}");
             assert_eq!(runner.programs(), ["bpftrace"]);
@@ -979,7 +979,7 @@ fn dual_rejects_an_occupied_hostname_before_starting_recorders() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("already"), "{error}");
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [&str; 0]);
 }
 
 #[cfg(feature = "tokio-console")]

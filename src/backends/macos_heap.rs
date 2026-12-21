@@ -670,7 +670,7 @@ mod tests {
                 .profile(&request)
                 .unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
-            assert!(runner.0.into_inner().unwrap().is_empty());
+            assert_eq!(runner.0.into_inner().unwrap(), [] as [String; 0]);
             assert!(
                 stale.iter().all(|path| path.exists()),
                 "wiped existing output directory for {expected}"

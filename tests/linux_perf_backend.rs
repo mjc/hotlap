@@ -338,7 +338,7 @@ fn linux_perf_backend_preflights_flamegraph_tool_before_perf_record() {
         .expect_err("missing inferno-flamegraph");
 
     assert!(error.to_string().contains("inferno-flamegraph"));
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
     assert!(!root.path().join("cpu/profile.raw.perf.data").exists());
 }
 
@@ -654,7 +654,7 @@ fn linux_perf_backend_reports_missing_threads_of_pid() {
     let error = backend.profile(&request).expect_err("missing threads");
 
     assert!(error.to_string().contains("no thread ids found"));
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 struct FakeThreadLister {

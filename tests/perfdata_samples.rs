@@ -626,7 +626,7 @@ fn callchain_parser_accepts_empty_user_stack_without_dynamic_size() {
     .expect("callchain");
 
     let stack = sample.user_stack.as_ref().expect("stack");
-    assert!(stack.bytes.is_empty());
+    assert_eq!(stack.bytes, [] as [u8; 0]);
     assert_eq!(stack.dynamic_size, 0);
 }
 

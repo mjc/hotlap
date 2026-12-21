@@ -735,10 +735,16 @@ mod tests {
             .expect("standalone profile summary");
         profile.threads[0].cpus = vec![0, 2];
         let folded = summarize_folded_stacks("sample;frame 11\n");
-        assert!(!profile.threads.is_empty());
-        assert!(!profile.threads[0].comm.is_empty());
-        assert!(!profile.threads[0].cpus.is_empty());
-        assert!(!profile.timeline.buckets.is_empty());
+        assert_ne!(
+            profile.threads,
+            [] as [crate::summary::threads::ThreadProfileSummary; 0]
+        );
+        assert_ne!(profile.threads[0].comm, "");
+        assert_ne!(profile.threads[0].cpus, [] as [u32; 0]);
+        assert_ne!(
+            profile.timeline.buckets,
+            [] as [crate::summary::timeline::TimelineBucket; 0]
+        );
 
         let summary = CpuProfileSummary::new(&folded, &profile);
         let mut expected = serde_json::to_value(&folded).expect("folded JSON");

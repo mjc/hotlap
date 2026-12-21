@@ -38,13 +38,13 @@ fn reconciles_launch_suspension_sleep_wake_exit_interrupted_and_concurrent_waits
     assert_eq!(b.raw_blocked.intervals, 4);
     assert_eq!(b.excluded_zero_origin_blocked.ns, 900);
     assert_eq!(b.excluded_zero_origin_blocked.intervals, 1);
-    assert!(!b.excluded_zero_origin_blocked.reason.is_empty());
+    assert_ne!(b.excluded_zero_origin_blocked.reason, "");
     assert_eq!(b.excluded_unknown.ns, 1015);
     assert_eq!(b.excluded_unknown.intervals, 1);
-    assert!(!b.excluded_unknown.reason.is_empty());
+    assert_ne!(b.excluded_unknown.reason, "");
     assert_eq!(b.excluded_terminated.ns, 500);
     assert_eq!(b.excluded_terminated.intervals, 1);
-    assert!(!b.excluded_terminated.reason.is_empty());
+    assert_ne!(b.excluded_terminated.reason, "");
 
     assert_eq!(b.charged_blocked.ns, 1740);
     assert_eq!(b.charged_blocked.intervals, 3);

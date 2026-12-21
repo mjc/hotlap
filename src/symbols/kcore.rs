@@ -459,7 +459,7 @@ mod tests {
                 resolver.resolve_frame_batch_with_metadata(&[request])
             }
             .unwrap();
-            assert!(frames[0].frames.is_empty());
+            assert_eq!(frames[0].frames, [] as [String; 0]);
             assert_eq!(frames[0].kernel_dso, SymbolDsoName::Unmapped);
         }
         assert!(source.prepared.lock().unwrap().is_none());

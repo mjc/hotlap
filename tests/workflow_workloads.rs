@@ -186,8 +186,8 @@ fn workload_usage_errors_cannot_be_mistaken_for_completed_measurements() {
         ] {
             let output = Command::new(&binary).args(args).output().unwrap();
             assert_eq!(output.status.code(), Some(2));
-            assert!(output.stdout.is_empty());
-            assert!(!output.stderr.is_empty());
+            assert_eq!(output.stdout, [] as [u8; 0]);
+            assert_ne!(output.stderr, [] as [u8; 0]);
         }
     }
 }
