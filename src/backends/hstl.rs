@@ -423,10 +423,12 @@ fn completion_for(
     recorder_status: Option<i32>,
     cancellation_signal: Option<i32>,
 ) -> ProfileCompletion {
-    let workload = match recorder_status {
-        Some(status) => WorkloadOutcome::Completed(status),
-        None if cancellation_signal.is_some() => WorkloadOutcome::Interrupted,
-        None => WorkloadOutcome::Incomplete,
+    let workload = if cancellation_signal.is_some() {
+        WorkloadOutcome::Interrupted
+    } else if let Some(status) = recorder_status {
+        WorkloadOutcome::Completed(status)
+    } else {
+        WorkloadOutcome::Incomplete
     };
     ProfileCompletion {
         recorder_status,
@@ -537,7 +539,8 @@ mod tests {
                 .any(|line| line.contains("no HSTL poll intervals"))
         );
         let text = std::fs::read_to_string(layout.summary_txt()).expect("summary text");
-        assert!(text.contains("instrumentation: os_threads"));
+        assert!(text.contains("instrumentation: none"));
+        assert!(text.contains("coverage: none"));
         assert!(text.contains("(no HSTL poll intervals recorded)"));
         assert!(text.contains("(no runtime metrics recorded)"));
     }
@@ -733,5 +736,17 @@ mod tests {
         assert!(result.manifest.artifacts.contains(&layout.run_json()));
         assert!(result.manifest.artifacts.contains(&layout.summary_json()));
         assert!(result.manifest.artifacts.contains(&layout.summary_txt()));
+    }
+
+    #[test]
+    fn completion_for_prioritizes_cancellation_over_exit_status() {
+        let interrupted = completion_for(Some(0), Some(130));
+        assert_eq!(interrupted.workload, WorkloadOutcome::Interrupted);
+        assert_eq!(interrupted.cancellation_signal, Some(130));
+        assert_eq!(interrupted.recorder_status, Some(0));
+
+        let completed = completion_for(Some(7), None);
+        assert_eq!(completed.workload, WorkloadOutcome::Completed(7));
+        assert_eq!(completed.cancellation_signal, None);
     }
 }

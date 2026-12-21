@@ -26,7 +26,7 @@ let
     commonArgs
     // {
       pname = "hotlap";
-      version = "0.1.0";
+      version = "0.2.0";
       cargoExtraArgs = "--bins";
       doCheck = false;
     }
@@ -36,7 +36,7 @@ craneLib.buildPackage (
   commonArgs
   // {
     pname = "hotlap";
-    version = "0.1.0";
+    version = "0.2.0";
     inherit cargoArtifacts;
     cargoExtraArgs = "--bins";
     doCheck = false;

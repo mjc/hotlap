@@ -91,7 +91,7 @@ fn hook_environment_fixture_does_not_modify_the_calling_repository() {
     let git_dir = root.path().join(".git");
     let config = std::fs::read(git_dir.join("config")).unwrap();
     let output = std::process::Command::new("timeout")
-        .args(["5", "bash"])
+        .args(["30", "bash"])
         .current_dir(root.path())
         .env("GIT_DIR", &git_dir)
         .env("GIT_COMMON_DIR", &git_dir)

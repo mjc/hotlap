@@ -278,8 +278,23 @@ fn runtime_error_stage(
     command_stage: output::ErrorStage,
     error: &(dyn std::error::Error + 'static),
 ) -> output::ErrorStage {
+    if let Some(stage) = output::find_error_stage(error) {
+        return stage;
+    }
     if command_stage == output::ErrorStage::Capture {
-        output::ErrorReason::from_error(error).default_stage()
+        match output::ErrorReason::from_error(error) {
+            output::ErrorReason::MissingTool
+            | output::ErrorReason::PermissionDenied
+            | output::ErrorReason::UnsupportedOption
+            | output::ErrorReason::InvalidArgument
+            | output::ErrorReason::MissingInput => output::ErrorStage::Preflight,
+            output::ErrorReason::InvalidData
+            | output::ErrorReason::IncompatibleComparison
+            | output::ErrorReason::Interrupted
+            | output::ErrorReason::WorkloadFailed
+            | output::ErrorReason::IoError
+            | output::ErrorReason::InternalError => output::ErrorStage::Capture,
+        }
     } else {
         command_stage
     }

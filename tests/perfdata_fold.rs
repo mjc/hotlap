@@ -2604,7 +2604,7 @@ fn kernel_only_recorded_chain_uses_user_maps_and_current_cfi_row_like_native_per
             std::fs::write(file.path(), &bytes).unwrap();
             let (script, expected) = native_script_and_fold(&bytes);
             assert_eq!(script.contains("2 [unknown]"), has_caller, "{script}");
-            assert!(!expected.is_empty());
+            assert_ne!(expected, "");
             let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
                 hotlap::symbols::RustAddr2lineResolver::new(),
             );
@@ -2722,7 +2722,7 @@ fn extends_recorded_kernel_user_callchain_with_dwarf_frames_like_native_perf() {
             .collapse(std::io::Cursor::new(script), &mut expected)
             .unwrap();
         let expected = String::from_utf8(expected).unwrap();
-        assert!(!expected.is_empty());
+        assert_ne!(expected, "");
         assert_eq!(fold_perfdata_callchains(&bytes).unwrap(), expected);
         assert_eq!(
             fold_perfdata_file_with_options(file.path(), FoldOptions::default()).unwrap(),
@@ -2774,7 +2774,7 @@ fn attached_thread_keeps_unmapped_initial_pc_like_native_perf_libdw() {
             );
             let (script, expected) = native_script_and_fold(&bytes);
             assert!(script.contains("20000 [unknown]"), "{script}");
-            assert!(!expected.is_empty());
+            assert_ne!(expected, "");
             assert_eq!(
                 fold_perfdata_callchains(&bytes).unwrap(),
                 expected,
@@ -2827,7 +2827,7 @@ fn attached_aarch64_unmapped_pc_keeps_lr_caller_like_native_perf_libdw() {
     assert!(script.contains("seed+0x0"), "{script}");
     assert!(script.contains("20000 [unknown]"), "{script}");
     assert!(script.contains("2ffff [unknown]"), "{script}");
-    assert!(!expected.is_empty());
+    assert_ne!(expected, "");
     let resolver = hotlap::symbols::PerfSymbolResolver::from_object_resolver(
         hotlap::symbols::RustAddr2lineResolver::new(),
     );
@@ -4063,7 +4063,7 @@ fn assert_native_x86_arch_fallback_return(
             .collapse(script.as_bytes(), &mut folded)
             .unwrap();
         let folded = String::from_utf8(folded).unwrap();
-        assert!(!folded.is_empty());
+        assert_ne!(folded, "");
         eprintln!("native {name}, inline={inline}:\n{script}FOLDED:\n{folded}");
         oracles.push((inline, folded));
     }
@@ -9143,7 +9143,7 @@ fn native_loaded_module_switch_discards_first_row_but_keeps_second_row() {
     assert!(!stderr.contains("/kcore for kernel data"), "{stderr}");
     assert!(script.contains("second+0x10 ([a])"), "{script}\n{stderr}");
     assert!(script.contains("[unknown] ([a])"), "{script}");
-    assert!(!native.is_empty());
+    assert_ne!(native, [] as [u8; 0]);
     assert_module_symbol_routes_match_native(root.path(), &bytes, &script, &native);
 }
 
@@ -9296,7 +9296,7 @@ fn native_module_miss_refresh_fold(root: &std::path::Path, inline: bool) -> Vec<
     inferno::collapse::perf::Folder::default()
         .collapse(script.as_bytes(), &mut folded)
         .unwrap();
-    assert!(!folded.is_empty());
+    assert_ne!(folded, [] as [u8; 0]);
     eprintln!(
         "native inline={inline}:\n{script}FOLDED:\n{}",
         String::from_utf8_lossy(&folded)
@@ -11574,7 +11574,7 @@ fn native_inline_range_tail(
         .collapse(std::io::Cursor::new(script.as_bytes()), &mut folded)
         .unwrap();
     let folded = String::from_utf8(folded).unwrap();
-    assert!(!folded.is_empty());
+    assert_ne!(folded, "");
     (script, folded)
 }
 
@@ -13710,7 +13710,7 @@ fn timed_sample_ip_with_a_newline_dso_preserves_inferno_state_across_samples() {
         "native script={}",
         String::from_utf8_lossy(&perf.stdout)
     );
-    assert!(native.is_empty());
+    assert_eq!(native, [] as [u8; 0]);
     let file_backed = fold_perfdata_file_with_options(
         &input,
         FoldOptions {
@@ -16596,12 +16596,12 @@ fn kcore_failed_cached_module_loading_preserves_first_cursor_then_replaces_maps(
                 [Some("first+0x10".into())]
             );
         } else {
-            assert!(
+            assert_eq!(
                 resolver
                     .resolve_frame_batch_with_metadata(std::slice::from_ref(&module))
                     .unwrap()[0]
-                    .frames
-                    .is_empty()
+                    .frames,
+                [] as [String; 0]
             );
             assert_eq!(
                 resolver
@@ -17135,7 +17135,10 @@ fn split_debug_module_metadata_retains_each_runtime_source_pair() {
                 lookup_section: u32::try_from(section.index().0).unwrap(),
             }]
         );
-        assert!(second.maps.is_empty());
+        assert_eq!(
+            second.maps,
+            [] as [hotlap::symbols::KernelModuleSectionMap; 0]
+        );
         // The native controls above establish opposite map effects for a
         // runtime ELF and a debug-only ELF. One shared symbol file must retain
         // both selections independently, including after removal or rewrite.

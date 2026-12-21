@@ -47,7 +47,7 @@ pub enum CliCommand {
     Profile(ProfileArgs),
     /// Report hotspots and category coverage from runs, folded stacks, or legacy SVGs.
     ///
-    /// Modes: top (default), search, syscalls, summary, diff.
+    /// Modes: full report (default when omitted), top, search, syscalls, summary, diff.
     Analyze(FlamegraphReportArgs),
     /// Low-level offline folding, rendering, parsing, and summarization commands.
     Plumbing {

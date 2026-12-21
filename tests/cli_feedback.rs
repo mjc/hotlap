@@ -282,7 +282,6 @@ fn does_not_support_overriding_classifies_as_unsupported_option_preflight() {
     assert_eq!(envelope["reason"], "unsupported_option");
     assert_eq!(envelope["stage"], "preflight");
 }
-
 #[test]
 fn format_cli_error_uses_explicit_stage_and_preserves_io_kind() {
     let source = std::io::Error::new(
@@ -344,5 +343,54 @@ fn analyze_missing_declared_stacks_matches_json_and_stderr_stage() {
     assert!(
         formatted.starts_with("error: analyze: "),
         "stdout={envelope}\nstderr={formatted}"
+    );
+}
+
+#[test]
+fn only_available_messages_classify_as_unsupported_option_preflight() {
+    for msg in [
+        "--async-backend is only available for async profiles",
+        "--offcpu-method is only available for offcpu and async profiles",
+        "--with-os-threads is only available for async profiles",
+        "--tokio-console-addr is only available for async profiles",
+        "`--runtime-hooks` is only supported with `cargo hotlap async`, not `cargo hotlap cpu`",
+    ] {
+        let raw = hotlap::json_error_envelope(msg);
+        let envelope: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(envelope["reason"], "unsupported_option", "msg={msg}");
+        assert_eq!(envelope["stage"], "preflight", "msg={msg}");
+    }
+}
+
+#[test]
+fn summary_prefixes_relative_hyphen_artifact_dir_with_dot_slash() {
+    let text = CompletionSummary {
+        artifact_dir: std::path::PathBuf::from("-run"),
+        flamegraph_available: true,
+        ..base_summary()
+    }
+    .render();
+    assert!(text.contains("hotlap analyze ./-run top --self"), "{text}");
+
+    let summarize_text = CompletionSummary {
+        artifact_dir: std::path::PathBuf::from("-run"),
+        flamegraph_available: false,
+        ..base_summary()
+    }
+    .render();
+    assert!(
+        summarize_text.contains("hotlap plumbing summarize ./-run"),
+        "{summarize_text}"
+    );
+
+    let lane_text = CompletionSummary {
+        artifact_dir: std::path::PathBuf::from("-run"),
+        lane: Some("tasks_busy".to_owned()),
+        ..base_summary()
+    }
+    .render();
+    assert!(
+        lane_text.contains("hotlap analyze ./-run --lane tasks_busy top"),
+        "{lane_text}"
     );
 }

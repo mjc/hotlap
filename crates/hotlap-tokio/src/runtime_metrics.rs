@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::runtime::{Handle, RuntimeMetrics};
+use tokio::runtime::{Handle, Id, RuntimeMetrics};
 
 const SAMPLER_THREAD_NAME: &str = "hotlap-rt-metrics";
 const LOCK_POISONED: &str = "runtime metrics writer lock poisoned";
@@ -119,6 +119,7 @@ impl RuntimeMetricsSnapshot {
 pub struct RuntimeMetricsRecorder {
     path: PathBuf,
     writer: Arc<Mutex<BufWriter<File>>>,
+    bound_runtime_id: Arc<Mutex<Option<Id>>>,
 }
 
 impl RuntimeMetricsRecorder {
@@ -153,6 +154,7 @@ impl RuntimeMetricsRecorder {
         Ok(Self {
             path,
             writer: Arc::new(Mutex::new(BufWriter::new(file))),
+            bound_runtime_id: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -186,6 +188,7 @@ impl RuntimeMetricsRecorder {
     ///
     /// Returns an error when the log file cannot be written or flushed.
     pub fn record_snapshot(&self, handle: &Handle) -> io::Result<RuntimeMetricsSnapshot> {
+        ensure_runtime_id(&self.bound_runtime_id, handle.id())?;
         record_snapshot_to(handle, &self.writer)
     }
 
@@ -199,12 +202,28 @@ impl RuntimeMetricsRecorder {
     ///
     /// The first error from the initial snapshot write, the sampler thread's
     /// writes, thread spawn, or thread join is retained and returned by
-    /// [`RuntimeMetricsGuard::finish`]. If the thread cannot be spawned, the
-    /// guard still records a final snapshot when it finishes.
+    /// [`RuntimeMetricsGuard::finish`]. A recorder is bound to the first
+    /// runtime ID it observes; passing a handle from a different runtime
+    /// returns a finished guard without spawning a sampler or writing snapshots,
+    /// and [`RuntimeMetricsGuard::finish`] surfaces `io::ErrorKind::InvalidInput`.
+    /// Call `finish()` explicitly so binding or write errors are never missed
+    /// on `Drop`. If the thread cannot be spawned, the guard still records a
+    /// final snapshot when it finishes.
     #[must_use]
     pub fn spawn_sampler(&self, handle: Handle, interval: Duration) -> RuntimeMetricsGuard {
         let interval = interval.max(MIN_SAMPLER_INTERVAL);
         let first_error = Arc::new(Mutex::new(None));
+        if let Err(err) = ensure_runtime_id(&self.bound_runtime_id, handle.id()) {
+            record_first_error(&first_error, &err);
+            return RuntimeMetricsGuard {
+                handle,
+                writer: Arc::clone(&self.writer),
+                first_error,
+                stop: None,
+                thread: None,
+                finished: true,
+            };
+        }
         if let Err(err) = record_snapshot_to(&handle, &self.writer) {
             record_first_error(&first_error, &err);
         }
@@ -263,13 +282,16 @@ impl RuntimeMetricsGuard {
     /// snapshot write, thread spawn, thread join, the final snapshot write, or
     /// the final flush.
     pub fn finish(mut self) -> io::Result<()> {
+        let already_finished = self.finished;
         self.finished = true;
-        self.stop_and_join();
-        if let Err(err) = record_snapshot_to(&self.handle, &self.writer) {
-            record_first_error(&self.first_error, &err);
-        }
-        if let Err(err) = flush_writer(&self.writer) {
-            record_first_error(&self.first_error, &err);
+        if !already_finished {
+            self.stop_and_join();
+            if let Err(err) = record_snapshot_to(&self.handle, &self.writer) {
+                record_first_error(&self.first_error, &err);
+            }
+            if let Err(err) = flush_writer(&self.writer) {
+                record_first_error(&self.first_error, &err);
+            }
         }
         take_first_error(&self.first_error)
     }
@@ -294,6 +316,24 @@ impl Drop for RuntimeMetricsGuard {
         let _ = record_snapshot_to(&self.handle, &self.writer);
         let _ = flush_writer(&self.writer);
     }
+}
+
+fn ensure_runtime_id(bound: &Mutex<Option<Id>>, runtime_id: Id) -> io::Result<()> {
+    let mut guard = bound
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = *guard
+        && existing != runtime_id
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "runtime metrics recorder is already bound to runtime {existing}, cannot record runtime {runtime_id}"
+            ),
+        ));
+    }
+    *guard = Some(runtime_id);
+    Ok(())
 }
 
 fn run_sampler(
@@ -548,6 +588,7 @@ mod tests {
         let recorder = RuntimeMetricsRecorder {
             path: path.clone(),
             writer: Arc::new(Mutex::new(BufWriter::new(file))),
+            bound_runtime_id: Arc::new(Mutex::new(None)),
         };
 
         let runtime = two_worker_runtime();
@@ -559,6 +600,32 @@ mod tests {
 
         std::fs::remove_file(&path).expect("remove log");
         runtime.shutdown_background();
+    }
+
+    #[test]
+    fn recorder_rejects_second_runtime() {
+        let path = temp_log_path("two-runtimes");
+        let recorder = RuntimeMetricsRecorder::to_path(&path).expect("recorder");
+        let first = two_worker_runtime();
+        let second = two_worker_runtime();
+
+        recorder
+            .record_snapshot(first.handle())
+            .expect("first runtime should succeed");
+        let err = recorder
+            .record_snapshot(second.handle())
+            .expect_err("second runtime must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let guard = recorder.spawn_sampler(second.handle().clone(), Duration::from_millis(1));
+        let sampler_err = guard
+            .finish()
+            .expect_err("sampler on second runtime must be rejected");
+        assert_eq!(sampler_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        std::fs::remove_file(&path).expect("remove log");
+        first.shutdown_background();
+        second.shutdown_background();
     }
 
     #[test]

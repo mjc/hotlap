@@ -64,14 +64,55 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy --all-targets -- -D warnings -W clippy::pedantic
+          cargo clippy --all-targets --features tokio-console -- -D warnings -W clippy::pedantic
       - name: Package and verify extracted crate
         run: |
           cargo package --locked
           target_dir="$PWD/target"
           tmp="$(mktemp -d)"
-          tar -xzf target/package/hotlap-0.1.0.crate -C "$tmp"
-          (cd "$tmp/hotlap-0.1.0" && CARGO_TARGET_DIR="$target_dir" cargo test --locked --test readme)
+          tar -xzf target/package/hotlap-0.2.0.crate -C "$tmp"
+          (cd "$tmp/hotlap-0.2.0" && CARGO_TARGET_DIR="$target_dir" cargo test --locked --test readme)
           rm -rf "$tmp"
+
+  hotlap-tokio:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/hotlap-tokio
+          shared-key: hotlap-tokio-1.100.1
+          cache-on-failure: true
+      - name: Format, Clippy, tests, and package for hotlap-tokio
+        run: |
+          m="crates/hotlap-tokio/Cargo.toml"
+          td="$PWD/target/hotlap-tokio"
+          cargo fmt --manifest-path "$m" --check
+          for flags in \
+            "--no-default-features" \
+            "" \
+            "--no-default-features --features tracing" \
+            "--features tracing"; do
+            # shellcheck disable=SC2086
+            cargo clippy --manifest-path "$m" --target-dir "$td" --all-targets $flags -- -D warnings -W clippy::pedantic
+            # shellcheck disable=SC2086
+            cargo test --manifest-path "$m" --target-dir "$td" $flags
+          done
+          if cargo check --manifest-path "$m" --target-dir "$td" --features runtime-hooks 2>&1; then
+            echo "expected --features runtime-hooks without tokio_unstable to fail" >&2
+            exit 1
+          fi
+          RUSTFLAGS="--cfg tokio_unstable" RUSTDOCFLAGS="--cfg tokio_unstable" \
+            cargo clippy --manifest-path "$m" --target-dir "$td" --all-targets --all-features -- -D warnings -W clippy::pedantic
+          RUSTFLAGS="--cfg tokio_unstable" RUSTDOCFLAGS="--cfg tokio_unstable" \
+            cargo test --manifest-path "$m" --target-dir "$td" --all-features
+          cargo package --manifest-path "$m" --target-dir "$td"
 
   macos:
     runs-on: macos-15

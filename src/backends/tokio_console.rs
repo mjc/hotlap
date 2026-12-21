@@ -1210,10 +1210,10 @@ fn parse_proc_net_ip_port(field: &str) -> Option<(std::net::IpAddr, u16)> {
         }
         32 => {
             let mut bytes = [0u8; 16];
-            for (chunk_idx, chunk) in bytes.chunks_exact_mut(4).enumerate() {
+            for (chunk_idx, chunk) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let start = chunk_idx * 8;
                 let word = u32::from_str_radix(&ip_hex[start..start + 8], 16).ok()?;
-                chunk.copy_from_slice(&word.to_le_bytes());
+                *chunk = word.to_le_bytes();
             }
             std::net::IpAddr::V6(std::net::Ipv6Addr::from(bytes))
         }

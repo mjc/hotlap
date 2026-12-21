@@ -9,7 +9,7 @@ flamegraph, or read the same evidence from a script or coding agent.
 
 After you change the program, record another profile and compare the two.
 
-Hot Lap 0.1.0 supports native profiling on Linux and macOS. It uses the
+Hot Lap 0.2.0 supports native profiling on Linux and macOS. It uses the
 profiling tools available on each platform and saves the recording, summaries,
 and analysis artifacts together. You can return to a capture after the
 program has exited.
@@ -24,9 +24,16 @@ Your application does not need to use Rust or link a profiling library.
 
 ## Install
 
-Install both executables from the `hotlap` crate once `0.1.0` is published on
-crates.io (with a Rust toolchain supporting the 2024 edition). Until then, use
+Install both executables (`hotlap` and `cargo-hotlap`, requires Rust 1.91 or
+newer / 2024 edition) from Git, or from crates.io once `0.2.0` is published.
+For local source or Nix builds, see
 [Installing from source and Nix](#installing-from-source-and-nix).
+
+```sh
+cargo install --git https://github.com/mjc/hotlap --bin hotlap --bin cargo-hotlap hotlap
+```
+
+Once `0.2.0` is published on crates.io:
 
 ```sh
 cargo install hotlap --locked
@@ -85,9 +92,10 @@ debug information and unwind metadata or frame pointers. Very short runs
 can finish before the sampler observes enough work.
 
 **Keep recordings you want to compare in separate directories.** The
-default output directory is `hotlap-runs/latest`. Reusing a directory
-removes previous Hot Lap artifacts when the directory is prepared for a
-new capture. A failed recording can leave an incomplete result.
+default output directory is `hotlap-runs/latest`. Reusing `--out` (or the
+default) removes previous Hot Lap generated artifacts when the directory is
+prepared for a new capture, so a rerun does not keep the old recording. A
+failed recording can leave an incomplete result.
 
 ## Choose a measurement
 
@@ -99,7 +107,7 @@ Start with the question you want to answer.
 | How much memory does it allocate and retain? | `hotlap memory` | Allocation counts, peak live heap, temporary allocations, reported leaks |
 | Which system calls take the longest? | `hotlap latency` | Call counts and cumulative time by system call |
 | Why are threads spending time off the CPU? | `hotlap offcpu` | Scheduler waits, scheduling delays, or blocked stacks, depending on the recorder |
-| Are my async runtime's tasks or worker threads waiting? | `hotlap async` | Task polls, busy/scheduled/idle time, and warnings with `--features tokio-console`, or OS worker-thread scheduling and waits |
+| Are my async runtime's tasks or worker threads waiting? | `hotlap async` | Poll intervals and runtime metrics with `--async-backend hstl` (stable `hotlap-tokio`), optional `tokio-console` task lanes, or OS worker-thread scheduling and waits |
 
 Each profiling command records one kind of measurement. Running another
 profiling command launches the workload again unless you explicitly attach
@@ -172,18 +180,24 @@ hotlap offcpu --offcpu-method perf-sched --out hotlap-runs/scheduler -- ./indexe
 hotlap offcpu --offcpu-method bpftrace --duration-secs 30 --out hotlap-runs/blocked -- ./indexer data/
 ```
 
-**Check whether the workload finished.** A `bpftrace` recording can stop
-the launched workload when its duration limit expires. The command can
-exit successfully with `"workload_outcome": "duration_limited"` in
-`summary.json`. Exclude incomplete workloads from performance comparisons.
+**Check whether the workload finished.** `--duration-secs` defaults to
+3,600 seconds. It bounds Linux `bpftrace` recordings (off-CPU, async
+OS-thread fallback, and dual captures), CPU attachment, and `tokio-console` or
+dual `hstl --with-os-threads` async captures. Standalone `--async-backend hstl`
+rejects `--duration-secs` before launching (pass `--with-os-threads` when you
+need a duration bound). A `bpftrace` recording can stop the launched workload
+when its
+duration limit expires, and the command can still exit `0` with
+`"workload_outcome": "duration_limited"` in `summary.json`. `perf sched` and a
+launched CPU workload are not stopped by this limit: `perf sched` runs until
+the workload exits, and a launched CPU command finishes on its own. Exclude
+duration-limited workloads from performance comparisons.
 
 For async applications, `hotlap async` defaults to `--async-backend auto`.
-When no task-level source is configured or Hot Lap was built without
-`--features tokio-console`, it falls back to the OS worker-thread recorders
-above, records `scope: "os_threads"` in `summary.json`, and records
-`fallback_reason` plus a scope line in `run.json` `diagnostics`. That
-fallback does not attribute waits to individual futures, tasks, or executor
-queues.
+When no task-level source is configured, it falls back to the OS worker-thread
+recorders above, records `scope: "os_threads"` in `summary.json`, and records
+`fallback_reason` plus a scope line in `run.json` `diagnostics`. That fallback
+does not attribute waits to individual futures, tasks, or executor queues.
 
 ```sh
 hotlap async --out hotlap-runs/workers -- ./indexer data/
@@ -192,11 +206,115 @@ hotlap plumbing summarize hotlap-runs/workers
 
 Pass `--async-backend os-threads` to force OS worker-thread profiling.
 
-#### Profile Tokio tasks (`console-subscriber`)
+#### Profile Tokio tasks on stable Rust (`hstl` / `hotlap-tokio`)
 
-Build or install Hot Lap with the optional `tokio-console` feature to collect
-task-level metrics over `console-subscriber`'s gRPC stream
-(`InstrumentService::WatchUpdates`) on Linux and macOS:
+The default `hotlap` build includes the native `hstl` backend. It requires
+neither `console-subscriber` nor `--cfg tokio_unstable`. Because `auto` does
+not select `hstl` automatically, pass `--async-backend hstl` explicitly.
+
+Add the `crates/hotlap-tokio` crate from this repository (or
+`hotlap-tokio = "0.2"` once published on crates.io) to your application's
+dependencies (default features enable `runtime-metrics`, with zero `RUSTFLAGS`),
+wrap futures with `instrument` or `spawn`, and flush on shutdown:
+
+```rust
+let recorder = hotlap_tokio::TaskStitchRecorder::from_env()?;
+let metrics = hotlap_tokio::RuntimeMetricsRecorder::from_env()?;
+let guard = metrics
+    .as_ref()
+    .map(|m| m.spawn_sampler(rt.handle().clone(), std::time::Duration::from_millis(250)));
+
+rt.block_on(async {
+    let task = match &recorder {
+        Some(rec) => rec.spawn("read_orders", work()),
+        None => tokio::spawn(work()),
+    };
+    let _ = task.await;
+});
+
+if let Some(guard) = guard {
+    guard.finish()?;
+}
+if let Some(rec) = &recorder {
+    rec.flush()?;
+}
+```
+
+Launch the workload through Hot Lap. It sets `HOTLAP_STITCH_LOG` and
+`HOTLAP_RUNTIME_METRICS_LOG` inside the run directory, records
+`profile.raw.task-stitch.hstl` and `profile.raw.runtime-metrics.jsonl`, and
+summarizes both:
+
+```sh
+hotlap async --async-backend hstl --out hotlap-runs/hstl -- ./my-app
+hotlap plumbing summarize hotlap-runs/hstl
+cargo hotlap async --async-backend hstl --out hotlap-runs/hstl-cargo
+```
+
+In `summary.json`, `instrumentation` records `runtime`, `instrumentation`,
+`coverage`, `tokio_unstable`, and `capabilities` so scripts and agents can tell
+`selected_futures` (`instrumented_futures`) apart from runtime-wide task
+observation. See [crates/hotlap-tokio/README.md](https://github.com/mjc/hotlap/blob/main/crates/hotlap-tokio/README.md)
+for `OnceLock` shutdown flushing and `HOTLAP_STITCH_MODE=summary`.
+
+To capture OS worker threads alongside the `hstl` stream (and, on macOS,
+stitch task labels into `stacks.stitched.folded` and the `stitched_os_threads`
+lane), pass `--with-os-threads`:
+
+```sh
+hotlap async --async-backend hstl --with-os-threads --out hotlap-runs/hstl-dual -- ./my-app
+```
+
+Linux dual capture requires permission to run `bpftrace` because `perf sched`
+does not provide folded stacks. On macOS, Hot Lap records System Trace with
+`xctrace`.
+
+#### Optional `hotlap-tokio` upgrades: `tracing` and `runtime-hooks`
+
+- **`tracing` feature (`features = ["tracing"]`)**: Install
+  `hotlap_tokio::layer_from_env()` or `hotlap_tokio::layer(&recorder)` in your
+  `tracing_subscriber` registry to emit active span segments into the `HSTL` v2
+  stream. Labels use static metadata only (`[span] <target>::<name>`); field
+  values are never recorded. Because spans can be entered in synchronous code or
+  during future `Drop`, `summary.json` marks these captures as `tracing_spans`
+  with `coverage: "enabled_spans"` rather than exact task polls.
+- **`runtime-hooks` feature (`features = ["runtime-hooks"]`)**: To capture
+  every task spawned on a runtime without wrapping individual futures, enable
+  `runtime-hooks` in `hotlap-tokio` and install hooks before building the
+  runtime:
+
+  ```rust
+  let recorder = hotlap_tokio::TaskStitchRecorder::from_env()?;
+  if let Some(recorder) = &recorder {
+      recorder.install(&mut builder);
+  }
+  ```
+
+  Call `recorder.register_label(task_id, "read_orders")` with a live task's
+  numeric ID to replace its default `file:line:col` spawn location label for
+  subsequent polls. Enabling `runtime-hooks` without `--cfg tokio_unstable`
+  fails to compile; it still runs on stable Rust (no nightly toolchain
+  required).
+
+  For Cargo targets, `cargo hotlap async --async-backend hstl --runtime-hooks`
+  preserves your existing `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, or
+  `.cargo/config.toml` flags, appends `--cfg tokio_unstable` only if absent,
+  and builds in an isolated `<target_dir>/hotlap-runtime-hooks` directory
+  (unless `CARGO_TARGET_DIR` is set). Pass `--async-backend hstl` so Hot Lap
+  records the `hstl` stream (add `--with-os-threads` to capture OS worker
+  threads alongside it). Hot Lap never injects `--cfg tokio_unstable`
+  automatically:
+
+  ```sh
+  cargo hotlap async --async-backend hstl --runtime-hooks --out hotlap-runs/runtime-hooks
+  ```
+
+#### Optional `tokio-console` integration (`console-subscriber`)
+
+To collect task-level scheduling delay, wake counts, and resource poll-op
+counters over `console-subscriber`'s gRPC stream
+(`InstrumentService::WatchUpdates`) on Linux and macOS, build or install Hot
+Lap with `--features tokio-console`:
 
 ```sh
 cargo install --path . --locked --features tokio-console
@@ -229,7 +347,7 @@ trailing command flags attaches directly without building or launching:
 
 ```sh
 RUSTFLAGS="--cfg tokio_unstable" cargo hotlap async --out hotlap-runs/tokio-cargo
-cargo hotlap async --tokio-console-addr http://127.0.0.1:6669 --out hotlap-runs/tokio-live
+cargo hotlap async --tokio-console-addr http://127.0.0.1:6669 --out hotlap-runs/tokio-live-cargo
 ```
 
 Task-level captures record `scope: "tasks"` in `summary.json` with per-task
@@ -240,23 +358,19 @@ resource poll-op counts, lint warnings, raw update metadata in
 interactive multi-lane `flamegraph.svg`. Each lane keeps its own scope, unit,
 and 0–100% zoom scale; do not sum across lanes or with OS worker-thread waits.
 `--async-endpoint <URI>` is the general alias for `--tokio-console-addr <URI>`.
-To capture OS worker threads and Tokio tasks simultaneously into one multi-lane
-`flamegraph.svg`, pass `--with-os-threads` with a workload command:
+To capture OS worker threads and `tokio-console` tasks simultaneously into one
+multi-lane `flamegraph.svg`, pass `--with-os-threads` with a workload command:
 
 ```sh
 hotlap async --async-backend tokio-console --with-os-threads --out hotlap-runs/dual -- ./my-app
 ```
 
-Linux dual capture requires permission to run `bpftrace`. Hot Lap selects it
-automatically because `perf sched` does not provide folded stacks. On macOS,
-Hot Lap records System Trace with `xctrace`. Both recorders can stop the
+For any `--with-os-threads` dual capture, check
+`measurement.dual_completion.exit_code` in `run.json` or the `--json` output.
+The `tasks` and `os_threads` entries under `dual_completion` report each
+recorder's status, workload outcome, and cancellation signal. The workload can
+exit successfully even if task collection fails. Both recorders can stop the
 launched workload when `--duration-secs` expires.
-
-For a dual capture, check `measurement.dual_completion.exit_code` in `run.json`
-or the `--json` output. The `tasks` and `os_threads` entries under
-`dual_completion` report each recorder's status, workload outcome, and
-cancellation signal. The workload can exit successfully even if task
-collection fails.
 
 Select one measurement when analyzing a multi-lane graph. Run
 `hotlap analyze hotlap-runs/dual` to list available lanes, then choose one
@@ -267,30 +381,11 @@ hotlap analyze hotlap-runs/dual --lane tasks_busy top
 hotlap analyze hotlap-runs/dual --lane tasks_scheduled search worker
 ```
 
-On macOS, you can also place task labels inside the worker-thread stacks.
-Add `crates/hotlap-tokio` to your application's dependencies, build with
-`RUSTFLAGS="--cfg tokio_unstable"`, and install the hooks before building
-the runtime.
-
-```rust
-let recorder = hotlap_tokio::TaskStitchRecorder::from_env()?;
-if let Some(recorder) = &recorder {
-    recorder.install(&mut builder);
-}
-```
-
-By default, tasks spawned at the same source location share a label. Call
-`recorder.register_label(task_id, "read_orders")` with the live task's numeric
-ID to label subsequent polls. Run with `--with-os-threads` so Hot Lap sets
-`HOTLAP_STITCH_LOG`. Hot Lap uses the recorded poll intervals in
-`profile.raw.task-stitch.hstl` to write `stacks.stitched.folded` and add the
-`stitched_os_threads` lane to `flamegraph.svg`.
-
-Attaching reports lifetime cumulative counters for
-retained tasks. Because Tokio drives `block_on` with a `ParkThread` waker that
-emits no `tokio::task::waker` events, `console-subscriber` folds inter-poll
-idle time into `block_on`'s `scheduled_ns`; Hot Lap flags that row, ranks
-it by `busy_ns`, and omits it from `stacks.tasks.scheduled.folded`.
+Attaching reports lifetime cumulative counters for retained tasks. Because
+Tokio drives `block_on` with a `ParkThread` waker that emits no
+`tokio::task::waker` events, `console-subscriber` folds inter-poll idle time
+into `block_on`'s `scheduled_ns`; Hot Lap flags that row, ranks it by
+`busy_ns`, and omits it from `stacks.tasks.scheduled.folded`.
 
 ## Compare a change
 
@@ -321,7 +416,7 @@ To check whether your change improved performance:
 5. Inspect the profiles for an explanation of the timing change. Check
    memory use or waiting time as well if the change could affect them.
 
-Hot Lap 0.1.0 compares flamegraph coverage. You supply the timing measurements
+Hot Lap 0.2.0 compares flamegraph coverage. You supply the timing measurements
 and decide whether an improvement exceeds normal variation.
 
 ## Profile a Rust project
@@ -361,7 +456,10 @@ Then run the application with that profile.
 cargo hotlap --profile profiling cpu -- --tui
 ```
 
-Hot Lap warns when a non-development build lacks debug information.
+`--profile profiling` requires this profile to exist in `Cargo.toml` (it
+inherits the release settings); Cargo fails if it is not defined.
+`debug = true` is equivalent to `debug = 2`. Hot Lap warns when a
+non-development build lacks debug information.
 
 ### Select a target
 
@@ -423,6 +521,7 @@ recording. The exact files depend on the recorder.
 | File | Contents |
 | --- | --- |
 | `run.json` | Command, target, platform, recorder, requested settings, available native measurement metadata, exit status, diagnostics, and artifact paths |
+| `capture.json` | Multi-collector capture record (schema v1): per-series quantity, unit, method, source, time window, clock domain, process lifetime, execution unit, stack, uncertainty, coverage, and observations |
 | `summary.txt` | Human-readable results for the selected measurement |
 | `summary.json` | Structured results for scripts and further analysis |
 | `flamegraph.svg` | Interactive flamegraph for CPU profiles and available stack-attributed waits |
@@ -468,8 +567,15 @@ things from end-to-end elapsed time.
 
 ### Analyze a flamegraph
 
-`hotlap analyze` accepts an Inferno SVG with exact frame geometry or a run
-directory containing `flamegraph.svg`.
+`hotlap analyze` reads recorded folded stacks directly from a run directory
+or a folded file such as `stacks.folded`, and prefers those source stacks over
+a rendered flamegraph. An Inferno SVG is still accepted as a legacy fallback,
+but pruned SVGs can omit narrow frames and lack exact recursion counts, sample
+order, timestamps, and recorder loss metadata.
+
+For a multi-lane capture, select one measurement with `--lane` (for example
+`tasks_busy`, `tasks_scheduled`, `stitched_os_threads`, or `os_threads`). A
+diff uses the same lane in both captures.
 
 ```sh
 hotlap analyze hotlap-runs/before
@@ -478,21 +584,23 @@ hotlap analyze hotlap-runs/before top --self --min-percent 0.5
 hotlap analyze hotlap-runs/before search parse
 hotlap analyze hotlap-runs/before syscalls
 hotlap analyze hotlap-runs/before summary
+hotlap analyze stacks.folded top --self
 hotlap analyze before.svg diff after.svg --self
 ```
 
 | Mode | Interpretation |
 | --- | --- |
 | `top` | Inclusive coverage, including work in callees. Rows can overlap. |
-| `top --self` | Coverage at the deepest visible frame. Frames omitted from the SVG cannot be recovered. |
+| `top --self` | Exact leaf-frame coverage from recorded folded stacks. Frames pruned from a legacy SVG fallback cannot be recovered. |
 | `search` | Case-insensitive substring search over function names. Supports `--self`. |
 | `syscalls` | Coverage of recognized syscall frames in the flamegraph. Use `hotlap latency` to measure syscall durations. |
 | `summary` | Exclusive categories that partition the recorded weight. |
-| `diff` | Percentage-point changes between two flamegraphs. Supports `--self`. |
+| `diff` | Percentage-point changes between two matched recordings. Rejects incompatible units, quantities, or scopes. Supports `--self`. |
 
 Use `--limit` to control the number of rows and `--min-percent` to filter
-small entries. For captures without a flamegraph, read the measurement
-summary instead.
+small entries. Text reports for `top`, `search`, `syscalls`, and `diff` print
+an explicit empty-state notice when filters match no rows. For captures without
+a flamegraph, read the measurement summary instead.
 
 ```sh
 hotlap plumbing summarize hotlap-runs/heap
@@ -522,14 +630,20 @@ or coding agent can inspect a saved recording without running the workload
 again.
 
 ```sh
-hotlap cpu --json --out hotlap-runs/automated -- ./indexer data/ > capture.json
+hotlap cpu --json --out hotlap-runs/automated -- ./indexer data/ > manifest.json
 hotlap analyze hotlap-runs/automated top --self --limit 10 --json > hotspots.json
 hotlap plumbing summarize hotlap-runs/automated --json > summary.json
 hotlap analyze hotlap-runs/before diff hotlap-runs/after --self --json > changes.json
 ```
 
-Profiling with `--json` returns the run manifest. Analysis and summary
-commands return their respective reports.
+Profiling with `--json` returns the run manifest. Non-JSON captures print a
+short completion summary (including a runnable `Next:` command) on stderr.
+Analysis and summary commands return their respective reports.
+
+Unsupported flags, attach targets, endpoints, and platform/mode combinations
+are validated before Cargo builds or modifies an existing `--out` directory.
+Non-JSON failures print an `error:` line with stage and message plus a `hint:`
+remedy on stderr.
 
 For a useful investigation, start with the manifest to establish what ran
 and how it was measured. Inspect the summary for coverage and missing
@@ -542,7 +656,10 @@ has this shape.
 ```json
 {
   "status": "failed",
-  "error": "Description of the failure"
+  "error": "Description of the failure",
+  "reason": "missing_input",
+  "stage": "preflight",
+  "exit_code": 1
 }
 ```
 
@@ -561,7 +678,7 @@ environment before recording.
 | Memory | `heaptrack`, `heaptrack_print` | `leaks`, `malloc_history` |
 | System calls | `strace` | Xcode `xctrace`, System Trace |
 | Off-CPU (and `async` OS-thread fallback) | `perf sched` or `bpftrace` | Xcode `xctrace`, System Trace |
-| Async (Tokio tasks) | Hot Lap built with `--features tokio-console`; target instrumented with `console-subscriber` and `RUSTFLAGS="--cfg tokio_unstable"` | Same as Linux (does not require `perf sched`, `bpftrace`, or Xcode) |
+| Async (Tokio tasks) | Default `hstl` backend with `crates/hotlap-tokio` (stable, zero `RUSTFLAGS`); optional `tracing` or `runtime-hooks` (`--cfg tokio_unstable`); optional `--features tokio-console` with `console-subscriber` and `--cfg tokio_unstable`. `--with-os-threads` also needs `bpftrace` | Same as Linux; `--with-os-threads` uses Xcode `xctrace` System Trace and stitches task labels into `stacks.stitched.folded` |
 
 ### Linux
 
@@ -583,7 +700,9 @@ default event, DWARF call graphs, and `rust-addr2line` symbolization.
 ### macOS
 
 Select a full Xcode installation with `xcode-select` and allow the required
-recording permissions.
+recording permissions. Outside the Nix development environment, verify the
+toolchain first: `xcode-select -p` should point at a full Xcode, and
+`xctrace version` should run on `PATH`.
 
 `xctrace` uses the settings of its recording template. Linux-specific
 sampling controls do not apply. CPU recordings preserve the native
@@ -600,6 +719,12 @@ uncompacted history. Long heap recordings can consume substantial disk
 space and memory. A process terminated before its exit capture may leave
 no memory graph.
 
+The memory recorder runs `leaks`, whose exit status is separate from the
+workload's. `leaks` exits `1` when it finds leaks and `0` for a clean scan, so
+a nonzero recorder status is not a failed workload. Check the workload's
+`exit_status` in `run.json` or `capture.json`, and the reported leaks in
+`summary.json`, to confirm the capture completed.
+
 ### Runtime and process coverage
 
 You can launch programs written in different languages through `hotlap`.
@@ -610,9 +735,11 @@ For example, a native profile of a Java, Python, or Node.js process may
 show the runtime's interpreter, JIT, allocator, or native libraries while
 missing the application methods that caused the work.
 
-Version 0.1.0 does not integrate runtime-specific profilers or reconstruct
-an entire process tree across every recorder. Check which process actually
-performs the work before interpreting a result.
+Version 0.2.0 supports Tokio profiling through the native `hstl` backend
+(`crates/hotlap-tokio`, including optional `tracing` and `runtime-hooks`) and
+optional `tokio-console`, but does not integrate JVM, Python, or Node.js
+runtime profilers or reconstruct an entire process tree across every recorder.
+Check which process actually performs the work before interpreting a result.
 
 ## Work with existing recordings
 
@@ -679,7 +806,7 @@ Peak RSS is the largest individual child peak, with medians for the SVG
 runs. Pipeline peaks are not summed. Folded output matched byte for byte
 on these recordings.
 
-On the current 0.1.0 release build, a single `hotlap plumbing fold` pass
+On the 0.1.0 release build, a single `hotlap plumbing fold` pass
 over that same 121,632,129,204-byte recording completed in 402.83 s
 (301.9 MB/s) with 78.8 MiB peak RSS—15.1× faster than the earlier
 6,085.565 s `perf script | inferno-collapse-perf` baseline (not re-run
@@ -748,7 +875,7 @@ The goal is to help a developer or coding agent start with an unfamiliar
 application, find an expensive operation, inspect the evidence behind it,
 and verify whether a change made the program faster and what it cost.
 
-The following capabilities are planned beyond 0.1.0.
+The following capabilities are planned beyond 0.2.0.
 
 - **A more complete first recording.** Detect which measurements the host
   supports, combine compatible measurements in one application run, and
@@ -770,7 +897,7 @@ The following capabilities are planned beyond 0.1.0.
   across hosts and preserve recent activity when a stall occurs.
 
 These are development goals. The commands documented above describe the
-current 0.1.0 interface.
+current 0.2.0 interface.
 
 ## Installing from source and Nix
 
@@ -780,11 +907,14 @@ From a checkout of [Hot Lap](https://github.com/mjc/hotlap):
 cargo install --path . --locked
 ```
 
-To install directly from the Git repository:
+To install directly from the Git repository, name the binaries you want. The
+`hotlap` crate provides both `hotlap` and `cargo-hotlap`:
 
 ```sh
-cargo install --git https://github.com/mjc/hotlap --locked
+cargo install --git https://github.com/mjc/hotlap --bin hotlap --bin cargo-hotlap hotlap
 ```
+
+For only the main executable, use `cargo install --git https://github.com/mjc/hotlap --bin hotlap hotlap`.
 
 The Nix flake provides packages for `x86_64-linux`, `aarch64-linux`,
 `x86_64-darwin`, and `aarch64-darwin`.
@@ -841,8 +971,15 @@ The pre-commit hook runs formatting, Clippy, the test suite, a release
 build of `hotlap`, native parity checks, and `nix flake check --no-build`.
 
 Native checks require the host's recording tools and permissions. Linux
-checks compare `perf` processing and flamegraph output. macOS checks
-include fresh `xctrace` CPU and heap recordings.
+checks compare `perf` processing and flamegraph output. On Darwin, the
+contributor parity gates are `nix flake check --no-build` and a fresh macOS
+heap parity capture.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for `hotlap` release notes and
+[crates/hotlap-tokio/CHANGELOG.md](https://github.com/mjc/hotlap/blob/main/crates/hotlap-tokio/CHANGELOG.md) for
+`hotlap-tokio`.
 
 ## License
 

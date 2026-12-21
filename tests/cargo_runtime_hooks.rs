@@ -435,6 +435,52 @@ fn runtime_hooks_prefers_legacy_config_over_config_toml() {
     );
 }
 
+#[test]
+fn runtime_hooks_prefers_target_config_over_build_env_rustflags() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project = temp.path().join("project");
+    let cargo_home = temp.path().join("cargo-home");
+    let target_dir = temp.path().join("target");
+    std::fs::create_dir_all(project.join(".cargo")).expect(".cargo");
+    std::fs::create_dir_all(&cargo_home).expect("cargo_home");
+    let manifest_path = write_basic_package(&project, "target-precedence");
+    let host = rustc_host_triple();
+    std::fs::write(
+        project.join(".cargo/config.toml"),
+        format!("[target.{host}]\nrustflags = [\"--cfg\", \"required_cfg\"]\n"),
+    )
+    .expect("config.toml");
+
+    let _env = ScopedEnvDir::enter(&project, &cargo_home, &target_dir);
+    // SAFETY: ENV_LOCK is held by `_env`.
+    unsafe {
+        std::env::set_var("CARGO_BUILD_RUSTFLAGS", "--cfg build_cfg");
+    }
+    let runner = CargoArtifactRunner::new(
+        &manifest_path,
+        "target-precedence",
+        &target_dir.join("release/target-precedence"),
+    );
+    let cli = CargoCli::try_parse_from(normalize_cargo_args([
+        "cargo",
+        "hotlap",
+        "async",
+        "--runtime-hooks",
+        "--manifest-path",
+        manifest_path.to_str().expect("utf8 manifest path"),
+    ]))
+    .expect("parse runtime-hooks async command");
+    let _invocation = cli
+        .command
+        .hotlap_command()
+        .into_profile_invocation(&runner)
+        .expect("runtime-hooks invocation");
+    assert_eq!(
+        captured_encoded_rustflags(&runner).as_deref(),
+        Some("--cfg\x1frequired_cfg\x1f--cfg\x1ftokio_unstable")
+    );
+}
+
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct ScopedEnvDir {
@@ -454,6 +500,7 @@ impl ScopedEnvDir {
             "CARGO_TARGET_DIR",
             "CARGO_ENCODED_RUSTFLAGS",
             "RUSTFLAGS",
+            "CARGO_BUILD_RUSTFLAGS",
             "CARGO_BUILD_TARGET",
         ];
         let prev_vars = keys
@@ -475,6 +522,10 @@ impl ScopedEnvDir {
         // SAFETY: ENV_LOCK serializes all cwd and environment mutations in this test binary.
         unsafe {
             std::env::remove_var("RUSTFLAGS");
+        }
+        // SAFETY: ENV_LOCK serializes all cwd and environment mutations in this test binary.
+        unsafe {
+            std::env::remove_var("CARGO_BUILD_RUSTFLAGS");
         }
         // SAFETY: ENV_LOCK serializes all cwd and environment mutations in this test binary.
         unsafe {

@@ -70,9 +70,8 @@ fn run() -> hotlap::backends::BackendResult<u8> {
 }
 
 fn cargo_error_stage(error: &(dyn std::error::Error + 'static)) -> hotlap::output::ErrorStage {
-    if error.to_string().to_ascii_lowercase().contains("cargo") {
-        hotlap::output::ErrorStage::Cargo
-    } else {
-        hotlap::output::ErrorReason::from_error(error).default_stage()
+    if let Some(stage) = hotlap::output::find_error_stage(error) {
+        return stage;
     }
+    hotlap::output::ErrorReason::from_error(error).default_stage()
 }
