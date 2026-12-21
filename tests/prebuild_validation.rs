@@ -430,7 +430,7 @@ fn backend_capabilities_table_matches_supported_platforms_and_controls() {
     let linux_cpu = backend_capabilities("linux", ProfileKind::Cpu).expect("linux cpu");
     assert_eq!(linux_cpu.backend, "linux_perf");
     assert!(linux_cpu.supports_pid && linux_cpu.supports_threads && linux_cpu.supports_frequency);
-    assert_eq!(linux_cpu.duration, DurationSupport::Always);
+    assert_eq!(linux_cpu.duration, DurationSupport::AttachOnly);
 
     let mac_cpu = macos_xctrace_capabilities(ProfileKind::Cpu, false);
     assert!(mac_cpu.supports_pid && !mac_cpu.supports_threads && !mac_cpu.supports_frequency);
@@ -443,6 +443,69 @@ fn backend_capabilities_table_matches_supported_platforms_and_controls() {
 
     assert!(backend_capabilities("freebsd", ProfileKind::Cpu).is_none());
     assert!(backend_capabilities("linux", ProfileKind::Async).is_none());
+}
+
+fn tokio_console_rejection_cases() -> Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
+    vec![
+        (
+            "linux",
+            vec![
+                "async",
+                "--bin",
+                "alpha",
+                "--with-os-threads",
+                "--no-symbols",
+            ],
+            vec!["--no-symbols", "bpftrace"],
+        ),
+        (
+            "linux",
+            vec![
+                "async",
+                "--bin",
+                "alpha",
+                "--tokio-console-addr",
+                "http://127.0.0.1:6669",
+                "--offcpu-method",
+                "bpftrace",
+            ],
+            vec!["--offcpu-method", "--tokio-console-addr"],
+        ),
+        (
+            "linux",
+            vec!["async", "--bin", "alpha", "--duration-secs", "0"],
+            vec!["--duration-secs"],
+        ),
+        (
+            "macos",
+            vec!["async", "--bin", "alpha", "--duration-secs", "0"],
+            vec!["--duration-secs"],
+        ),
+        (
+            "macos",
+            vec![
+                "async",
+                "--bin",
+                "alpha",
+                "--async-backend",
+                "tokio-console",
+                "--no-symbols",
+            ],
+            vec!["--no-symbols", "tokio_console"],
+        ),
+        (
+            "linux",
+            vec![
+                "async",
+                "--bin",
+                "alpha",
+                "--async-backend",
+                "tokio-console",
+                "--no-symbols",
+            ],
+            vec!["--no-symbols", "tokio_console"],
+        ),
+    ]
 }
 
 fn default_async_rejection_cases() -> Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
@@ -522,18 +585,13 @@ fn default_async_rejection_cases() -> Vec<(&'static str, Vec<&'static str>, Vec<
         ));
     }
     if cfg!(feature = "tokio-console") {
-        cases.push((
-            "linux",
-            vec![
-                "async",
-                "--bin",
-                "alpha",
-                "--with-os-threads",
-                "--no-symbols",
-            ],
-            vec!["--no-symbols", "bpftrace"],
-        ));
+        cases.extend(tokio_console_rejection_cases());
     }
+    cases.push((
+        "linux",
+        vec!["cpu", "--bin", "alpha", "--duration-secs", "5"],
+        vec!["--duration-secs", "linux_perf", "attach"],
+    ));
     cases
 }
 
@@ -729,5 +787,86 @@ fn linux_perf_backend_uses_shared_request_validator() {
             "expected `{expected}` in `{error}`"
         );
         assert_previous_run_intact(&previous);
+    }
+}
+
+#[test]
+fn linux_perf_duration_applies_only_to_attach_targets() {
+    use hotlap::backends::linux_perf::LinuxPerfBackend;
+    use hotlap::backends::{ProfileRequest, ProfilerBackend};
+    use hotlap::cli::{PerfCallGraph, PerfEvent, SymbolizerKind};
+
+    struct MissingToolAfterValidation;
+    impl CommandRunner for MissingToolAfterValidation {
+        fn run(&self, command: &CommandSpec) -> std::io::Result<CommandOutput> {
+            panic!("must not launch `{}`", command.program);
+        }
+
+        fn resolve_tool(&self, _: &ToolSpec) -> std::io::Result<ResolvedTool> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "sentinel missing tool",
+            ))
+        }
+    }
+
+    struct FixedThreadLister;
+    impl hotlap::platform::ThreadLister for FixedThreadLister {
+        fn thread_ids(&self, _pid: u32) -> std::io::Result<Vec<u32>> {
+            Ok(vec![101])
+        }
+    }
+
+    let root = tempfile::tempdir().expect("tempdir");
+    let previous = seed_previous_run(&root.path().join("latest"));
+    let base = ProfileRequest {
+        kind: ProfileKind::Cpu,
+        command: Vec::new(),
+        out_dir: root.path().join("latest"),
+        name: None,
+        json: false,
+        symbols: true,
+        symbolizer: SymbolizerKind::RustAddr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 5,
+        offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
+    };
+
+    let mut command_duration = base.clone();
+    command_duration.command = vec!["true".into()];
+    command_duration.duration_secs = 5;
+    let error = LinuxPerfBackend::new(&ForbidBuildAndLaunch)
+        .profile(&command_duration)
+        .expect_err("command-driven linux_perf must reject --duration-secs override")
+        .to_string();
+    assert!(error.contains("--duration-secs"), "{error}");
+    assert_previous_run_intact(&previous);
+
+    for (pid, tids, threads_of_pid) in [
+        (Some(99), Vec::new(), None),
+        (None, vec![101], None),
+        (None, Vec::new(), Some(99)),
+    ] {
+        let mut attach = base.clone();
+        attach.pid = pid;
+        attach.tids = tids;
+        attach.threads_of_pid = threads_of_pid;
+        attach.duration_secs = 5;
+        let error =
+            LinuxPerfBackend::with_thread_lister(&MissingToolAfterValidation, FixedThreadLister)
+                .profile(&attach)
+                .expect_err("attach should pass validation and stop at tool resolution")
+                .to_string();
+        assert!(
+            error.contains("sentinel missing tool"),
+            "attach mode rejected unexpectedly: {error}"
+        );
     }
 }

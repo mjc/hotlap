@@ -51,9 +51,9 @@ pub const LINUX_PERF_CAPABILITIES: BackendCapabilities = BackendCapabilities {
     supports_no_symbols: true,
     supports_symbols_override: true,
     supports_symbolizer: true,
-    duration: DurationSupport::Always,
+    duration: DurationSupport::AttachOnly,
     supports_offcpu_method: false,
-    unsupported_remedy: "remove the flag",
+    unsupported_remedy: "remove the flag; --duration-secs applies only to attach targets",
 };
 
 pub const HEAPTRACK_CAPABILITIES: BackendCapabilities = BackendCapabilities {
@@ -402,10 +402,11 @@ fn validate_async_controls(
     }
 
     let endpoint_requested = invocation.tokio_console_addr.is_some();
-    if (invocation.async_backend == Some(AsyncBackendChoice::TokioConsole) || endpoint_requested)
-        && invocation.duration_secs == 0
-    {
-        return Err("--duration-secs must be positive for tokio-console profiling".into());
+    if endpoint_requested && invocation.offcpu_method.is_some() && tokio_available {
+        return Err(
+            "--offcpu-method cannot be combined with --tokio-console-addr (async endpoint profiling)"
+                .into(),
+        );
     }
 
     let explicit_os_threads = invocation.async_backend == Some(AsyncBackendChoice::OsThreads);
@@ -413,8 +414,16 @@ fn validate_async_controls(
         && !endpoint_requested
         && invocation.offcpu_method.is_some()
         && invocation.async_backend != Some(AsyncBackendChoice::TokioConsole);
-    let auto_falls_back_to_os_threads =
-        !tokio_available && invocation.async_backend != Some(AsyncBackendChoice::TokioConsole);
+    let explicit_tokio_console = invocation.async_backend == Some(AsyncBackendChoice::TokioConsole);
+    if (explicit_tokio_console
+        || endpoint_requested
+        || (tokio_available && !explicit_os_threads && !linux_forced_offcpu))
+        && invocation.duration_secs == 0
+    {
+        return Err("--duration-secs must be positive for tokio-console profiling".into());
+    }
+
+    let auto_falls_back_to_os_threads = !tokio_available && !explicit_tokio_console;
     if explicit_os_threads || linux_forced_offcpu || auto_falls_back_to_os_threads {
         if auto_falls_back_to_os_threads
             && endpoint_requested
@@ -429,8 +438,8 @@ fn validate_async_controls(
         return validate_controls_with_caps(values, caps, check_command);
     }
 
-    // Tokio console (or auto mode with tokio-console compiled in): neither route supports
-    // sampling overrides, and Linux OS-thread fallback also rejects `--no-symbols`.
+    // Explicit tokio-console ignores native symbol resolution on both platforms; in auto
+    // mode on Linux, OS-thread fallback also rejects `--no-symbols`.
     let caps = BackendCapabilities {
         platform: if platform == "macos" {
             "macos"
@@ -438,13 +447,17 @@ fn validate_async_controls(
             "linux"
         },
         kind: ProfileKind::Async,
-        backend: "async",
+        backend: if explicit_tokio_console {
+            "tokio_console"
+        } else {
+            "async"
+        },
         supports_pid: false,
         supports_threads: false,
         supports_frequency: false,
         supports_event: false,
         supports_call_graph: false,
-        supports_no_symbols: platform != "linux",
+        supports_no_symbols: !explicit_tokio_console && platform != "linux",
         supports_symbols_override: true,
         supports_symbolizer: false,
         duration: DurationSupport::Always,
@@ -642,7 +655,10 @@ fn unsupported_control(
     let duration_unsupported = match caps.duration {
         DurationSupport::Always | DurationSupport::CommandWithLimit => false,
         DurationSupport::AttachOnly => {
-            values.pid.is_none() && values.duration_secs != DEFAULT_PROFILE_DURATION_SECS
+            values.pid.is_none()
+                && values.threads_of_pid.is_none()
+                && values.tids.is_empty()
+                && values.duration_secs != DEFAULT_PROFILE_DURATION_SECS
         }
         DurationSupport::Unsupported => values.duration_secs != DEFAULT_PROFILE_DURATION_SECS,
     };
