@@ -147,6 +147,7 @@ pub enum OffcpuChoice {
 pub enum AsyncBackendChoice {
     Auto,
     OsThreads,
+    Hstl,
     TokioConsole,
 }
 
@@ -191,7 +192,7 @@ pub struct RunArgs {
     /// Override automatic blocked-time recorder selection.
     #[arg(long, value_enum)]
     pub offcpu_method: Option<OffcpuChoice>,
-    /// Select async profiling backend (`auto`, `os-threads`, or `tokio-console`).
+    /// Select async profiling backend.
     #[arg(long, value_enum)]
     pub async_backend: Option<AsyncBackendChoice>,
     /// Attach to an async profiling endpoint (`http://...` or `file://localhost/...`).
@@ -385,7 +386,7 @@ pub struct ProfileArgs {
     /// Override automatic blocked-time recorder selection.
     #[arg(long, value_enum)]
     pub offcpu_method: Option<OffcpuChoice>,
-    /// Select async profiling backend (`auto`, `os-threads`, or `tokio-console`).
+    /// Select async profiling backend.
     #[arg(long, value_enum)]
     pub async_backend: Option<AsyncBackendChoice>,
     /// Attach to an async profiling endpoint (`http://...` or `file://localhost/...`).

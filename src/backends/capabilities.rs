@@ -363,7 +363,12 @@ fn validate_async_controls(
     let check_command = matches!(mode, ValidationMode::Direct);
     let attach_only = matches!(mode, ValidationMode::CargoPreBuild { attach_only: true });
     let values = ControlValues::from_invocation(invocation);
-    let tokio_available = !async_collectors().is_empty();
+    let tokio_available = async_collectors()
+        .iter()
+        .any(|c| c.backend_choice() == AsyncBackendChoice::TokioConsole);
+    if invocation.async_backend == Some(AsyncBackendChoice::Hstl) {
+        return validate_hstl_controls(invocation, values, platform, check_command);
+    }
 
     if invocation.with_os_threads {
         if invocation.async_backend == Some(AsyncBackendChoice::OsThreads) {
@@ -373,25 +378,11 @@ fn validate_async_controls(
         }
         if !tokio_available {
             return Err(
-                "--with-os-threads requires an async task collector (build hotlap with `--features tokio-console`)"
+                "--with-os-threads requires an async task collector (pass `--async-backend hstl` or build hotlap with `--features tokio-console`)"
                     .into(),
             );
         }
-        if invocation.duration_secs == 0 {
-            return Err("--duration-secs must be positive for dual capture".into());
-        }
-        if platform == "linux" && invocation.offcpu_method == Some(OffcpuChoice::PerfSched) {
-            return Err(
-                "perf-sched has no folded stacks for --with-os-threads; use --offcpu-method bpftrace"
-                    .into(),
-            );
-        }
-        let os_caps = match platform {
-            "macos" => macos_xctrace_capabilities(ProfileKind::Async, true),
-            "linux" => linux_offcpu_capabilities(OffcpuMethod::Bpftrace),
-            _ => unreachable!("platform checked above"),
-        };
-        return validate_controls_with_caps(values, os_caps, check_command);
+        return validate_dual_os_controls(invocation, values, platform, check_command);
     }
 
     if invocation.async_backend == Some(AsyncBackendChoice::TokioConsole) && !tokio_available {
@@ -465,6 +456,70 @@ fn validate_async_controls(
         unsupported_remedy: "remove the flag; async profiling does not support this override",
     };
     validate_controls_with_caps(values, caps, check_command && !endpoint_requested)
+}
+
+fn validate_hstl_controls(
+    invocation: &ProfileInvocation,
+    values: ControlValues,
+    platform: &str,
+    check_command: bool,
+) -> BackendResult<()> {
+    if invocation.tokio_console_addr.is_some() {
+        return Err(
+            "--async-endpoint / --tokio-console-addr cannot be combined with --async-backend hstl"
+                .into(),
+        );
+    }
+    if invocation.with_os_threads {
+        return validate_dual_os_controls(invocation, values, platform, check_command);
+    }
+    if invocation.offcpu_method.is_some() {
+        return Err("--offcpu-method cannot be combined with --async-backend hstl".into());
+    }
+    let caps = BackendCapabilities {
+        platform: if platform == "macos" {
+            "macos"
+        } else {
+            "linux"
+        },
+        kind: ProfileKind::Async,
+        backend: "hstl",
+        supports_pid: false,
+        supports_threads: false,
+        supports_frequency: false,
+        supports_event: false,
+        supports_call_graph: false,
+        supports_no_symbols: true,
+        supports_symbols_override: true,
+        supports_symbolizer: false,
+        duration: DurationSupport::Unsupported,
+        supports_offcpu_method: false,
+        unsupported_remedy: "standalone hstl does not enforce --duration-secs; remove the flag or pair with --with-os-threads",
+    };
+    validate_controls_with_caps(values, caps, check_command)
+}
+
+fn validate_dual_os_controls(
+    invocation: &ProfileInvocation,
+    values: ControlValues,
+    platform: &str,
+    check_command: bool,
+) -> BackendResult<()> {
+    if invocation.duration_secs == 0 {
+        return Err("--duration-secs must be positive for dual capture".into());
+    }
+    if platform == "linux" && invocation.offcpu_method == Some(OffcpuChoice::PerfSched) {
+        return Err(
+            "perf-sched has no folded stacks for --with-os-threads; use --offcpu-method bpftrace"
+                .into(),
+        );
+    }
+    let os_caps = match platform {
+        "macos" => macos_xctrace_capabilities(ProfileKind::Async, true),
+        "linux" => linux_offcpu_capabilities(OffcpuMethod::Bpftrace),
+        _ => unreachable!("platform checked above"),
+    };
+    validate_controls_with_caps(values, os_caps, check_command)
 }
 
 #[derive(Clone, Copy)]

@@ -1,0 +1,737 @@
+//! Native `hstl` async collector backed by the stable `hotlap-tokio` recorder.
+//!
+//! This backend launches the workload with `HOTLAP_STITCH_LOG` and
+//! `HOTLAP_RUNTIME_METRICS_LOG` pointed at artifacts inside the run directory,
+//! then summarizes the poll-interval stream and the runtime metrics sidecar.
+//! It needs neither `console-subscriber` nor a gRPC endpoint.
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+use crate::artifacts::ArtifactLayout;
+use crate::backends::async_runtime::{
+    ASYNC_TASKS_SCOPE, AsyncCollector, AsyncProbeResult, AsyncRuntimeKind,
+};
+use crate::backends::async_scope::{AsyncInstrumentationInfo, HstlEvidence};
+use crate::backends::runtime_metrics::{
+    RUNTIME_METRICS_LOG_ENV, RuntimeMetricsSummary, render_runtime_metrics_text,
+    summarize_runtime_metrics_path,
+};
+use crate::backends::task_stitch::{
+    DEFAULT_LONG_POLL_THRESHOLDS_NS, STITCH_LOG_ENV, StitchLogSummary, analyze_stitch_log_path,
+};
+use crate::backends::{
+    BackendResult, ProfileCompletion, ProfileRequest, ProfileResult, WorkloadOutcome,
+};
+use crate::capture::CaptureRecord;
+use crate::cli::AsyncBackendChoice;
+use crate::manifest::{BackendName, NativeMeasurement, RunManifest};
+use crate::process::{CommandRunner, CommandSpec, RealCommandRunner};
+
+/// Name of the HSTL poll-interval artifact inside the run directory.
+pub const HSTL_STITCH_FILE: &str = "task-stitch.hstl";
+/// Name of the runtime metrics sidecar artifact inside the run directory.
+pub const HSTL_RUNTIME_METRICS_FILE: &str = "runtime-metrics.jsonl";
+
+const DUAL_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
+const NO_DATA_WARNING: &str = "no HSTL poll intervals or runtime metrics were recorded; call flush() on shutdown and use hotlap_tokio::TaskStitchRecorder / RuntimeMetricsRecorder to write them";
+
+/// Native async collector for the stable `hotlap-tokio` HSTL recorder.
+#[derive(Debug, Default)]
+pub struct HstlBackend;
+
+impl AsyncCollector for HstlBackend {
+    fn backend_choice(&self) -> AsyncBackendChoice {
+        AsyncBackendChoice::Hstl
+    }
+
+    fn runtime(&self) -> AsyncRuntimeKind {
+        AsyncRuntimeKind::Tokio
+    }
+
+    fn probe(&self, request: &ProfileRequest) -> AsyncProbeResult {
+        if request.command.is_empty() {
+            return AsyncProbeResult::Unavailable {
+                reason: "hstl instruments a launched workload and cannot attach to an endpoint"
+                    .to_owned(),
+                remediation:
+                    "pass a workload after `--`, or use `--async-backend os-threads` for OS-thread profiling"
+                        .to_owned(),
+            };
+        }
+        AsyncProbeResult::Available {
+            runtime: AsyncRuntimeKind::Tokio,
+            endpoint: None,
+            reason: "hstl task stitch collector can instrument the launched command".to_owned(),
+        }
+    }
+
+    fn collect(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
+        self.collect_with_runner(request, &RealCommandRunner::default())
+    }
+
+    fn collect_dual(
+        &self,
+        request: &ProfileRequest,
+        _pid_path: &Path,
+        os_done: &std::sync::atomic::AtomicBool,
+    ) -> BackendResult<ProfileResult> {
+        while !os_done.load(Ordering::Acquire) {
+            std::thread::sleep(DUAL_WAIT_INTERVAL);
+        }
+        let layout = ArtifactLayout::new(request.out_dir.clone());
+        layout.prepare()?;
+        let command_line = if request.command.is_empty() {
+            "dual capture: OS worker-thread recorder owns the workload".to_owned()
+        } else {
+            request.command.join(" ")
+        };
+        std::fs::write(layout.command_txt(), format!("{command_line}\n"))?;
+        let manifest = dual_manifest(request, &layout, self.runtime())?;
+        Ok(ProfileResult {
+            layout,
+            manifest,
+            // The OS recorder owns the workload in dual mode, so report a
+            // successful task collector and let `combined_completion` defer to
+            // the OS-thread result.
+            completion: ProfileCompletion::from_recorder(Some(0), None),
+        })
+    }
+}
+
+impl HstlBackend {
+    /// Launches `request.command` with HSTL logging enabled and summarizes the
+    /// produced artifacts using `runner`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request is not a command-driven workload, the
+    /// workload cannot be launched, or an artifact cannot be written or
+    /// summarized.
+    pub fn collect_with_runner(
+        &self,
+        request: &ProfileRequest,
+        runner: &impl CommandRunner,
+    ) -> BackendResult<ProfileResult> {
+        request.ensure_command_target("hstl")?;
+        let started_at_unix_ms = unix_ms_now();
+        let layout = ArtifactLayout::new(request.out_dir.clone());
+        layout.prepare()?;
+        let stitch_path = layout.raw_profile(HSTL_STITCH_FILE);
+        let metrics_path = layout.raw_profile(HSTL_RUNTIME_METRICS_FILE);
+        let command = CommandSpec::new(&request.command[0])
+            .args(&request.command[1..])
+            .env(STITCH_LOG_ENV, stitch_path.display().to_string())
+            .env(RUNTIME_METRICS_LOG_ENV, metrics_path.display().to_string())
+            .capture_output();
+        let output = runner.run(&command)?;
+        std::fs::write(layout.stdout_log(), &output.stdout)?;
+        std::fs::write(layout.stderr_log(), &output.stderr)?;
+        std::fs::write(
+            layout.command_txt(),
+            format!("{}\n", request.command.join(" ")),
+        )?;
+        std::fs::write(layout.tool_errors_log(), &output.stderr)?;
+        let cancellation = runner.cancellation_signal();
+        let completion = completion_for(output.status_code, cancellation);
+        let manifest = hstl_manifest(
+            request,
+            &layout,
+            started_at_unix_ms,
+            output.status_code,
+            self.runtime(),
+        )?;
+        finalize_hstl_artifacts(
+            layout,
+            request,
+            manifest,
+            completion,
+            &stitch_path,
+            &metrics_path,
+        )
+    }
+}
+
+/// Summary document written to `summary.json` for an HSTL capture.
+#[derive(Debug, Serialize)]
+pub struct HstlSummary<'a> {
+    pub instrumentation: &'a AsyncInstrumentationInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stitch: Option<&'a StitchLogSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_metrics: Option<&'a RuntimeMetricsSummary>,
+    pub warnings: &'a [String],
+    pub diagnostics: &'a [String],
+    pub workload_outcome: WorkloadOutcome,
+}
+
+/// Finalizes HSTL artifacts (including `summary.json`, `summary.txt`, `run.json`,
+/// and `capture.json`) after a standalone or dual capture.
+///
+/// # Errors
+///
+/// Returns an error if the HSTL stream or runtime metrics sidecar cannot be
+/// parsed, or if writing artifacts fails.
+pub fn finalize_hstl_artifacts(
+    layout: ArtifactLayout,
+    request: &ProfileRequest,
+    manifest: RunManifest,
+    completion: ProfileCompletion,
+    stitch_path: &Path,
+    metrics_path: &Path,
+) -> BackendResult<ProfileResult> {
+    finalize_hstl_artifacts_with_os_threads(
+        layout,
+        request,
+        manifest,
+        completion,
+        stitch_path,
+        metrics_path,
+        false,
+    )
+}
+
+/// Same as [`finalize_hstl_artifacts`] while recording whether OS-thread
+/// stacks were captured alongside the HSTL stream.
+///
+/// # Errors
+///
+/// Returns an error if the HSTL stream or runtime metrics sidecar cannot be
+/// parsed, or if writing artifacts fails.
+pub fn finalize_hstl_artifacts_with_os_threads(
+    layout: ArtifactLayout,
+    _request: &ProfileRequest,
+    mut manifest: RunManifest,
+    completion: ProfileCompletion,
+    stitch_path: &Path,
+    metrics_path: &Path,
+    has_os_threads: bool,
+) -> BackendResult<ProfileResult> {
+    let stitch = load_stitch_summary(stitch_path)?;
+    let runtime_metrics = load_runtime_metrics(metrics_path)?;
+    let truncated_tail = stitch
+        .as_ref()
+        .is_some_and(|summary| summary.truncated_tail_dropped)
+        || runtime_metrics
+            .as_ref()
+            .is_some_and(|summary| summary.truncated_tail_dropped);
+    let has_poll_intervals = stitch
+        .as_ref()
+        .is_some_and(|summary| summary.overall.count > 0);
+    let instrumentation = AsyncInstrumentationInfo::for_hstl(HstlEvidence {
+        has_runtime_metrics: runtime_metrics.is_some(),
+        has_poll_intervals,
+        has_os_threads,
+        has_runtime_hooks: stitch
+            .as_ref()
+            .is_some_and(|summary| summary.has_runtime_hooks || summary.spawn_events > 0),
+        has_tracing_spans: stitch
+            .as_ref()
+            .is_some_and(|summary| summary.has_tracing_spans || stitch_has_tracing_spans(summary)),
+    });
+    let mut warnings = instrumentation.coverage_warnings(truncated_tail);
+    if !has_poll_intervals && runtime_metrics.is_none() {
+        warnings.push(NO_DATA_WARNING.to_owned());
+    }
+    manifest.diagnostics.extend(warnings.iter().cloned());
+    manifest.ended_at_unix_ms = Some(unix_ms_now());
+    {
+        let summary = HstlSummary {
+            instrumentation: &instrumentation,
+            stitch: stitch.as_ref(),
+            runtime_metrics: runtime_metrics.as_ref(),
+            warnings: &warnings,
+            diagnostics: &manifest.diagnostics,
+            workload_outcome: completion.workload,
+        };
+        write_hstl_summary(
+            &layout,
+            &summary,
+            &instrumentation,
+            stitch.as_ref(),
+            runtime_metrics.as_ref(),
+        )?;
+    }
+    for path in [
+        layout.run_json(),
+        layout.summary_json(),
+        layout.summary_txt(),
+    ] {
+        if !manifest.artifacts.contains(&path) {
+            manifest.artifacts.push(path);
+        }
+    }
+    for path in [stitch_path, metrics_path] {
+        if is_non_empty_file(path) && !manifest.artifacts.contains(&path.to_path_buf()) {
+            manifest.artifacts.push(path.to_path_buf());
+        }
+    }
+    let capture = CaptureRecord::from_legacy_manifest(&manifest);
+    capture.publish_manifest_and_capture(&layout, &mut manifest)?;
+    Ok(ProfileResult {
+        layout,
+        manifest,
+        completion,
+    })
+}
+
+fn load_stitch_summary(path: &Path) -> BackendResult<Option<StitchLogSummary>> {
+    if !is_non_empty_file(path) {
+        return Ok(None);
+    }
+    Ok(Some(analyze_stitch_log_path(
+        path,
+        &DEFAULT_LONG_POLL_THRESHOLDS_NS,
+    )?))
+}
+
+fn load_runtime_metrics(path: &Path) -> BackendResult<Option<RuntimeMetricsSummary>> {
+    if !is_non_empty_file(path) {
+        return Ok(None);
+    }
+    Ok(Some(summarize_runtime_metrics_path(path)?))
+}
+
+fn stitch_has_tracing_spans(summary: &StitchLogSummary) -> bool {
+    summary
+        .by_task
+        .iter()
+        .any(|task| task.label.starts_with("[span] "))
+}
+
+fn write_hstl_summary(
+    layout: &ArtifactLayout,
+    summary: &HstlSummary<'_>,
+    instrumentation: &AsyncInstrumentationInfo,
+    stitch: Option<&StitchLogSummary>,
+    runtime_metrics: Option<&RuntimeMetricsSummary>,
+) -> BackendResult<()> {
+    let json = serde_json::to_string_pretty(summary)?;
+    std::fs::write(layout.summary_json(), format!("{json}\n"))?;
+    std::fs::write(
+        layout.summary_txt(),
+        render_hstl_text(instrumentation, stitch, runtime_metrics, summary.warnings),
+    )?;
+    Ok(())
+}
+
+fn render_hstl_text(
+    instrumentation: &AsyncInstrumentationInfo,
+    stitch: Option<&StitchLogSummary>,
+    runtime_metrics: Option<&RuntimeMetricsSummary>,
+    warnings: &[String],
+) -> String {
+    let mut out = instrumentation.render_text();
+    out.push_str("\nTask stitch\n");
+    match stitch {
+        Some(summary) => out.push_str(&summary.text()),
+        None => out.push_str("(no HSTL poll intervals recorded)\n"),
+    }
+    out.push_str("\nRuntime metrics\n");
+    match runtime_metrics {
+        Some(summary) => out.push_str(&render_runtime_metrics_text(summary)),
+        None => out.push_str("(no runtime metrics recorded)\n"),
+    }
+    if !warnings.is_empty() {
+        out.push_str("\nWarnings\n");
+        for warning in warnings {
+            let _ = writeln!(out, "- {warning}");
+        }
+    }
+    out
+}
+
+fn hstl_manifest(
+    request: &ProfileRequest,
+    layout: &ArtifactLayout,
+    started_at_unix_ms: u128,
+    exit_status: Option<i32>,
+    runtime: AsyncRuntimeKind,
+) -> BackendResult<RunManifest> {
+    Ok(RunManifest {
+        name: request.name.clone(),
+        command: request.command.clone(),
+        cwd: std::env::current_dir()?,
+        profile_kind: request.kind,
+        requested_backend: BackendName::Hstl,
+        actual_backend: BackendName::Hstl,
+        fallback_reason: None,
+        platform: std::env::consts::OS.to_owned(),
+        started_at_unix_ms,
+        ended_at_unix_ms: Some(unix_ms_now()),
+        exit_status,
+        requested_controls: request.requested_controls(),
+        measurement: Some(async_measurement(runtime, None)),
+        record_target: "command".to_owned(),
+        duration_secs: None,
+        tool_versions: Vec::new(),
+        artifacts: layout.standard_manifest_artifacts(),
+        diagnostics: vec!["hstl task stitch collector executed".to_owned()],
+    })
+}
+
+fn dual_manifest(
+    request: &ProfileRequest,
+    layout: &ArtifactLayout,
+    runtime: AsyncRuntimeKind,
+) -> BackendResult<RunManifest> {
+    let now = unix_ms_now();
+    Ok(RunManifest {
+        name: request.name.clone(),
+        command: request.command.clone(),
+        cwd: std::env::current_dir()?,
+        profile_kind: request.kind,
+        requested_backend: BackendName::Hstl,
+        actual_backend: BackendName::Hstl,
+        fallback_reason: None,
+        platform: std::env::consts::OS.to_owned(),
+        started_at_unix_ms: now,
+        ended_at_unix_ms: Some(now),
+        exit_status: None,
+        requested_controls: request.requested_controls(),
+        measurement: Some(async_measurement(runtime, None)),
+        record_target: "command_dual".to_owned(),
+        duration_secs: None,
+        tool_versions: Vec::new(),
+        artifacts: vec![layout.command_txt()],
+        diagnostics: vec![
+            "hstl dual capture: OS worker-thread recorder owns the workload".to_owned(),
+        ],
+    })
+}
+
+fn async_measurement(
+    runtime: AsyncRuntimeKind,
+    dual_completion: Option<crate::manifest::DualCompletion>,
+) -> NativeMeasurement {
+    NativeMeasurement::AsyncRuntime {
+        runtime: runtime.as_str().to_owned(),
+        collector: "hstl".to_owned(),
+        scope: ASYNC_TASKS_SCOPE.to_owned(),
+        unit: "nanoseconds".to_owned(),
+        method: "hstl_poll_intervals".to_owned(),
+        dual_completion,
+    }
+}
+
+fn completion_for(
+    recorder_status: Option<i32>,
+    cancellation_signal: Option<i32>,
+) -> ProfileCompletion {
+    let workload = match recorder_status {
+        Some(status) => WorkloadOutcome::Completed(status),
+        None if cancellation_signal.is_some() => WorkloadOutcome::Interrupted,
+        None => WorkloadOutcome::Incomplete,
+    };
+    ProfileCompletion {
+        recorder_status,
+        workload,
+        cancellation_signal,
+    }
+}
+
+fn is_non_empty_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
+fn unix_ms_now() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backends::async_runtime::AsyncProbeResult;
+    use crate::cli::{PerfCallGraph, PerfEvent, ProfileKind};
+    use crate::symbols::SymbolizerKind;
+
+    fn request(dir: &Path, command: Vec<String>) -> ProfileRequest {
+        ProfileRequest {
+            kind: ProfileKind::Async,
+            command,
+            out_dir: dir.to_path_buf(),
+            name: Some("hstl-test".to_owned()),
+            json: false,
+            symbols: false,
+            symbolizer: SymbolizerKind::Addr2line,
+            frequency: 99,
+            event: PerfEvent::Default,
+            call_graph: PerfCallGraph::Fp,
+            pid: None,
+            tids: Vec::new(),
+            threads_of_pid: None,
+            duration_secs: 0,
+            offcpu_method: None,
+            async_backend: Some(AsyncBackendChoice::Hstl),
+            tokio_console_addr: None,
+        }
+    }
+
+    fn manifest(request: &ProfileRequest) -> RunManifest {
+        hstl_manifest(
+            request,
+            &ArtifactLayout::new(request.out_dir.clone()),
+            1,
+            Some(0),
+            AsyncRuntimeKind::Tokio,
+        )
+        .expect("manifest")
+    }
+
+    fn completion() -> ProfileCompletion {
+        completion_for(Some(0), None)
+    }
+
+    #[test]
+    fn probe_is_available_for_a_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = HstlBackend;
+        let result = backend.probe(&request(dir.path(), vec!["/bin/true".to_owned()]));
+        assert!(matches!(
+            result,
+            AsyncProbeResult::Available {
+                runtime: AsyncRuntimeKind::Tokio,
+                endpoint: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn probe_is_unavailable_without_a_command() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend = HstlBackend;
+        let result = backend.probe(&request(dir.path(), Vec::new()));
+        assert!(matches!(result, AsyncProbeResult::Unavailable { .. }));
+    }
+
+    #[test]
+    fn finalize_warns_when_no_logs_exist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = ArtifactLayout::new(dir.path().to_path_buf());
+        layout.prepare().expect("prepare");
+        let req = request(dir.path(), vec!["/bin/true".to_owned()]);
+        let stitch = layout.raw_profile(HSTL_STITCH_FILE);
+        let metrics = layout.raw_profile(HSTL_RUNTIME_METRICS_FILE);
+        let result = finalize_hstl_artifacts(
+            layout.clone(),
+            &req,
+            manifest(&req),
+            completion(),
+            &stitch,
+            &metrics,
+        )
+        .expect("finalize");
+        assert!(
+            result
+                .manifest
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("no HSTL poll intervals"))
+        );
+        let text = std::fs::read_to_string(layout.summary_txt()).expect("summary text");
+        assert!(text.contains("instrumentation: os_threads"));
+        assert!(text.contains("(no HSTL poll intervals recorded)"));
+        assert!(text.contains("(no runtime metrics recorded)"));
+    }
+
+    #[test]
+    fn finalize_warns_when_logs_are_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = ArtifactLayout::new(dir.path().to_path_buf());
+        layout.prepare().expect("prepare");
+        let req = request(dir.path(), vec!["/bin/true".to_owned()]);
+        let stitch = layout.raw_profile(HSTL_STITCH_FILE);
+        let metrics = layout.raw_profile(HSTL_RUNTIME_METRICS_FILE);
+        std::fs::write(&stitch, "").expect("empty stitch log");
+        std::fs::write(&metrics, "").expect("empty metrics log");
+        let result = finalize_hstl_artifacts(
+            layout,
+            &req,
+            manifest(&req),
+            completion(),
+            &stitch,
+            &metrics,
+        )
+        .expect("finalize");
+        assert!(
+            result
+                .manifest
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("no HSTL poll intervals"))
+        );
+    }
+
+    #[test]
+    fn finalize_reads_poll_intervals_and_runtime_metrics() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = ArtifactLayout::new(dir.path().to_path_buf());
+        layout.prepare().expect("prepare");
+        let req = request(dir.path(), vec!["/bin/true".to_owned()]);
+        let stitch = layout.raw_profile(HSTL_STITCH_FILE);
+        let metrics = layout.raw_profile(HSTL_RUNTIME_METRICS_FILE);
+        std::fs::write(
+            &stitch,
+            concat!(
+                r#"{"tid":1,"start_ns":0,"end_ns":1000,"task_id":7,"label":"worker"}"#,
+                "\n",
+                r#"{"tid":1,"start_ns":2000,"end_ns":5000,"task_id":7,"label":"worker"}"#,
+                "\n",
+            ),
+        )
+        .expect("stitch log");
+        std::fs::write(
+            &metrics,
+            concat!(
+                r#"{"schema_version":1,"unix_ns":100,"num_workers":2,"num_alive_tasks":3,"global_queue_depth":0,"workers":[{"worker":0,"total_busy_ns":10,"park_count":1,"park_unpark_count":2}]}"#,
+                "\n",
+                r#"{"schema_version":1,"unix_ns":1100,"num_workers":2,"num_alive_tasks":5,"global_queue_depth":2,"workers":[{"worker":0,"total_busy_ns":110,"park_count":3,"park_unpark_count":4}]}"#,
+                "\n",
+            ),
+        )
+        .expect("metrics log");
+
+        let result = finalize_hstl_artifacts(
+            layout.clone(),
+            &req,
+            manifest(&req),
+            completion(),
+            &stitch,
+            &metrics,
+        )
+        .expect("finalize");
+
+        let summary: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(layout.summary_json()).expect("summary json"),
+        )
+        .expect("parse summary");
+        assert_eq!(
+            summary["instrumentation"]["instrumentation"],
+            "instrumented_futures"
+        );
+        assert_eq!(summary["stitch"]["overall"]["count"], 2);
+        assert_eq!(summary["runtime_metrics"]["snapshot_count"], 2);
+        assert_eq!(summary["workload_outcome"]["outcome"], "completed");
+        assert_eq!(summary["workload_outcome"]["exit_status"], 0);
+        assert!(layout.run_json().is_file());
+        assert!(layout.capture_json().is_file());
+        assert!(result.manifest.artifacts.contains(&stitch));
+        assert!(result.manifest.artifacts.contains(&metrics));
+        let text = std::fs::read_to_string(layout.summary_txt()).expect("summary text");
+        assert!(text.contains("runtime metrics snapshots: 2"));
+        assert!(text.contains("polls=2"));
+    }
+
+    #[test]
+    fn finalize_detects_tracing_spans() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = ArtifactLayout::new(dir.path().to_path_buf());
+        layout.prepare().expect("prepare");
+        let req = request(dir.path(), vec!["/bin/true".to_owned()]);
+        let stitch = layout.raw_profile(HSTL_STITCH_FILE);
+        std::fs::write(
+            &stitch,
+            concat!(
+                r#"{"tid":1,"start_ns":0,"end_ns":1000,"task_id":7,"label":"[span] myapp::request"}"#,
+                "\n",
+            ),
+        )
+        .expect("stitch log");
+        let metrics = layout.raw_profile(HSTL_RUNTIME_METRICS_FILE);
+        let result = finalize_hstl_artifacts(
+            layout.clone(),
+            &req,
+            manifest(&req),
+            completion(),
+            &stitch,
+            &metrics,
+        )
+        .expect("finalize");
+        let summary: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(layout.summary_json()).expect("summary json"),
+        )
+        .expect("parse summary");
+        assert_eq!(
+            summary["instrumentation"]["instrumentation"],
+            "tracing_spans"
+        );
+        assert_eq!(summary["instrumentation"]["coverage"], "enabled_spans");
+        assert!(
+            result
+                .manifest
+                .diagnostics
+                .iter()
+                .any(|line| line.contains("tracing spans may include"))
+        );
+    }
+
+    #[test]
+    fn finalize_uses_header_runtime_hooks_flag_without_spawn_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layout = ArtifactLayout::new(dir.path().to_path_buf());
+        layout.prepare().expect("prepare");
+        let req = request(dir.path(), vec!["/bin/true".to_owned()]);
+        let stitch = layout.raw_profile(HSTL_STITCH_FILE);
+        let metrics = layout.raw_profile(HSTL_RUNTIME_METRICS_FILE);
+
+        let mut buf = vec![0_u8; 32];
+        buf[0..4].copy_from_slice(b"HSTL");
+        buf[4] = 2;
+        buf[5] = 1 << 2; // runtime_hooks provenance flag
+        buf[8..24].copy_from_slice(&1_700_000_000_000_000_000_u128.to_le_bytes());
+        buf[24..28].copy_from_slice(&1_u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&1_u32.to_le_bytes());
+        let label = b"runtime_task";
+        buf.push(1); // TAG_LABEL_DEF
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        buf.extend_from_slice(&u16::try_from(label.len()).unwrap().to_le_bytes());
+        buf.extend_from_slice(label);
+        buf.push(5); // TAG_TID_DEF
+        buf.extend_from_slice(&0_u16.to_le_bytes());
+        buf.extend_from_slice(&42_u64.to_le_bytes());
+        buf.push(2); // TAG_POLL_COMPACT
+        buf.push(0);
+        buf.extend_from_slice(&0_u16.to_le_bytes());
+        buf.extend_from_slice(&0_u32.to_le_bytes());
+        buf.extend_from_slice(&1_000_u32.to_le_bytes());
+        buf.extend_from_slice(&1_u32.to_le_bytes());
+        buf.extend_from_slice(&0_u64.to_le_bytes());
+        std::fs::write(&stitch, buf).expect("stitch log");
+
+        let dual = dual_manifest(&req, &layout, AsyncRuntimeKind::Tokio).expect("dual manifest");
+        let result = finalize_hstl_artifacts_with_os_threads(
+            layout.clone(),
+            &req,
+            dual,
+            completion(),
+            &stitch,
+            &metrics,
+            true,
+        )
+        .expect("finalize");
+
+        let summary: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(layout.summary_json()).expect("summary json"),
+        )
+        .expect("parse summary");
+        assert_eq!(summary["stitch"]["spawn_events"], 0);
+        assert_eq!(summary["stitch"]["has_runtime_hooks"], true);
+        assert_eq!(
+            summary["instrumentation"]["instrumentation"],
+            "runtime_hooks"
+        );
+        assert_eq!(summary["instrumentation"]["coverage"], "runtime_wide");
+        assert_eq!(summary["instrumentation"]["tokio_unstable"], true);
+        assert!(result.manifest.artifacts.contains(&layout.run_json()));
+        assert!(result.manifest.artifacts.contains(&layout.summary_json()));
+        assert!(result.manifest.artifacts.contains(&layout.summary_txt()));
+    }
+}
