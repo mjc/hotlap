@@ -12,7 +12,7 @@ pub enum ToolKind {
     AppleProvided,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolSource {
     Path,
@@ -110,7 +110,7 @@ impl ToolSpec {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ToolVersion {
     pub name: String,
     pub path: Option<String>,

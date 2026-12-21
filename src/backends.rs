@@ -95,7 +95,7 @@ pub struct ProfileResult {
     pub completion: ProfileCompletion,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "outcome", content = "exit_status", rename_all = "snake_case")]
 pub enum WorkloadOutcome {
     Completed(i32),
@@ -127,7 +127,7 @@ impl WorkloadOutcome {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProfileCompletion {
     pub recorder_status: Option<i32>,
     pub workload: WorkloadOutcome,

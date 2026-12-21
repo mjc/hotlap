@@ -1,6 +1,7 @@
 pub mod artifacts;
 pub mod backends;
 pub mod benchmarks;
+pub mod capture;
 pub mod cargo_cli;
 pub mod cli;
 pub mod flamegraph;
@@ -1798,7 +1799,21 @@ fn summarize_artifact_dir(path: &std::path::Path, json: bool) -> backends::Backe
     match std::fs::read_to_string(&summary_path) {
         Ok(summary) => Ok(summary),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            summarize_folded_artifact(&layout, json)
+            match std::fs::read_to_string(layout.capture_json()) {
+                Ok(capture_json) => {
+                    let record = capture::CaptureRecord::from_json_str(&capture_json)?;
+                    let summary = record.summarize();
+                    if json {
+                        Ok(format!("{}\n", serde_json::to_string_pretty(&summary)?))
+                    } else {
+                        Ok(capture::render_capture_summary_text(&summary))
+                    }
+                }
+                Err(cap_err) if cap_err.kind() == std::io::ErrorKind::NotFound => {
+                    summarize_folded_artifact(&layout, json)
+                }
+                Err(cap_err) => Err(cap_err.into()),
+            }
         }
         Err(error) => Err(error.into()),
     }
