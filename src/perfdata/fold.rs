@@ -39,8 +39,8 @@ use crate::perfdata::records::{
     PERF_RECORD_MISC_CPUMODE_MASK, PERF_RECORD_MISC_CPUMODE_USER, PERF_RECORD_MISC_FORK_EXEC,
     PERF_RECORD_MISC_LOST_SAMPLES_BPF, PERF_RECORD_MISC_MMAP_BUILD_ID, ParsedRecord, PerfRecord,
     has_misc_flag, parse_callchain_deferred_record, parse_comm_record, parse_exit_record,
-    parse_fork_record, parse_mmap_record, parse_mmap2_build_id_record, parse_mmap2_record,
-    parse_record,
+    parse_fork_record, parse_ksymbol_record, parse_mmap_record, parse_mmap2_build_id_record,
+    parse_mmap2_record, parse_record,
 };
 use crate::perfdata::samples::{
     PERF_SAMPLE_ADDR, PERF_SAMPLE_CALLCHAIN, PERF_SAMPLE_CPU, PERF_SAMPLE_ID,
@@ -346,6 +346,7 @@ enum FoldRecord<'a> {
     },
     Fork(crate::perfdata::records::ForkRecord),
     Exit(crate::perfdata::records::ExitRecord),
+    Ksymbol(crate::perfdata::records::KsymbolRecord),
     Sample {
         misc: u16,
         payload: &'a [u8],
@@ -404,6 +405,7 @@ struct UnwindMappingRequest<'a> {
     start: u64,
     len: u64,
     pgoff: u64,
+    prot: Option<u32>,
     path: &'a str,
     module_name: &'a str,
     file_identity: Option<FileIdentity>,
@@ -924,6 +926,10 @@ fn summarize_record(
             }
             Ok(())
         }
+        ParsedRecord::Ksymbol(record) => {
+            summary.mmap_table.insert_ksymbol(record);
+            Ok(())
+        }
         ParsedRecord::Unsupported { .. }
         | ParsedRecord::Exit(_)
         | ParsedRecord::Throttle(_)
@@ -934,7 +940,6 @@ fn summarize_record(
         | ParsedRecord::Switch(_)
         | ParsedRecord::SwitchCpuWide(_)
         | ParsedRecord::Namespaces(_)
-        | ParsedRecord::Ksymbol(_)
         | ParsedRecord::BpfEvent(_)
         | ParsedRecord::Cgroup(_)
         | ParsedRecord::TextPoke(_)
@@ -1178,6 +1183,9 @@ fn parse_fold_record(record: PerfRecord<'_>) -> Result<FoldRecord<'_>, String> {
         }),
         crate::perfdata::records::PERF_RECORD_EXIT => {
             FoldRecord::Exit(parse_exit_record(record.payload)?)
+        }
+        crate::perfdata::records::PERF_RECORD_KSYMBOL => {
+            FoldRecord::Ksymbol(parse_ksymbol_record(record.payload)?)
         }
         crate::perfdata::records::PERF_RECORD_SAMPLE => FoldRecord::Sample {
             misc: record.header.misc,
@@ -2641,6 +2649,7 @@ impl SessionState {
             }
             ParsedRecord::Fork(record) => FoldRecord::Fork(record),
             ParsedRecord::Exit(record) => FoldRecord::Exit(record),
+            ParsedRecord::Ksymbol(record) => FoldRecord::Ksymbol(record),
             _ => panic!("test adapter accepts only session metadata"),
         };
         self.apply_metadata(record);
@@ -2910,6 +2919,9 @@ impl SessionState {
                 if !self.keep_exited_threads {
                     self.remove_thread(record.tid);
                 }
+            }
+            FoldRecord::Ksymbol(record) => {
+                self.mmap_table.insert_ksymbol(record);
             }
             FoldRecord::Ignored => {}
             FoldRecord::Sample { .. } | FoldRecord::CallchainDeferred(_) => {
@@ -3628,7 +3640,12 @@ impl<'a> FoldFrameResolver<'a> {
                     append_folded_address_label(buffers, frame.address());
                 }
                 FrameMappingDecision::Unknown => {
-                    append_cached_inferno_perf_folded_label_to_buffers(buffers, UNKNOWN_FRAME);
+                    append_unmapped_folded_frame(
+                        self.mmap_table,
+                        buffers,
+                        frame,
+                        symbol_cache.as_deref_mut(),
+                    );
                 }
             }
             if repeats > 1 {
@@ -3796,6 +3813,25 @@ impl<'a> FoldFrameResolver<'a> {
                         "(cookie)",
                         UNKNOWN_FRAME,
                     )?;
+                } else if symbol_cache.is_some()
+                    && is_kernel_mode_frame(frame)
+                    && is_kernel_space_frame(address)
+                {
+                    if let Some(ksymbol) = self.mmap_table.resolve_ksymbol(address) {
+                        let label = format!("{}+0x{:x}", ksymbol.name, ksymbol.offset);
+                        write_perf_script_mapped_symbol_frame(
+                            writer,
+                            address,
+                            &label,
+                            ksymbol.dso,
+                        )?;
+                    } else if let Some(cache) = symbol_cache
+                        && let Some(label) = cache.resolve_unmapped_kernel_bpf_symbol(address)
+                    {
+                        write_perf_script_mapped_symbol_frame(writer, address, label, "[bpf]")?;
+                    } else {
+                        write_perf_script_unknown_frame(writer, address)?;
+                    }
                 } else {
                     write_perf_script_unknown_frame(writer, address)?;
                 }
@@ -3935,7 +3971,8 @@ fn append_pending_folded_frames<R: SymbolResolver>(
     prefetch_sample_symbols(table, pending, cache, inline)?;
     for (frame, decision, repeats) in pending.iter().copied() {
         let segment_start = if repeats > 1 { buffers.stack_len() } else { 0 };
-        let status = append_prefetched_folded_frame(buffers, frame, decision, cache, inline)?;
+        let status =
+            append_prefetched_folded_frame(table, buffers, frame, decision, cache, inline)?;
         if matches!(status, FoldedRenderStatus::RequiresPerfText) {
             return Ok(status);
         }
@@ -3947,10 +3984,11 @@ fn append_pending_folded_frames<R: SymbolResolver>(
 }
 
 fn append_prefetched_folded_frame<R: SymbolResolver>(
+    table: &MmapTable,
     buffers: &mut FoldedRenderBuffers,
     frame: FoldFrame,
     decision: FrameMappingDecision<'_>,
-    cache: &SymbolFrameCache<'_, R>,
+    cache: &mut SymbolFrameCache<'_, R>,
     inline: bool,
 ) -> Result<FoldedRenderStatus, String> {
     match decision {
@@ -3971,10 +4009,60 @@ fn append_prefetched_folded_frame<R: SymbolResolver>(
             append_folded_address_label(buffers, frame.address());
         }
         FrameMappingDecision::Unknown => {
-            append_cached_inferno_perf_folded_label_to_buffers(buffers, UNKNOWN_FRAME);
+            append_unmapped_folded_frame(table, buffers, frame, Some(cache));
         }
     }
     Ok(FoldedRenderStatus::Rendered)
+}
+
+fn is_kernel_mode_frame(frame: FoldFrame) -> bool {
+    match frame {
+        FoldFrame::Callchain(_) => true,
+        FoldFrame::SampleIp { cpumode, .. } => {
+            cpumode & PERF_RECORD_MISC_CPUMODE_MASK == PERF_RECORD_MISC_CPUMODE_KERNEL
+        }
+        FoldFrame::UserCallchain(_)
+        | FoldFrame::HypervisorCallchain(_)
+        | FoldFrame::UserUnwind(_)
+        | FoldFrame::InlineCurrentIp(_) => false,
+    }
+}
+
+fn append_raw_symbol_label(buffers: &mut FoldedRenderBuffers, label: &str) {
+    if buffers.projecting {
+        let projecting = std::mem::replace(&mut buffers.projecting, false);
+        let saved = std::mem::take(&mut buffers.current);
+        append_cached_inferno_perf_raw_function_to_buffers(buffers, label);
+        let span = buffers.take_frame_projection();
+        buffers.current = saved;
+        buffers.projecting = projecting;
+        let projection = LabelProjection::from(span);
+        append_label_projection(&mut buffers.counts.scratch_stack, &projection);
+    } else {
+        append_cached_inferno_perf_raw_function_to_buffers(buffers, label);
+    }
+}
+
+fn append_unmapped_folded_frame<R: SymbolResolver>(
+    table: &MmapTable,
+    buffers: &mut FoldedRenderBuffers,
+    frame: FoldFrame,
+    symbol_cache: Option<&mut SymbolFrameCache<'_, R>>,
+) {
+    let address = frame.address();
+    if symbol_cache.is_some() && is_kernel_mode_frame(frame) && is_kernel_space_frame(address) {
+        if let Some(ksymbol) = table.resolve_ksymbol(address) {
+            append_raw_symbol_label(buffers, ksymbol.name);
+            return;
+        }
+        if let Some(cache) = symbol_cache
+            && let Some(label) = cache.resolve_unmapped_kernel_bpf_symbol(address)
+        {
+            append_raw_symbol_label(buffers, label);
+            return;
+        }
+    }
+    append_cached_inferno_perf_folded_label_to_buffers(buffers, UNKNOWN_FRAME);
 }
 
 #[inline]
@@ -5281,14 +5369,16 @@ fn reported_unwind_module_for_mapping(
     mapping: UserMapping<'_>,
     ip: u64,
 ) -> Option<usize> {
-    let base = if mapping.path.starts_with("/tmp/jitted-") {
-        mapping.start
-    } else {
-        mapping.start.wrapping_sub(mapping.pgoff)
-    };
-    unwinder
-        .reported_module_for_ip(ip)
-        .filter(|&module| unwinder.reported_module_start(module) == base)
+    unwinder.reported_module_for_ip(ip).filter(|&module| {
+        unwinder.reported_module_matches_mapping(
+            module,
+            mapping.path,
+            mapping.start,
+            mapping.len,
+            mapping.pgoff,
+            mapping.prot,
+        )
+    })
 }
 
 fn load_unwind_mapping_for_user_mapping_like_perf(
@@ -5309,6 +5399,7 @@ fn load_unwind_mapping_for_user_mapping_like_perf(
         start: mapping.start,
         len: mapping.len,
         pgoff: mapping.pgoff,
+        prot: mapping.prot,
         path: &path,
         module_name: &name,
         file_identity: mapping.file_identity,
@@ -5540,6 +5631,7 @@ fn load_unwind_mapping(
             request.start,
             request.len,
             request.pgoff,
+            request.prot,
         )
         .unwrap_or(ObjectMappingResult::Rejected)
 }
@@ -13330,5 +13422,178 @@ mod tests {
         assert_eq!(samples[1].cookie_to_suppress, Some(7));
         assert_eq!(accumulator.deferred_samples.len(), 1);
         assert_eq!(accumulator.deferred_samples[0].tid, Some(30));
+    }
+
+    #[test]
+    fn fold_and_script_resolve_ksymbol_register_and_unregister() {
+        use crate::perfdata::records::{
+            KsymbolRecord, PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER, PERF_RECORD_KSYMBOL_TYPE_BPF,
+            PERF_RECORD_MISC_CPUMODE_KERNEL,
+        };
+
+        struct EmptyResolver;
+        impl super::SymbolResolver for EmptyResolver {
+            fn resolve_batch(
+                &self,
+                requests: &[crate::symbols::SymbolRequest],
+            ) -> Result<Vec<Option<String>>, String> {
+                Ok(vec![None; requests.len()])
+            }
+        }
+
+        let bpf_start = 0xffff_ffff_c03f_6790_u64;
+        let bpf_ip = bpf_start + 0x24;
+        let mut state = super::SessionState::new(std::collections::BTreeMap::new());
+        state.apply_record(super::ParsedRecord::Ksymbol(KsymbolRecord {
+            addr: bpf_start,
+            len: 0x100,
+            ksym_type: PERF_RECORD_KSYMBOL_TYPE_BPF,
+            flags: 0,
+            name: "bpf_prog_6144bc3db46d80b4_sd_fw_ingress".into(),
+            sample_id: Vec::new(),
+        }));
+
+        let resolver = EmptyResolver;
+        let mut cache = super::SymbolFrameCache::new(&resolver);
+        let mut buffers = super::FoldedRenderBuffers::default();
+        let mut fold_resolver = super::FoldFrameResolver::new(&mut state.mmap_table, false);
+        fold_resolver
+            .render_folded_stack_for_stack(
+                Some(42),
+                Some(super::SampleComm::Name("worker")),
+                [super::FoldFrame::SampleIp {
+                    address: bpf_ip,
+                    cpumode: PERF_RECORD_MISC_CPUMODE_KERNEL,
+                }],
+                Some(&mut cache),
+                &mut buffers,
+            )
+            .expect("render registered ksymbol");
+        assert_eq!(
+            buffers.rendered(),
+            "worker;bpf_prog_6144bc3db46d80b4_sd_fw_ingress"
+        );
+
+        let mut script = Vec::new();
+        let mut mapping_cache = super::MappingResolveCache::default();
+        fold_resolver
+            .write_regular_script_frame(
+                Some(42),
+                super::FoldFrame::SampleIp {
+                    address: bpf_ip,
+                    cpumode: PERF_RECORD_MISC_CPUMODE_KERNEL,
+                },
+                Some(&mut cache),
+                &mut mapping_cache,
+                &mut script,
+            )
+            .expect("write ksymbol script frame");
+        assert_eq!(
+            String::from_utf8(script).unwrap(),
+            "\tffffffffc03f67b4 bpf_prog_6144bc3db46d80b4_sd_fw_ingress+0x24 ([bpf])\n"
+        );
+
+        state.apply_record(super::ParsedRecord::Ksymbol(KsymbolRecord {
+            addr: bpf_start,
+            len: 0x100,
+            ksym_type: PERF_RECORD_KSYMBOL_TYPE_BPF,
+            flags: PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER,
+            name: "bpf_prog_6144bc3db46d80b4_sd_fw_ingress".into(),
+            sample_id: Vec::new(),
+        }));
+        let fold_resolver = super::FoldFrameResolver::new(&mut state.mmap_table, false);
+        fold_resolver
+            .render_folded_stack_for_stack(
+                Some(42),
+                Some(super::SampleComm::Name("worker")),
+                [super::FoldFrame::SampleIp {
+                    address: bpf_ip,
+                    cpumode: PERF_RECORD_MISC_CPUMODE_KERNEL,
+                }],
+                Some(&mut cache),
+                &mut buffers,
+            )
+            .expect("render unregistered ksymbol");
+        assert_eq!(buffers.rendered(), "worker;[unknown]");
+    }
+
+    #[test]
+    fn fold_and_script_resolve_unmapped_kernel_bpf_only_in_kernel_mode() {
+        use crate::perfdata::records::{
+            PERF_RECORD_MISC_CPUMODE_KERNEL, PERF_RECORD_MISC_CPUMODE_USER,
+        };
+
+        struct BpfFallbackResolver;
+        impl super::SymbolResolver for BpfFallbackResolver {
+            fn resolve_batch(
+                &self,
+                requests: &[crate::symbols::SymbolRequest],
+            ) -> Result<Vec<Option<String>>, String> {
+                Ok(vec![None; requests.len()])
+            }
+
+            fn resolve_unmapped_kernel_bpf_symbol(&self, address: u64) -> Option<String> {
+                (address == 0xffff_ffff_c03f_67b4)
+                    .then(|| "bpf_prog_6144bc3db46d80b4_sd_fw_ingress+0x24".to_string())
+            }
+        }
+
+        let bpf_ip = 0xffff_ffff_c03f_67b4_u64;
+        let mut state = super::SessionState::new(std::collections::BTreeMap::new());
+        let resolver = BpfFallbackResolver;
+        let mut cache = super::SymbolFrameCache::new(&resolver);
+        let mut buffers = super::FoldedRenderBuffers::default();
+        let mut fold_resolver = super::FoldFrameResolver::new(&mut state.mmap_table, false);
+
+        fold_resolver
+            .render_folded_stack_for_stack(
+                Some(42),
+                Some(super::SampleComm::Name("worker")),
+                [super::FoldFrame::SampleIp {
+                    address: bpf_ip,
+                    cpumode: PERF_RECORD_MISC_CPUMODE_KERNEL,
+                }],
+                Some(&mut cache),
+                &mut buffers,
+            )
+            .expect("render kernel-mode bpf fallback");
+        assert_eq!(
+            buffers.rendered(),
+            "worker;bpf_prog_6144bc3db46d80b4_sd_fw_ingress"
+        );
+
+        let mut script = Vec::new();
+        let mut mapping_cache = super::MappingResolveCache::default();
+        fold_resolver
+            .write_regular_script_frame(
+                Some(42),
+                super::FoldFrame::SampleIp {
+                    address: bpf_ip,
+                    cpumode: PERF_RECORD_MISC_CPUMODE_KERNEL,
+                },
+                Some(&mut cache),
+                &mut mapping_cache,
+                &mut script,
+            )
+            .expect("write bpf fallback script frame");
+        assert_eq!(
+            String::from_utf8(script).unwrap(),
+            "\tffffffffc03f67b4 bpf_prog_6144bc3db46d80b4_sd_fw_ingress+0x24 ([bpf])\n"
+        );
+
+        // User-mode frame at the same address must never use live [bpf] fallback.
+        fold_resolver
+            .render_folded_stack_for_stack(
+                Some(42),
+                Some(super::SampleComm::Name("worker")),
+                [super::FoldFrame::SampleIp {
+                    address: bpf_ip,
+                    cpumode: PERF_RECORD_MISC_CPUMODE_USER,
+                }],
+                Some(&mut cache),
+                &mut buffers,
+            )
+            .expect("render user-mode frame");
+        assert_eq!(buffers.rendered(), "worker;[unknown]");
     }
 }

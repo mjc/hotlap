@@ -359,6 +359,12 @@ pub trait SymbolResolver {
     ) -> Result<Vec<ResolvedSymbolFrames>, String> {
         self.resolve_frame_batch_with_metadata(requests)
     }
+
+    /// Resolves an unmapped kernel-mode IP against live `/proc/kallsyms`
+    /// `[bpf]` entries when the live kernel build-id matches the recording.
+    fn resolve_unmapped_kernel_bpf_symbol(&self, _address: u64) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -439,6 +445,7 @@ pub struct SymbolFrameCache<'a, R> {
     kernel_cursor_hint: Option<(MappingFrameKey, bool)>,
     retained_sample_ip: Option<(MappingFrameKey, CachedMappingFrames)>,
     preprocessed_kernel_modules: FxHashSet<usize>,
+    unmapped_kernel_bpf: FxHashMap<u64, Option<String>>,
 }
 
 type ResolvedFrameSlice<'a> = (&'a [String], Option<u64>, bool, bool);
@@ -1556,6 +1563,27 @@ impl LiveKallsymsSnapshot {
             request.relative_address,
             delta,
         )
+    }
+
+    fn resolve_bpf_symbol(&self, address: u64) -> Option<String> {
+        if let Some(ordinary) = self.ordinary.get() {
+            return ordinary
+                .modules
+                .get("[bpf]")?
+                .resolve_module_with_offset_in_range(address, None);
+        }
+        // Inspect prepared rows without finalizing `ordinary` before the core
+        // kernel map load context is known.
+        let guard = self.prepared.lock().expect("native preparation lock");
+        let prepared = guard.as_ref()?;
+        let index = prepared.tree.lookup(address, |id| prepared.rows[id].end)?;
+        let row = &prepared.rows[index];
+        let full_name = &self.physical.source[row.name.clone()];
+        let (name, module) = full_name.split_once('\t')?;
+        if module != "[bpf]" {
+            return None;
+        }
+        Some(format!("{name}+0x{:x}", address - row.address))
     }
 
     fn kernel_map_range(&self, relocation: Option<&KernelRelocation>) -> Option<(u64, u64)> {
@@ -2947,7 +2975,16 @@ where
             kernel_cursor_hint: None,
             retained_sample_ip: None,
             preprocessed_kernel_modules: FxHashSet::default(),
+            unmapped_kernel_bpf: FxHashMap::default(),
         }
+    }
+
+    pub(crate) fn resolve_unmapped_kernel_bpf_symbol(&mut self, address: u64) -> Option<&str> {
+        let resolver = self.resolver;
+        self.unmapped_kernel_bpf
+            .entry(address)
+            .or_insert_with(|| resolver.resolve_unmapped_kernel_bpf_symbol(address))
+            .as_deref()
     }
 
     pub(crate) fn requires_kernel_cursor_order(&self) -> bool {
@@ -3806,6 +3843,13 @@ where
         requests: &[SymbolRequest],
     ) -> Result<Vec<ResolvedSymbolFrames>, String> {
         self.resolve_routed_frame_batch(requests, false)
+    }
+
+    fn resolve_unmapped_kernel_bpf_symbol(&self, address: u64) -> Option<String> {
+        if !self.live_kernel_matches_recorded() {
+            return None;
+        }
+        self.live_kallsyms_snapshot()?.resolve_bpf_symbol(address)
     }
 }
 
@@ -13646,6 +13690,64 @@ mod tests {
             Vec::<String>::new()
         );
         assert!(resolver.ordinary_kernel_address_is_unmapped(&request));
+    }
+
+    #[test]
+    fn live_bpf_kallsyms_fallback_requires_matching_kernel_build_id() {
+        let (_root, kallsyms_path) = live_module_kallsyms_fixture(
+            "ffffffffbb600000 T _text\n\
+             ffffffffc03f6790 t bpf_prog_6144bc3db46d80b4_sd_fw_egress\t[bpf]\n\
+             ffffffffc03f68a4 t bpf_prog_6144bc3db46d80b4_sd_fw_ingress\t[bpf]\n\
+             ffffffffbb700000 T core_tail\n",
+        );
+        let notes_path = kallsyms_path.with_file_name("notes");
+        let notes = [
+            0x04, 0x00, 0x00, 0x00, // namesz = 4
+            0x04, 0x00, 0x00, 0x00, // descsz = 4
+            0x03, 0x00, 0x00, 0x00, // NT_GNU_BUILD_ID
+            0x47, 0x4e, 0x55, 0x00, // "GNU\0"
+            0x01, 0x23, 0x45, 0x67, // 4-byte build-id
+        ];
+        std::fs::write(&notes_path, notes).expect("write notes");
+
+        let bpf_ip = 0xffff_ffff_c03f_67b4;
+        let matching = super::PerfSymbolResolver::from_object_resolver(UnavailableObjectResolver)
+            .with_system_kallsyms_from_path(&kallsyms_path)
+            .with_live_kernel_notes_path(notes_path.clone())
+            .with_perfdata_kernel_build_id("01234567", kallsyms_path.parent().unwrap());
+        assert_eq!(
+            matching.resolve_unmapped_kernel_bpf_symbol(bpf_ip),
+            Some("bpf_prog_6144bc3db46d80b4_sd_fw_egress+0x24".to_string())
+        );
+        // Prepared lookup must not finalize ordinary() before core load context is known.
+        assert!(
+            matching
+                .live_kallsyms_snapshot()
+                .unwrap()
+                .ordinary
+                .get()
+                .is_none()
+        );
+        // Core symbol addresses are not returned by the [bpf] fallback.
+        assert_eq!(
+            matching.resolve_unmapped_kernel_bpf_symbol(0xffff_ffff_bb60_0010),
+            None
+        );
+
+        let mismatched = super::PerfSymbolResolver::from_object_resolver(UnavailableObjectResolver)
+            .with_system_kallsyms_from_path(&kallsyms_path)
+            .with_live_kernel_notes_path(notes_path.clone())
+            .with_perfdata_kernel_build_id("deadbeef", kallsyms_path.parent().unwrap());
+        assert_eq!(mismatched.resolve_unmapped_kernel_bpf_symbol(bpf_ip), None);
+
+        let missing_build_id =
+            super::PerfSymbolResolver::from_object_resolver(UnavailableObjectResolver)
+                .with_system_kallsyms_from_path(&kallsyms_path)
+                .with_live_kernel_notes_path(notes_path);
+        assert_eq!(
+            missing_build_id.resolve_unmapped_kernel_bpf_symbol(bpf_ip),
+            None
+        );
     }
 
     #[test]

@@ -1,12 +1,13 @@
 use crate::perfdata::records::{
-    Mmap2BuildIdRecord, Mmap2Record, MmapRecord, PERF_RECORD_MISC_CPUMODE_KERNEL,
-    PERF_RECORD_MISC_CPUMODE_MASK, PERF_RECORD_MISC_CPUMODE_USER,
+    KsymbolRecord, Mmap2BuildIdRecord, Mmap2Record, MmapRecord, PERF_RECORD_KSYMBOL_TYPE_BPF,
+    PERF_RECORD_MISC_CPUMODE_KERNEL, PERF_RECORD_MISC_CPUMODE_MASK, PERF_RECORD_MISC_CPUMODE_USER,
 };
 use crate::symbols::{KernelRelocation, SymbolResolver};
 use hashbrown::{HashMap, HashSet};
 use rustc_hash::FxBuildHasher;
 use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -54,6 +55,7 @@ struct MappingMutationRowWork {
 pub struct MmapTable {
     mappings: MappingArena,
     mappings_by_pid: HashMap<u32, Vec<IndexedMapping>, FxBuildHasher>,
+    ksymbols: BTreeMap<u64, KsymbolEntry>,
     symbol_source_ids: HashMap<SymbolSourceKey, usize, FxBuildHasher>,
     native_dsos: NativeDsoRegistry,
     display_path_ids: HashMap<String, usize, FxBuildHasher>,
@@ -76,6 +78,20 @@ pub struct MmapTable {
     publication_passes: usize,
     #[cfg(test)]
     mutation_row_work: std::cell::RefCell<HashMap<u32, MappingMutationRowWork, FxBuildHasher>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct KsymbolEntry {
+    end: u64,
+    ksym_type: u16,
+    name: Arc<str>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedKsymbol<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) offset: u64,
+    pub(crate) dso: &'static str,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1008,6 +1024,42 @@ impl MmapTable {
 
     pub fn insert_mmap(&mut self, record: MmapRecord) {
         self.insert_mmap_with_misc(record, PERF_RECORD_MISC_CPUMODE_USER);
+    }
+
+    pub fn insert_ksymbol(&mut self, record: KsymbolRecord) {
+        if record.is_unregister() {
+            self.ksymbols.remove(&record.addr);
+            return;
+        }
+        if record.addr == 0 || record.len == 0 || record.name.is_empty() {
+            return;
+        }
+        let end = record.addr.saturating_add(u64::from(record.len));
+        self.ksymbols.insert(
+            record.addr,
+            KsymbolEntry {
+                end,
+                ksym_type: record.ksym_type,
+                name: Arc::from(record.name),
+            },
+        );
+    }
+
+    #[must_use]
+    pub(crate) fn resolve_ksymbol(&self, address: u64) -> Option<ResolvedKsymbol<'_>> {
+        let (&start, entry) = self.ksymbols.range(..=address).next_back()?;
+        if address >= entry.end {
+            return None;
+        }
+        let dso = match entry.ksym_type {
+            PERF_RECORD_KSYMBOL_TYPE_BPF => "[bpf]",
+            _ => "[kernel.kallsyms]",
+        };
+        Some(ResolvedKsymbol {
+            name: &entry.name,
+            offset: address - start,
+            dso,
+        })
     }
 
     pub(crate) fn insert_mmap_with_misc(&mut self, record: MmapRecord, misc: u16) {
@@ -6067,5 +6119,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ksymbol_register_resolve_and_unregister() {
+        use crate::perfdata::records::{
+            KsymbolRecord, PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER, PERF_RECORD_KSYMBOL_TYPE_BPF,
+            PERF_RECORD_KSYMBOL_TYPE_OOL,
+        };
+
+        let mut table = MmapTable::default();
+        table.insert_ksymbol(KsymbolRecord {
+            addr: 0xffff_ffff_c03f_6790,
+            len: 0x100,
+            ksym_type: PERF_RECORD_KSYMBOL_TYPE_BPF,
+            flags: 0,
+            name: "bpf_prog_6144bc3db46d80b4_sd_fw_egress".into(),
+            sample_id: Vec::new(),
+        });
+        table.insert_ksymbol(KsymbolRecord {
+            addr: 0xffff_ffff_c040_0000,
+            len: 0x40,
+            ksym_type: PERF_RECORD_KSYMBOL_TYPE_OOL,
+            flags: 0,
+            name: "ool_helper".into(),
+            sample_id: Vec::new(),
+        });
+        // Invalid registrations are ignored.
+        table.insert_ksymbol(KsymbolRecord {
+            addr: 0,
+            len: 0x40,
+            ksym_type: PERF_RECORD_KSYMBOL_TYPE_BPF,
+            flags: 0,
+            name: "zero_addr".into(),
+            sample_id: Vec::new(),
+        });
+        table.insert_ksymbol(KsymbolRecord {
+            addr: 0xffff_ffff_c050_0000,
+            len: 0,
+            ksym_type: PERF_RECORD_KSYMBOL_TYPE_BPF,
+            flags: 0,
+            name: "zero_len".into(),
+            sample_id: Vec::new(),
+        });
+
+        let hit = table
+            .resolve_ksymbol(0xffff_ffff_c03f_67b4)
+            .expect("bpf ksymbol hit");
+        assert_eq!(hit.name, "bpf_prog_6144bc3db46d80b4_sd_fw_egress");
+        assert_eq!(hit.offset, 0x24);
+        assert_eq!(hit.dso, "[bpf]");
+        assert_eq!(table.resolve_ksymbol(0xffff_ffff_c03f_6890), None);
+
+        let ool = table
+            .resolve_ksymbol(0xffff_ffff_c040_0010)
+            .expect("ool ksymbol hit");
+        assert_eq!(ool.name, "ool_helper");
+        assert_eq!(ool.offset, 0x10);
+        assert_eq!(ool.dso, "[kernel.kallsyms]");
+
+        assert_eq!(table.resolve_ksymbol(0xffff_ffff_c050_0000), None);
+        assert_eq!(table.resolve_ksymbol(0), None);
+
+        table.insert_ksymbol(KsymbolRecord {
+            addr: 0xffff_ffff_c03f_6790,
+            len: 0x100,
+            ksym_type: PERF_RECORD_KSYMBOL_TYPE_BPF,
+            flags: PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER,
+            name: "bpf_prog_6144bc3db46d80b4_sd_fw_egress".into(),
+            sample_id: Vec::new(),
+        });
+        assert_eq!(table.resolve_ksymbol(0xffff_ffff_c03f_67b4), None);
     }
 }

@@ -39,6 +39,10 @@ pub const PERF_RECORD_MISC_LOST_SAMPLES_BPF: u16 = 1 << 15;
 pub const PERF_RECORD_MISC_CPUMODE_MASK: u16 = 7;
 pub const PERF_RECORD_MISC_CPUMODE_KERNEL: u16 = 1;
 pub const PERF_RECORD_MISC_CPUMODE_USER: u16 = 2;
+pub const PERF_RECORD_KSYMBOL_TYPE_UNKNOWN: u16 = 0;
+pub const PERF_RECORD_KSYMBOL_TYPE_BPF: u16 = 1;
+pub const PERF_RECORD_KSYMBOL_TYPE_OOL: u16 = 2;
+pub const PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER: u16 = 1;
 const BPF_TAG_SIZE: usize = 8;
 const SUPPORTED_PERF_RECORD_TYPES: &[u32] = &[
     PERF_RECORD_MMAP,
@@ -271,6 +275,21 @@ pub struct KsymbolRecord {
     pub flags: u16,
     pub name: String,
     pub sample_id: Vec<u8>,
+}
+
+impl KsymbolRecord {
+    #[must_use]
+    pub const fn is_unregister(&self) -> bool {
+        self.flags & PERF_RECORD_KSYMBOL_FLAGS_UNREGISTER != 0
+    }
+
+    #[must_use]
+    pub const fn dso_name(&self) -> &'static str {
+        match self.ksym_type {
+            PERF_RECORD_KSYMBOL_TYPE_BPF => "[bpf]",
+            _ => "[kernel.kallsyms]",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
