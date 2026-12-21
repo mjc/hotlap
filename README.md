@@ -182,8 +182,11 @@ hotlap offcpu --offcpu-method bpftrace --duration-secs 30 --out hotlap-runs/bloc
 
 **Check whether the workload finished.** `--duration-secs` defaults to
 3,600 seconds. It bounds Linux `bpftrace` recordings (off-CPU, async
-OS-thread fallback, and dual captures), CPU attachment, and async task
-captures. A `bpftrace` recording can stop the launched workload when its
+OS-thread fallback, and dual captures), CPU attachment, and `tokio-console` or
+dual `hstl --with-os-threads` async captures. Standalone `--async-backend hstl`
+rejects `--duration-secs` before launching (pass `--with-os-threads` when you
+need a duration bound). A `bpftrace` recording can stop the launched workload
+when its
 duration limit expires, and the command can still exit `0` with
 `"workload_outcome": "duration_limited"` in `summary.json`. `perf sched` and a
 launched CPU workload are not stopped by this limit: `perf sched` runs until

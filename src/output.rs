@@ -179,6 +179,8 @@ impl ErrorReason {
             "not supported",
             "unsupported",
             "does not support",
+            "is only available for",
+            "is only supported with",
             "has no folded stacks",
         ]) {
             return Self::UnsupportedOption;
@@ -391,7 +393,6 @@ pub fn find_error_stage(error: &(dyn std::error::Error + 'static)) -> Option<Err
     }
     None
 }
-
 /// Adds the failing operation and path to an I/O error while keeping its kind.
 #[must_use]
 pub fn with_path_context(context: &str, path: &Path, error: &std::io::Error) -> std::io::Error {
@@ -486,7 +487,7 @@ impl CompletionSummary {
     }
 
     fn next_command(&self) -> String {
-        let dir = quote_path(&self.artifact_dir);
+        let dir = quote_cli_path(&self.artifact_dir);
         if let Some(lane) = &self.lane {
             format!("hotlap analyze {dir} --lane {} top", quote_shell_word(lane))
         } else if self.flamegraph_available {
@@ -494,5 +495,14 @@ impl CompletionSummary {
         } else {
             format!("hotlap plumbing summarize {dir}")
         }
+    }
+}
+
+fn quote_cli_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if path.is_relative() && text.starts_with('-') {
+        quote_shell_word(&format!("./{text}"))
+    } else {
+        quote_shell_word(&text)
     }
 }

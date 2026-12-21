@@ -20,6 +20,7 @@ pub enum AsyncInstrumentationKind {
     RuntimeHooks,
     TokioConsole,
     OsThreads,
+    None,
 }
 
 impl AsyncInstrumentationKind {
@@ -32,6 +33,7 @@ impl AsyncInstrumentationKind {
             Self::RuntimeHooks => "runtime_hooks",
             Self::TokioConsole => "tokio_console",
             Self::OsThreads => "os_threads",
+            Self::None => "none",
         }
     }
 }
@@ -44,6 +46,7 @@ pub enum AsyncCoverageKind {
     EnabledSpans,
     RuntimeWide,
     OsThreadsOnly,
+    None,
 }
 
 impl AsyncCoverageKind {
@@ -54,6 +57,7 @@ impl AsyncCoverageKind {
             Self::EnabledSpans => "enabled_spans",
             Self::RuntimeWide => "runtime_wide",
             Self::OsThreadsOnly => "os_threads_only",
+            Self::None => "none",
         }
     }
 }
@@ -130,10 +134,17 @@ impl AsyncInstrumentationInfo {
                     false,
                     false,
                 )
-            } else {
+            } else if evidence.has_os_threads {
                 (
                     AsyncInstrumentationKind::OsThreads,
                     AsyncCoverageKind::OsThreadsOnly,
+                    false,
+                    false,
+                )
+            } else {
+                (
+                    AsyncInstrumentationKind::None,
+                    AsyncCoverageKind::None,
                     false,
                     false,
                 )
@@ -260,7 +271,9 @@ impl AsyncInstrumentationInfo {
                 "tracing spans may include synchronous or drop-time enters, not exact task polls"
                     .to_owned(),
             ),
-            AsyncCoverageKind::RuntimeWide | AsyncCoverageKind::OsThreadsOnly => {}
+            AsyncCoverageKind::RuntimeWide
+            | AsyncCoverageKind::OsThreadsOnly
+            | AsyncCoverageKind::None => {}
         }
         if !self.capabilities.runtime_metrics {
             warnings.push("runtime-wide worker and queue metrics are unavailable".to_owned());
@@ -368,6 +381,7 @@ mod tests {
             (AsyncInstrumentationKind::RuntimeHooks, "runtime_hooks"),
             (AsyncInstrumentationKind::TokioConsole, "tokio_console"),
             (AsyncInstrumentationKind::OsThreads, "os_threads"),
+            (AsyncInstrumentationKind::None, "none"),
         ];
         for (kind, name) in instrumentation {
             assert_eq!(kind.as_str(), name);
@@ -382,6 +396,7 @@ mod tests {
             (AsyncCoverageKind::EnabledSpans, "enabled_spans"),
             (AsyncCoverageKind::RuntimeWide, "runtime_wide"),
             (AsyncCoverageKind::OsThreadsOnly, "os_threads_only"),
+            (AsyncCoverageKind::None, "none"),
         ];
         for (kind, name) in coverage {
             assert_eq!(kind.as_str(), name);
@@ -492,6 +507,25 @@ mod tests {
         assert!(!info.capabilities.runtime_wide_task_observation);
         assert!(!info.capabilities.scheduling_delay);
         assert!(!info.capabilities.wake_attribution);
+    }
+
+    #[test]
+    fn for_hstl_with_no_evidence_reports_none() {
+        let info = AsyncInstrumentationInfo::for_hstl(HstlEvidence {
+            has_runtime_metrics: false,
+            has_poll_intervals: false,
+            has_os_threads: false,
+            has_runtime_hooks: false,
+            has_tracing_spans: false,
+        });
+
+        assert_eq!(info.instrumentation, AsyncInstrumentationKind::None);
+        assert_eq!(info.coverage, AsyncCoverageKind::None);
+        assert!(!info.tokio_unstable);
+        assert!(!info.capabilities.os_thread_attribution);
+        assert!(!info.capabilities.runtime_metrics);
+        assert!(!info.capabilities.poll_intervals);
+        assert!(!info.capabilities.runtime_wide_task_observation);
     }
 
     #[test]

@@ -139,36 +139,46 @@ impl CargoHotlapCommand {
         };
 
         if args.runtime_hooks && kind != ProfileKind::Async {
-            return Err(format!(
-                "`--runtime-hooks` is only supported with `cargo hotlap async`, not `cargo hotlap {}`",
-                profile_kind_name(kind)
-            )
-            .into());
+            return Err(Box::new(crate::output::StageError::new(
+                crate::output::ErrorStage::Preflight,
+                format!(
+                    "`--runtime-hooks` is only supported with `cargo hotlap async`, not `cargo hotlap {}`",
+                    profile_kind_name(kind)
+                ),
+            )));
         }
         if args.runtime_hooks
             && args.async_backend == Some(crate::cli::AsyncBackendChoice::OsThreads)
         {
-            return Err(
-                "`--runtime-hooks` cannot be combined with `--async-backend os-threads`".into(),
-            );
+            return Err(Box::new(crate::output::StageError::new(
+                crate::output::ErrorStage::Preflight,
+                "`--runtime-hooks` cannot be combined with `--async-backend os-threads`",
+            )));
         }
 
         let attach_only = is_attach_only_invocation(kind, &args);
         if attach_only && args.runtime_hooks {
-            return Err(
-                "`--runtime-hooks` requires a Cargo build target and cannot be used in attach-only mode"
-                    .into(),
-            );
+            return Err(Box::new(crate::output::StageError::new(
+                crate::output::ErrorStage::Preflight,
+                "`--runtime-hooks` requires a Cargo build target and cannot be used in attach-only mode",
+            )));
         }
         let (artifacts, command, effective_rustflags) = if attach_only {
             (Vec::new(), Vec::new(), None)
         } else {
-            let target_kind = auto_select_target(&mut args)?;
+            let target_kind = auto_select_target(&mut args).map_err(|err| {
+                crate::output::StageError::wrap(crate::output::ErrorStage::Cargo, err.as_ref())
+            })?;
             let effective_rustflags = args
                 .runtime_hooks
                 .then(|| compute_runtime_hooks_rustflags(&args));
-            let artifacts = build(&args, &target_kind, effective_rustflags.as_deref(), runner)?;
-            let command = workload(&args, &artifacts)?;
+            let artifacts = build(&args, &target_kind, effective_rustflags.as_deref(), runner)
+                .map_err(|err| {
+                    crate::output::StageError::wrap(crate::output::ErrorStage::Cargo, err.as_ref())
+                })?;
+            let command = workload(&args, &artifacts).map_err(|err| {
+                crate::output::StageError::wrap(crate::output::ErrorStage::Cargo, err.as_ref())
+            })?;
             (artifacts, command, effective_rustflags)
         };
         let mut async_backend = args.async_backend;
@@ -658,9 +668,24 @@ fn compute_runtime_hooks_rustflags(args: &CargoRunArgs) -> String {
             .ok()
             .filter(|value| !value.trim().is_empty());
         let target = args.target.as_deref().or(env_target.as_deref());
-        std::env::current_dir().ok().map_or_else(Vec::new, |dir| {
-            crate::backends::async_runtime::collect_cargo_config_rustflags(&dir, target)
-        })
+        let target_env_flags = target.and_then(|triple| {
+            let key = format!(
+                "CARGO_TARGET_{}_RUSTFLAGS",
+                triple.to_ascii_uppercase().replace(['-', '.'], "_")
+            );
+            std::env::var(key).ok()
+        });
+        let build_env_flags = std::env::var("CARGO_BUILD_RUSTFLAGS").ok();
+        if let Some(env_flags) = target_env_flags.or(build_env_flags) {
+            env_flags
+                .split_ascii_whitespace()
+                .map(ToOwned::to_owned)
+                .collect()
+        } else {
+            std::env::current_dir().ok().map_or_else(Vec::new, |dir| {
+                crate::backends::async_runtime::collect_cargo_config_rustflags(&dir, target)
+            })
+        }
     } else {
         Vec::new()
     };

@@ -1029,13 +1029,13 @@ fn bfd_fallback_without_file_symbols_preserves_debug_line_and_matches_native() {
         .expect("fixture debug line section")
         .data()
         .expect("fixture debug line data");
-    assert!(!debug_line.is_empty());
+    assert_ne!(debug_line, [] as [u8; 0]);
     let mut file_symbols: Vec<_> = object
         .symbols()
         .filter(|symbol| symbol.kind() == SymbolKind::File)
         .map(|symbol| symbol.name().expect("file symbol name").to_string())
         .collect();
-    assert!(!file_symbols.is_empty());
+    assert_ne!(file_symbols, [] as [String; 0]);
     file_symbols.sort_unstable();
     file_symbols.dedup();
     let mut command = Command::new("objcopy");
@@ -3886,7 +3886,7 @@ fn perf_symbol_resolver_note_only_module_elf_stays_unknown_without_bare_gnu_look
         }])
         .unwrap();
     assert_eq!(actual, [None]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [CommandSpec; 0]);
 }
 
 #[test]

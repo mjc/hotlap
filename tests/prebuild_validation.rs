@@ -191,17 +191,23 @@ const PREBUILD_REJECTION_CASES: &[(&str, &[&str], &[&str])] = &[
     ),
 ];
 
+fn push_args_with_out(argv: &mut Vec<String>, extra_args: &[&str], out: &std::path::Path) {
+    let split = extra_args
+        .iter()
+        .position(|arg| *arg == "--")
+        .unwrap_or(extra_args.len());
+    argv.extend(extra_args[..split].iter().map(|s| (*s).to_string()));
+    argv.extend(["--out".to_string(), out.display().to_string()]);
+    argv.extend(extra_args[split..].iter().map(|s| (*s).to_string()));
+}
+
 #[test]
 fn cargo_hotlap_rejects_unsupported_options_before_building_or_modifying_out() {
     for (platform, extra_args, expected_substrings) in PREBUILD_REJECTION_CASES {
         let root = tempfile::tempdir().expect("tempdir");
         let previous = seed_previous_run(&root.path().join("latest"));
         let mut argv = vec!["cargo".to_string(), "hotlap".to_string()];
-        argv.extend(extra_args.iter().map(|s| (*s).to_string()));
-        argv.extend([
-            "--out".to_string(),
-            root.path().join("latest").display().to_string(),
-        ]);
+        push_args_with_out(&mut argv, extra_args, &root.path().join("latest"));
 
         let cli = CargoCli::parse_from(normalize_cargo_args(argv));
         let error = hotlap::run_parsed_cargo_cli_with_runner_on_platform(
@@ -282,11 +288,7 @@ fn hotlap_direct_cli_rejects_unsupported_controls_and_preserves_previous_run() {
         let root = tempfile::tempdir().expect("tempdir");
         let previous = seed_previous_run(&root.path().join("latest"));
         let mut argv = vec!["hotlap".to_string()];
-        argv.extend(extra_args.iter().map(|s| (*s).to_string()));
-        argv.extend([
-            "--out".to_string(),
-            root.path().join("latest").display().to_string(),
-        ]);
+        push_args_with_out(&mut argv, extra_args, &root.path().join("latest"));
 
         let cli = Cli::parse_from(argv);
         let error =
@@ -601,11 +603,7 @@ fn cargo_async_routes_reject_unsupported_controls_before_build() {
         let root = tempfile::tempdir().expect("tempdir");
         let previous = seed_previous_run(&root.path().join("latest"));
         let mut argv = vec!["cargo".to_string(), "hotlap".to_string()];
-        argv.extend(extra_args.iter().map(|s| (*s).to_string()));
-        argv.extend([
-            "--out".to_string(),
-            root.path().join("latest").display().to_string(),
-        ]);
+        push_args_with_out(&mut argv, &extra_args, &root.path().join("latest"));
 
         let cli = CargoCli::parse_from(normalize_cargo_args(argv));
         let error = hotlap::run_parsed_cargo_cli_with_runner_on_platform(
@@ -709,11 +707,7 @@ fn direct_async_and_attach_cli_validate_constraints_and_duration() {
         let root = tempfile::tempdir().expect("tempdir");
         let previous = seed_previous_run(&root.path().join("latest"));
         let mut argv = vec!["hotlap".to_string()];
-        argv.extend(extra_args.iter().map(|s| (*s).to_string()));
-        argv.extend([
-            "--out".to_string(),
-            root.path().join("latest").display().to_string(),
-        ]);
+        push_args_with_out(&mut argv, extra_args, &root.path().join("latest"));
 
         let cli = Cli::parse_from(argv);
         let error =
