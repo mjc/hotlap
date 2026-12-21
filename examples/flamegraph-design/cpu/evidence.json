@@ -1,0 +1,46 @@
+{
+  "example": true,
+  "finding_id": "nntp.cpu.leaf-comparison",
+  "evidence_id": "nntp.cpu.all-workers",
+  "evidence_tier": "calculated",
+  "unit": "retained CPU samples",
+  "rule_id": "cpu.visible_leaf_attribution",
+  "population": "All eight workers",
+  "evidence": "../../../tests/fixtures/nntp/cpu.json",
+  "retained_samples": 16027,
+  "source": "Folded stacks",
+  "comparison": "Saved SVG, deepest visible frame",
+  "measurements": [
+    {
+      "symbol": "nf_hook_slow",
+      "folded_self": 69,
+      "svg_self": 178
+    },
+    {
+      "symbol": "_copy_to_iter",
+      "folded_self": 2270,
+      "svg_self": 2276
+    },
+    {
+      "symbol": "tcp_v4_rcv",
+      "folded_self": 141,
+      "svg_self": 251
+    }
+  ],
+  "caveats": [
+    "Loss counters may overlap.",
+    "CPU samples are not operation counts.",
+    "No per-client scheduling data."
+  ],
+  "suppressed": [
+    {
+      "rule": "tokio.client_service_imbalance",
+      "reason": "No per-task busy and scheduled time."
+    },
+    {
+      "rule": "unnecessary_copy",
+      "reason": "There is no evidence that the copy is avoidable."
+    }
+  ],
+  "next_check": "Use unpruned stacks for self attribution and compare equivalent workloads before recommending a change."
+}

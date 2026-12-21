@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hotlap · nntp-proxy · Tokio fairness</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --ink: #182431; --muted: #4d627b; --rule: #c6d3df; --paper: #f9fbff;
+  --focus: #176a91; --active: #17586a; --activeText: white;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #f1f5ff; --muted: #b1bfd4; --rule: #3a475b; --paper: #111b2a;
+    --focus: #89dce9; --active: #9be6dc; --activeText: #11232f;
+  }
+}
+* { box-sizing: border-box }
+body { margin: 0; color: var(--ink); font: 14px/1.45 system-ui, sans-serif; background: var(--paper); }
+main { max-width: 1550px; margin: auto; padding: clamp(10px, 2vw, 28px) }
+header, nav, footer, .tools, .line, .legend { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
+header, footer, .line { justify-content: space-between }
+header { padding-bottom: 14px; border-bottom: 1px solid var(--rule) }
+h1 { display: flex; align-items: center; gap: 12px; font-size: 16px; margin: 0; font-weight: 570 }
+h1 b { font-size: 20px; font-weight: 800; letter-spacing: -.06em; display: flex; gap: 6px; align-items: center }
+small, footer, .legend, .line, .hint { font-size: 12px; color: var(--muted) }
+button, input {
+  background: transparent; color: var(--ink); font: 500 13px system-ui, sans-serif;
+  border: 1px solid var(--rule); padding: 6px 10px; border-radius: 6px;
+}
+input { min-width: 80px; width: 145px }
+input::placeholder { color: var(--muted) }
+button, g[role=button] { cursor: pointer }
+button:disabled { opacity: .6; cursor: default }
+button:hover, button:focus-visible { border-color: var(--focus) }
+button[aria-pressed=true] { background: var(--active); color: var(--activeText); border-color: var(--active) }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px }
+#periods { display: grid; grid-template-columns: 4fr 5fr 3fr; margin: 8px 0 4px; gap: 2px }
+#periods button { min-width: 0; text-align: left; padding: 0; font-weight: 600; overflow: hidden; border-radius: 3px }
+#periods span { display: flex; padding: 5px 9px 0; justify-content: space-between; gap: 5px; flex-wrap: wrap }
+time { font-weight: 400; font-size: 12px; font-variant-numeric: tabular-nums }
+#periods svg { width: 100%; height: 30px; display: block }
+#all { font-size: 12px; padding: 4px 9px }
+#story { margin: 12px 0; border-top: 1px solid var(--rule); padding-top: 12px }
+#story pre { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65 }
+#finding { color: var(--focus); border-color: currentColor; font-size: 12px }
+#finding[aria-pressed=true] { color: var(--activeText) }
+#finding:hover { text-decoration: underline }
+#story strong { font-size: clamp(17px, 1.8vw, 22px); font-weight: 620; line-height: 1.32; letter-spacing: -.02em; display: block }
+#story p { margin: 4px 0 0; color: var(--muted) }
+#story, #inspect { overflow-wrap: anywhere }
+code { font: 0.94em ui-monospace, monospace }
+.tools { justify-content: space-between; margin-bottom: 6px }
+#plot { display: block; width: 100%; overflow: visible }
+#plot g:focus { outline: none }
+#plot g:focus-visible rect, #plot g:hover rect { stroke: var(--focus); stroke-width: 2 }
+#plot g:hover { opacity: 1 }
+.legend { gap: 5px 14px; padding-top: 6px }
+.legend i { display: inline-block; width: 10px; height: 10px; margin-right: 5px; border-radius: 2px }
+#inspect { font-size: 13px; margin: 6px 0 }
+#matches { font-size: 12px; color: var(--muted) }
+footer { gap: 8px 16px }
+details { max-width: 76ch; margin-top: 12px; color: var(--muted); font-size: 13px }
+summary { cursor: pointer; width: fit-content }
+@media(max-width: 585px) {
+  #periods button { display: flex; flex-direction: column; justify-content: space-between }
+  #periods span { flex-direction: column; gap: 0; padding-left: 5px }
+  header { padding-bottom: 7px }
+  button { padding: 7px 8px }
+  .tools nav { width: 100% }
+  input { flex: 1 }
+  .legend { gap: 4px 10px }
+  .line { margin-top: 5px }
+}
+</style>
+<style>
+main {max-width:1170px; --run:light-dark(#087e75,#66d7c0); --wait:light-dark(#bd571d,#ffb36b); --poll:light-dark(#5852ae,#a6acf6); --gap:16px; --rail:154px; --cut:25%; font-variant-numeric:tabular-nums}
+header {gap:5px 12px}
+h1 {flex-wrap:wrap;gap:5px 12px}
+.toolbar,.key,.toolsLeft,.keyItem,.sliderLabels,.reading,.actions {display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
+.toolbar {justify-content:space-between;margin:14px 0 8px}
+.toolsLeft {gap:4px}
+.key, .sliderLabels, .hint {font-size:12px;color:var(--muted)}
+.keyItem {gap:4px}
+.keyItem b {font-size:16px}
+.run {color:var(--run)}.wait {color:var(--wait)}
+[hidden] {display:none!important}
+button {font-size:12px;padding:6px 9px}
+#finding {color:var(--focus)}
+#finding[aria-pressed=true]{color:var(--activeText)}
+.compare {display:grid;grid-template-columns:var(--rail) minmax(0,1fr);gap:var(--gap);align-items:center}
+#group {font-size:14px;font-weight:620;letter-spacing:-.02em}
+#equal {display:block;font-size:12px;color:var(--muted)}
+.range {position:relative;margin:0}
+.sliderLabels {justify-content:space-between;gap:4px}
+.sliderLabels output {color:var(--ink);font-weight:630}
+#cutoff {display:block;padding:0;margin:0 0 0 calc(1.5625% - 9px);height:26px;width:calc(96.875% + 18px);appearance:none;cursor:ew-resize;border:0}
+#cutoff {background:none;position:relative;z-index:1}
+#cutoff::-webkit-slider-thumb {appearance:none;width:18px;height:18px;border:3px solid var(--paper);border-radius:50%;background:var(--active);box-shadow:0 0 0 1px var(--active)}
+#cutoff::-moz-range-thumb {width:14px;height:14px;background:var(--active);border:2px solid var(--paper);border-radius:50%}
+.range::before {content:"";position:absolute;inset:auto 0 12px;height:3px;background:linear-gradient(to right,var(--active) var(--cut),var(--rule) var(--cut));border-radius:4px}
+.runRow {border-top:1px solid var(--rule);padding:10px 0}
+.runLabel strong {display:block;font-size:14px;font-weight:600}
+.share {font-size:clamp(23px,3vw,32px);line-height:1.24;font-weight:620;letter-spacing:-.04em}
+.runLabel small {display:block}
+.plot {height:125px;position:relative;isolation:isolate}
+.plot svg {width:100%;height:100%;display:block;touch-action:pan-y;overflow:visible}
+.plot::before {content:"";position:absolute;z-index:-1;inset:0 auto 0 0;width:var(--cut);background:color-mix(in srgb,var(--active) 6%,transparent)}
+.plot::after {content:"";position:absolute;inset:0 auto 0 var(--cut);border-left:1px dashed var(--ink);opacity:.75;pointer-events:none}
+.plot g {cursor:crosshair;outline:none}
+.plot g .halo {fill:transparent}
+.plot g:hover .halo,.plot g:focus-visible .halo,.plot g.pinned .halo {fill:var(--ink);fill-opacity:.12;stroke:var(--ink);stroke-width:1.3;vector-effect:non-scaling-stroke}
+.plot g.dim {opacity:.25}
+.plot .busy {fill:var(--run)}
+.plot .delay {fill:var(--wait)}
+.plot .events {fill:var(--poll)}
+.plot .axis {stroke:var(--muted);stroke-width:.7;vector-effect:non-scaling-stroke}
+.plot .guide {stroke:var(--rule);stroke-width:.7;vector-effect:non-scaling-stroke;stroke-dasharray:2 4}
+.median {color:var(--wait);font-size:12px;display:block;margin-top:5px}
+.readingContent {display:flex;flex-wrap:wrap;gap:4px 13px;align-items:baseline}
+.plot .bar {transition:height .24s,y .24s}
+@media(prefers-reduced-motion:reduce){.plot .bar{transition:none}}
+.reading {border-block:1px solid var(--rule);padding:10px 0;min-height:50px;gap:4px 14px;font-size:13px}
+.reading span {white-space:nowrap}
+.reading strong {font-weight:630}
+#unpin {margin-left:auto}
+.actions {margin-top:12px}
+#story {margin-top:9px}
+#story strong {font-size:17px}
+#story p {max-width:82ch;font-size:14px}
+details {max-width:88ch}
+summary {color:var(--ink)}
+#evidence a {color:var(--muted);margin-right:10px;display:inline-block;font-size:12px}
+#evidence {margin-top:14px}
+#taskDetails pre {white-space:pre-wrap;font-size:12px}
+@media(max-width:660px){
+ main {--rail:110px;--gap:9px}
+ .plot {height:116px}
+ .runLabel strong {font-size:13px}
+ .runLabel small {font-size:11px}
+ .toolbar {gap:7px}
+ .reading {gap:4px 9px}
+}
+@media(max-width:540px){
+ .compare {display:block}
+ .runLabel {display:flex;align-items:baseline;gap:5px;flex-wrap:wrap;margin-bottom:5px}
+ .runLabel strong {margin-right:3px}
+ .share {font-size:20px}
+ .plot {height:100px}
+ .runRow {padding:6px 0}
+ .median {margin:0 0 0 auto;font-size:11px}
+ .runLabel strong {margin-right:3px}
+ .runLabel .hint:not(:empty) {flex-basis:100%;text-align:right}
+ .runLabel {column-gap:4px}
+ .cutLabel {display:flex;align-items:baseline;justify-content:space-between;gap:4px}
+ .sliderLabels {margin-top:4px}
+ .key {gap:4px 10px}
+ .toolbar {margin:9px 0}
+ #group {font-size:13px}
+ #cutoff {height:32px}
+ header small {text-wrap:balance}
+ .sliderLabels {display:none}
+ .runLabel strong {font-size:12px}
+ .runLabel small {font-size:10px}
+ .share {font-size:18px}
+ .range::before {bottom:15px}
+ .actions {gap:7px}
+ .runLabel .hint {font-size:11px}
+ button {padding:6px 8px}
+}
+</style></head>
+<body>
+<style>
+.examples {display:flex;flex-wrap:wrap;align-items:center;gap:6px 17px;font-size:13px;padding:0 0 12px;margin-bottom:12px;border-bottom:1px solid #6e879644}
+.examples a,main a{color:inherit;text-underline-offset:3px}.examples a{text-decoration:none;opacity:.8}.examples a:hover,.examples a:focus-visible,.examples a[aria-current]{opacity:1;text-decoration:underline;text-decoration-color:#45bda6;text-decoration-thickness:2px;text-underline-offset:5px}
+.explain{margin:14px 0;font:14px/1.5 system-ui,sans-serif;max-width:88ch}.explain summary{cursor:pointer;font-weight:600}.explain p{margin:6px 0}.explain a{display:inline-block;margin:3px 12px 3px 0;text-decoration:underline;text-underline-offset:3px;font-size:13px}.explain table{border-collapse:collapse;font-size:13px;width:100%;font-variant-numeric:tabular-nums}.explain td,.explain th{padding:5px 3px;text-align:right;border-bottom:1px solid #70809066}.explain td:first-child,.explain th:first-child{text-align:left}.explain code{overflow-wrap:anywhere}
+</style><main><div class="examples" role="navigation" aria-label="Hotlap examples"><a href="../flamegraph.html">Demo</a><a href="./index.html" aria-current="page">Tokio fairness</a><a href="../cpu/index.html">CPU flame graph</a></div>
+<header>
+  <h1><b><svg aria-hidden="true" width="25" height="20" viewBox="0 0 25 20">
+    <path fill="#44baab" d="M0 14h25v5H0zM0 7h10v5H0zM12 7h7v5h-7z"/>
+    <path fill="#e69645" d="M4 0h6v5H4zM21 7h4v5h-4z"/>
+  </svg>Hotlap</b> nntp-proxy · Tokio fairness</h1>
+  <small>20 Dec 2026 · 64 clients · 16 backend connections · 4 workers</small>
+</header>
+<div class="toolbar">
+  <div class="toolsLeft" role="group" aria-label="Compare task metrics">
+    <button data-mode="1" aria-pressed="true">Run vs wait</button>
+    <button data-mode="4" aria-pressed="false">Polls</button>
+    <button data-mode="5" aria-pressed="false">Wakes</button>
+    <button id="fit" aria-pressed="false" title="Scale each recording separately to see small differences">Fit each run</button>
+  </div>
+  <div class="key"><span class="keyItem"><b class="run">↑</b>Running</span><span class="keyItem"><b class="wait">↓</b>Waiting to run</span><span id="scale"></span></div>
+</div>
+<section aria-label="Select the busiest client group" class="compare">
+  <div class="cutLabel"><label id="group" for="cutoff"></label><span id="equal"></span></div>
+  <div class="range">
+    <div class="sliderLabels"><output id="leader" for="cutoff"></output><span id="others"></span></div>
+    <input type="range" id="cutoff" min="1" max="63" value="16" step="1" aria-label="Number of busiest clients">
+  </div>
+</section>
+<div id="charts"></div>
+<div class="reading"><div id="readout" class="readingContent"></div><button id="unpin" hidden>Unpin</button></div>
+<details id="taskDetails" hidden><summary>Task details and raw evidence</summary><pre id="fields"></pre></details>
+<div class="actions">
+  <button id="finding" aria-pressed="false" aria-controls="story">◆ 48 clients waited</button>
+  <button id="reset">Reset</button>
+  <span class="hint">Hover to inspect. Select a client to pin it. Use ← → to move.</span>
+</div>
+<section id="story" hidden>
+  <strong>Sixteen clients got 92% of the running time.</strong>
+  <p>Each of the other 48 was ready to run for more than half a second but ran for less than 19 ms. After the fairness fix, none of the 64 clients showed that pattern.</p>
+  <p><b>What to check</b> · With 16 backend connections, can the same client release a connection and grab it again before a waiting client gets a turn?</p>
+  <details>
+    <summary>What the investigation found</summary>
+    <p>A client could reclaim a connection before another task got polled. The first fix changed handoff and yielding. The next reduced unnecessary wakeups. The timing split pointed to the problem. Confirming the cause required checking the connection logic.</p>
+    <p>The first recording has 488 polls lasting at least 5 ms, followed by 2 and 4. These counts cover all tasks. One truncated record was excluded from the first run. Run durations differ, so the totals cannot establish a throughput change.</p>
+  </details>
+</section>
+<details>
+  <summary>How to read this comparison</summary>
+  <p>Each column is a client task. Green above the line measures time running inside a Tokio poll. Orange below measures time ready to run while waiting for the next poll. Idle time, including ordinary waits for I/O, is excluded.</p>
+  <p>The median wait is the middle value of the 64 accumulated ready-to-run delays. Each recording ranks its 64 clients independently by running time. A column is the same rank across recordings. Task IDs only identify clients within one run. The short startup task is excluded.</p>
+  <p>Drag the slider to change how many of the busiest clients to measure. The percentage shows their share of the selected metric. An equal split gives each client 1/64 of the total. Different amounts of work can also lead to different shares.</p>
+  <p>All three recordings share a scale until you choose Fit each run. In that view compare the shapes, and check the scale for each run before comparing heights. A poll is one chance for a task to run. A wake signals that the task may be ready to make progress.</p>
+  <p>The “48 clients waited” example uses a cutoff specific to this recording, under 20 ms running and at least 500 ms ready and waiting.</p>
+</details>
+<div id="evidence"><a href="evidence.json">AI example · JSON</a><a href="../../../tests/fixtures/nntp/before.json">Before</a><a href="../../../tests/fixtures/nntp/fairness.json">Fairness fix</a><a href="../../../tests/fixtures/nntp/wakeup.json">Wakeup fix</a></div>
+</main>
+<script>
+"use strict";
+const locations=["src/runtime.rs:1345:30", "src/runtime.rs:1354:30", "src/runtime.rs:1354:30"];
+const data=[[[1,582175038,20162600,5354593102,1131,1129],[2,16883785,527888569,5458346672,1523,1521],[3,17983116,518717244,5465939200,1527,1525],[4,16776694,648383296,5359745658,1480,1478],[5,17105367,651679834,5331119662,1478,1476],[6,17768963,604500946,5405355779,1480,1478],[7,554572034,34573735,5357920924,1576,1574],[8,16872561,566302492,5453635488,1502,1500],[9,16089582,594722968,5422726690,1501,1499],[10,597451183,11092463,5382697118,1191,1189],[11,14786272,564122024,5443272925,1481,1479],[12,17605594,573207520,5403013936,1474,1472],[13,15240993,569046950,5437347958,1481,1479],[14,16170385,549207565,5447933904,1528,1526],[15,15335957,579529717,5428320346,1485,1483],[16,16024625,526311597,5470847360,1527,1525],[17,15372419,567606608,5410666570,1474,1472],[18,15696861,644162595,5362972856,1482,1480],[19,14878915,552519282,5445812556,1528,1526],[20,15603910,585617665,5399420742,1478,1476],[21,14853712,671264412,5321036166,1479,1477],[22,17219840,523098341,5457031535,1527,1525],[23,15759376,568589299,5408398004,1474,1472],[24,15968535,614618850,5391893061,1481,1479],[25,18559455,537391126,5442120066,1527,1525],[26,16451334,635976601,5343310146,1478,1476],[27,582202369,40040458,5339239723,1283,1281],[28,16953735,518873981,5478020982,1529,1527],[29,16059551,646519909,5355367912,1480,1478],[30,15445350,517877658,5462977385,1523,1521],[31,569209071,17262726,5390504115,1258,1256],[32,559466140,32143325,5385381857,1287,1285],[33,597359307,2814508,5381234362,1274,1272],[34,18728153,511278399,5485743869,1533,1531],[35,532512604,20172878,5439563977,1342,1340],[36,551552558,63283243,5340793279,1163,1161],[37,584291598,29715491,5333811555,1308,1306],[38,14636781,568150938,5438315736,1481,1479],[39,16383208,659209630,5346272917,1481,1479],[40,543262962,9398521,5414523672,895,893],[41,17894465,551324307,5422204336,1479,1477],[42,567954222,21250243,5372755607,1364,1362],[43,15771276,562746106,5439947428,1481,1479],[44,16486773,597688220,5413068813,1498,1496],[45,16133837,605096323,5409593460,1499,1497],[46,16125026,612569807,5398397958,1498,1496],[47,14843388,615600373,5402529150,1501,1499],[48,15441508,602079235,5410916459,1501,1499],[49,548897388,27211125,5405923232,1178,1176],[50,16128496,580837194,5430058782,1500,1498],[51,528463513,8685794,5395688593,1139,1137],[52,17375567,598093412,5413302875,1501,1499],[53,598726441,9907452,5379755364,1431,1429],[54,18235134,570959527,5440491550,1502,1500],[55,16898630,517864983,5459194665,1523,1521],[56,15329825,640654624,5361976419,1481,1479],[57,15401358,574046411,5409031330,1479,1477],[58,15113957,587805126,5421027965,1499,1497],[59,15163631,524520634,5470503206,1530,1528],[60,16389201,568348778,5432243117,1481,1479],[61,14622868,649464149,5338122300,1479,1477],[62,16802088,576093864,5436695570,1502,1500],[63,15059800,623929604,5364019063,1479,1477],[64,607542734,18853990,5338636475,1220,1218]],[[1,74561349,29145428,3399050475,1065,1063],[2,92052257,32542552,3306258524,846,844],[3,74998986,25733297,3421810249,1073,1071],[4,83562881,30815722,3287058148,768,766],[5,79628139,29014828,3407926842,954,952],[6,90767960,27504470,3411927581,937,935],[7,84026669,29656371,3426071117,974,972],[8,91231140,20162955,3292432505,1011,1009],[9,74223573,29309389,3433479160,1013,1011],[10,78665200,26662116,3305166611,900,898],[11,80883573,26956825,3385344062,924,922],[12,74800443,29149189,3418417318,950,948],[13,73998745,31035033,3299667886,942,940],[14,78348182,27321083,3312748595,969,967],[15,72626274,31772181,3308319597,836,834],[16,81967159,28390248,3403038240,918,916],[17,72684918,27183196,3287084149,876,874],[18,75797140,25987388,3347404535,877,875],[19,72026665,24109331,3341698858,842,840],[20,80112134,26386387,3364240800,823,821],[21,72803093,27740805,3421766766,918,916],[22,77280835,22234597,3373022801,854,852],[23,83626052,26795080,3380313717,871,869],[24,88668426,30415018,3404040888,877,875],[25,71848414,21395254,3332549557,961,959],[26,75285288,30853920,3281994509,804,802],[27,89350060,27349445,3314625300,885,883],[28,74263043,22838930,3326066840,935,933],[29,79342701,25805625,3358984724,927,925],[30,69965435,31304818,3305378162,1041,1039],[31,74568878,26334888,3372194355,1152,1150],[32,71914369,24769101,3347338172,855,853],[33,86434641,32105218,3303450215,879,877],[34,73759473,22377440,3383645136,992,990],[35,79182607,24155607,3382395509,862,860],[36,77756929,31619948,3328673364,896,894],[37,80349591,26452789,3356532491,879,877],[38,71337784,21323484,3435468339,924,922],[39,84342802,25586546,3390694780,954,952],[40,71001581,29649272,3331796224,910,908],[41,81135894,26780265,3344365721,876,874],[42,67520411,27284106,3363765073,889,887],[43,81490418,27890977,3366735303,1025,1023],[44,73717514,36647719,3309444598,930,928],[45,86680807,30088171,3411088143,880,878],[46,74146928,28968101,3408099544,958,956],[47,78396602,28096287,3419968603,1012,1010],[48,89186380,31071984,3390251847,935,933],[49,79521485,27372292,3405737565,912,910],[50,76558459,36690112,3351479634,1053,1051],[51,79036070,23845499,3413751048,1106,1104],[52,75731153,35791759,3365750413,906,904],[53,85540551,26863687,3414538854,903,901],[54,72703002,24862796,3404832455,911,909],[55,79453279,27797956,3395985824,1051,1049],[56,87564346,32845765,3293272335,943,941],[57,73322583,38528092,3345023399,919,917],[58,72064308,29457585,3380528565,1052,1050],[59,85816526,34043446,3271809671,940,938],[60,81516345,25394696,3389748421,990,988],[61,70946777,31503474,3420881353,824,822],[62,80534679,27440799,3351904510,1061,1059],[63,80770482,27010690,3402003197,885,883],[64,79238262,27985123,3295383979,892,890]],[[1,104025324,16189279,3813628691,665,663],[2,102338727,8648565,3900514835,734,732],[3,88345336,12453967,3716129117,603,601],[4,101126243,10636551,3909046439,710,708],[5,93806791,7860411,3713203402,601,599],[6,97563515,5950615,3794680235,720,718],[7,98675822,6157973,3799300164,635,633],[8,90212574,10840825,3881160247,584,582],[9,105437375,3024242,3921562679,657,655],[10,92195819,8679752,3840420466,643,641],[11,88286366,8121631,3900485272,636,634],[12,90310885,7379233,3742742310,616,614],[13,92841102,7175126,3757720695,643,641],[14,82984182,10934720,3884353824,631,629],[15,92893871,6192657,3722115409,712,710],[16,90187942,9538346,3818073054,686,684],[17,97920125,7322852,3797455360,792,790],[18,88368001,8767976,3765781942,706,704],[19,90900172,8089643,3898748896,627,625],[20,85293626,4083245,3867895159,635,633],[21,93330953,8919168,3914489469,648,646],[22,97280851,7248849,3690334352,816,814],[23,85184508,4782464,3935813803,602,600],[24,83310413,11052393,3917124905,585,583],[25,90986717,6201726,3851565137,663,661],[26,97428532,4199601,3834262115,726,724],[27,84257939,8318269,3746474328,777,775],[28,85563370,5845455,3912118707,653,651],[29,82075527,4241488,3899414275,596,594],[30,91841091,7949107,3769174888,714,712],[31,84914255,6585144,3719803998,707,705],[32,81219139,11869719,3722000829,566,564],[33,88943539,6927223,3854996167,654,652],[34,87053023,2645321,3927373722,623,621],[35,82516705,9116738,3696517759,657,655],[36,94276681,14084792,3916076122,774,772],[37,92840158,6572485,3700605314,772,770],[38,79484729,3660354,3857603954,650,648],[39,98720360,7851031,3768613036,752,750],[40,94107531,11240055,3868979570,708,706],[41,88527960,9552918,3876297685,642,640],[42,87885426,11060343,3900011116,649,647],[43,95851881,10755275,3886538716,592,590],[44,82923567,10425058,3870198101,652,650],[45,91770121,9024349,3743596793,689,687],[46,85530610,8186526,3928174576,660,658],[47,94607799,13387826,3838066588,759,757],[48,85039772,6689084,3779685693,649,647],[49,91799054,4270343,3760850728,628,626],[50,98433818,16530390,3767797047,703,701],[51,90179434,17369858,3831584363,598,596],[52,96424243,5438164,3752664572,681,679],[53,95244267,7213702,3904519970,651,649],[54,86017860,14744738,3888161244,679,677],[55,97112482,8395803,3895798344,766,764],[56,93244986,9670838,3887693222,676,674],[57,87496722,9648941,3916469825,599,597],[58,94729769,15999032,3673793878,671,669],[59,84520679,6825311,3880794909,609,607],[60,98366335,5120731,3844333368,617,615],[61,88032677,6965391,3764816979,695,693],[62,82658581,4101111,3708077469,588,586],[63,91887494,4570798,3765559643,714,712],[64,88867211,7007993,3882593761,597,595]]];
+const $=id=>document.getElementById(id);
+const names=["Before","Fairness fix","Wakeup fix"];
+const metric={1:"busy time",4:"polls",5:"wakes"};
+const ms=n=>(n/1e6).toFixed(2)+" ms";
+const pct=n=>(n*100).toFixed(1).replace(/\.0$/,"")+"%";
+const number=n=>n.toLocaleString("en-US");
+const total=(rows,key)=>rows.reduce((sum,t)=>sum+t[key],0);
+const delayed=t=>t[1]<20e6 && t[2]>=500e6;
+const charts=[];
+let mode=1, fit=false, pin=null, spotlight=false;
+function describe(i,j){
+  const t=data[i][j];
+  return names[i]+" · Task "+t[0]+" · "+ms(t[1])+" running · "+ms(t[2])+" waiting · "+number(t[4])+" polls · "+number(t[5])+" wakes";
+}
+function read(pair){
+  const line=$("readout");
+  if(!pair){
+    line.textContent="Each column is one client. Drag the slider to compare the busiest group across runs.";
+    return;
+  }
+  const [i,j]=pair,t=data[i][j];
+  line.innerHTML='<strong>'+names[i]+' · Task '+t[0]+'</strong> <span class="run">↑ '+ms(t[1])+' running</span> <span class="wait">↓ '+ms(t[2])+' waiting</span> <span>'+number(t[4])+' polls</span> <span>'+number(t[5])+' wakes</span>';
+}
+function select(pair){
+  pin=pair;
+  for(const [i,c] of charts.entries())c.bars.forEach((bar,j)=>{
+    const active=!!pin && pin[0]===i && pin[1]===j;
+    bar.classList.toggle("pinned",active);
+    bar.setAttribute("aria-pressed",active);
+  });
+  $("unpin").hidden=$("taskDetails").hidden=!pin;
+  if(pin){
+    const [i,j]=pin,t=data[i][j];
+    $("fields").textContent=names[i]+" · Rank "+(j+1)+" of 64 by running time\n"+JSON.stringify({
+      id:t[0],spawn_location:locations[i],busy_ns:t[1],scheduled_ns:t[2],idle_ns:t[3],polls:t[4],wakes:t[5]
+    },null,2);
+  }
+  read(pin);
+}
+function init(rows,i){
+  rows.sort((a,b)=>b[1]-a[1]||a[0]-b[0]);
+  const row=document.createElement("section");
+  row.className="runRow compare";
+  row.innerHTML='<div class="runLabel"><strong>'+names[i]+'</strong><div class="share"></div><small></small><span class="median"></span><span class="hint"></span></div><div class="plot"><svg viewBox="0 0 640 128" preserveAspectRatio="none" role="group" aria-label="'+names[i]+' client tasks"></svg></div>';
+  $("charts").append(row);
+  const waits=rows.map(t=>t[2]).sort((a,b)=>a-b);
+  row.querySelector(".median").textContent="Median wait "+((waits[31]+waits[32])/2e6).toFixed(1)+" ms";
+  const svg=row.querySelector("svg");
+  svg.innerHTML='<path class="guide" d="M0 1H640 M0 127H640"/><path class="axis"/>';
+  const bars=rows.map((t,j)=>{
+    const g=document.createElementNS(svg.namespaceURI,"g");
+    g.setAttribute("transform","translate("+j*10+" 0)");
+    g.setAttribute("tabindex",j===0?0:-1);
+    g.setAttribute("aria-label",describe(i,j));
+    g.setAttribute("role","button");
+    g.innerHTML='<rect class="bar busy" x="1" width="8" rx=".8"/><rect class="bar delay" x="1" width="8" y="65" rx=".8"/><rect class="halo" x="0" width="10" y="1" height="126" rx="1"/>';
+    function inspect(){if(!pin)read([i,j])}
+    g.onpointerenter=inspect;
+    g.onpointerleave=g.onblur=()=>read(pin);
+    g.onfocus=inspect;
+    g.onpointerdown=e=>e.preventDefault();
+    g.onclick=()=>{
+      for(const bar of bars)bar.setAttribute("tabindex",bar===g?0:-1);
+      const same=pin && pin[0]===i && pin[1]===j;
+      g.focus({preventScroll:true});
+      select(same?null:[i,j]);
+    };
+    g.onkeydown=e=>{
+      if(e.key==="Enter"||e.key===" "){e.preventDefault();g.onclick();return}
+      const k={ArrowLeft:j-1,ArrowRight:j+1,Home:0,End:63}[e.key];
+      if(k===undefined)return;
+      e.preventDefault();
+      if(!bars[k])return;
+      g.setAttribute("tabindex",-1);bars[k].setAttribute("tabindex",0);bars[k].focus();if(pin)select([i,k]);
+    };
+    svg.append(g);return g;
+  });
+  charts.push({row,bars});
+}
+function split(){
+  const count=Number($("cutoff").value);
+  document.querySelector("main").style.setProperty("--cut",count/64*100+"%");
+  $("group").textContent="Busiest "+count+" of 64";
+  $("equal").textContent="Equal share "+pct(count/64);
+  $("leader").textContent="Highest running time";
+  $("others").textContent="Lowest running time";
+  $("cutoff").setAttribute("aria-valuetext",count+" busiest of 64 clients");
+  charts.forEach(({row},i)=>{
+    const share=total(data[i].slice(0,count),mode)/total(data[i],mode);
+    row.querySelector(".share").textContent=pct(share);
+    row.querySelector("small").textContent="of "+metric[mode];
+  });
+}
+function draw(){
+  const time=mode===1;
+  document.querySelectorAll("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",+b.dataset.mode===mode));
+  $("fit").setAttribute("aria-pressed",fit);
+  $("finding").setAttribute("aria-pressed",spotlight);
+  $("story").hidden=!spotlight;
+  const maxima=data.map(rows=>Math.max(...rows.map(t=>time?Math.max(t[1],t[2])/1e6:t[mode])));
+  const step=time?(fit?10:100):100;
+  document.querySelectorAll(".keyItem").forEach(e=>e.hidden=!time);
+  charts.forEach(({row,bars},i)=>{
+    const max=Math.ceil((fit?maxima[i]:Math.max(...maxima))/step)*step;
+    const scale="0–"+number(max)+(time?" ms":" "+metric[mode]);
+    row.querySelector(".median").hidden=!time;
+    row.querySelector(".hint").textContent=fit?scale:"";
+    $("scale").textContent=fit?"Separate scales":scale;
+    row.querySelector(".axis").setAttribute("d",time?"M0 64H640":"M0 127H640");
+    bars.forEach((bar,j)=>{
+      const t=data[i][j],top=bar.children[0],bottom=bar.children[1];
+      const h=time?62*t[1]/1e6/max:126*t[mode]/max;
+      top.setAttribute("class","bar "+(time?"busy":"events"));
+      top.setAttribute("y",(time?63:127)-h);top.setAttribute("height",h);
+      bottom.setAttribute("height",time?62*t[2]/1e6/max:0);
+      bar.classList.toggle("dim",spotlight && i===0 && !delayed(t));
+    });
+  });
+  split();read(pin);
+}
+data.forEach(init);
+$("cutoff").oninput=split;
+$("fit").onclick=()=>{fit=!fit;draw()};
+document.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{mode=+b.dataset.mode;draw()});
+$("unpin").onclick=()=>select(null);
+$("finding").onclick=()=>{
+  spotlight=!spotlight;
+  if(spotlight){mode=1;fit=false;$("cutoff").value="16"}
+  draw();
+};
+$("reset").onclick=()=>{
+  fit=spotlight=false;mode=1;$("cutoff").value="16";select(null);
+  $("taskDetails").open=false;draw();
+};
+document.addEventListener("keydown",e=>{if(e.key==="Escape")select(null)});
+draw();select(null);
+</script>
+</body></html>
