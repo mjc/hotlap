@@ -1037,6 +1037,15 @@ fn merge_dual_async_artifacts(
             task_result.manifest.artifacts.push(flamegraph_path);
         }
     }
+    finalize_dual_manifest(request, os_result, task_result)
+}
+
+fn finalize_dual_manifest(
+    request: &ProfileRequest,
+    os_result: &backends::ProfileResult,
+    task_result: &mut backends::ProfileResult,
+) -> backends::BackendResult<()> {
+    let layout = &task_result.layout;
     for path in [os_result.layout.run_json(), os_result.layout.summary_json()] {
         if path.is_file() && !task_result.manifest.artifacts.contains(&path) {
             task_result.manifest.artifacts.push(path);
@@ -1049,7 +1058,15 @@ fn merge_dual_async_artifacts(
         "dual capture: OS worker threads + Tokio tasks (separate lanes; do not sum across scopes)"
             .to_owned(),
     );
-    task_result.completion = dual_completion(task_result.completion, os_result.completion);
+    let Some(manifest::NativeMeasurement::AsyncRuntime {
+        dual_completion, ..
+    }) = &mut task_result.manifest.measurement
+    else {
+        return Err("dual capture requires an async runtime measurement".into());
+    };
+    let (completion, report) = combined_completion(task_result.completion, os_result.completion)?;
+    *dual_completion = Some(report);
+    task_result.completion = completion;
     if task_result.completion.workload == backends::WorkloadOutcome::DurationLimited {
         task_result
             .manifest
@@ -1063,11 +1080,23 @@ fn merge_dual_async_artifacts(
     Ok(())
 }
 
-fn dual_completion(
-    task: backends::ProfileCompletion,
-    os: backends::ProfileCompletion,
-) -> backends::ProfileCompletion {
-    if task.exit_code() == Ok(0) { os } else { task }
+fn combined_completion(
+    tasks: backends::ProfileCompletion,
+    os_threads: backends::ProfileCompletion,
+) -> backends::BackendResult<(backends::ProfileCompletion, manifest::DualCompletion)> {
+    let completion = if tasks.exit_code()? == 0 {
+        os_threads
+    } else {
+        tasks
+    };
+    Ok((
+        completion,
+        manifest::DualCompletion {
+            tasks,
+            os_threads,
+            exit_code: completion.exit_code()?,
+        },
+    ))
 }
 
 fn validate_profile_target(
@@ -1848,10 +1877,17 @@ mod tests {
                 workload: WorkloadOutcome::Completed(status),
                 ..success
             };
-            assert_eq!(dual_completion(failed, os), failed);
-            assert_eq!(dual_completion(success, os), os);
+            let (completion, report) = combined_completion(failed, os).unwrap();
+            assert_eq!(completion, failed);
+            let json = serde_json::to_value(report).unwrap();
+            assert_eq!(json["exit_code"], 1);
+            assert_eq!(json["tasks"]["workload"]["outcome"], "incomplete");
+            assert_eq!(json["os_threads"]["workload"]["exit_status"], status);
+            let (completion, report) = combined_completion(success, os).unwrap();
+            assert_eq!(completion, os);
+            assert_eq!(i32::from(report.exit_code), status);
         }
-        assert_eq!(dual_completion(success, failed), failed);
+        assert_eq!(combined_completion(success, failed).unwrap().0, failed);
     }
 
     struct BrokenPipeWriter;

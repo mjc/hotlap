@@ -959,6 +959,7 @@ fn write_capture_result(
             scope: ASYNC_TASKS_SCOPE.to_owned(),
             unit: "nanoseconds".to_owned(),
             method: "grpc_watch_updates".to_owned(),
+            dual_completion: None,
         }),
         record_target: if launching { "command" } else { "endpoint" }.to_owned(),
         duration_secs: Some(request.duration_secs),

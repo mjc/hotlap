@@ -252,6 +252,12 @@ automatically because `perf sched` does not provide folded stacks. On macOS,
 Hot Lap records System Trace with `xctrace`. Both recorders can stop the
 launched workload when `--duration-secs` expires.
 
+For a dual capture, check `measurement.dual_completion.exit_code` in `run.json`
+or the `--json` output. The `tasks` and `os_threads` entries under
+`dual_completion` report each recorder's status, workload outcome, and
+cancellation signal. The workload can exit successfully even if task
+collection fails.
+
 Select one measurement when analyzing a multi-lane graph. Run
 `hotlap analyze hotlap-runs/dual` to list available lanes, then choose one
 for the report. A diff uses the same lane in both captures.
