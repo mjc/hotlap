@@ -6,10 +6,7 @@ use serde::Serialize;
 use crate::artifacts::ArtifactLayout;
 use crate::backends::linux_perf::{PerfRecordTarget, build_perf_record_command};
 use crate::backends::{BackendResult, ProfileRequest, ProfileResult, ProfilerBackend};
-use crate::cli::{
-    DEFAULT_PROFILE_DURATION_SECS, DEFAULT_SAMPLE_FREQUENCY, PerfCallGraph, PerfEvent, ProfileKind,
-    SymbolizerKind,
-};
+use crate::cli::{PerfEvent, ProfileKind};
 use crate::flamegraph::{BuiltinFlamegraphRenderer, FlamegraphRenderer, FlamegraphRequest};
 use crate::manifest::{BackendName, RunManifest};
 use crate::parsers::bpftrace::collapse_offcpu;
@@ -533,38 +530,17 @@ fn folded_offcpu_run(
 }
 
 fn validate_controls(request: &ProfileRequest) -> BackendResult<OffcpuMethod> {
-    ensure_command_workflow(request)?;
     let method = request.offcpu_method.unwrap_or(OffcpuMethod::PerfSched);
     if method == OffcpuMethod::PerfCpuClock {
+        ensure_command_workflow(request)?;
         return Err(
             "cpu-clock measures on-CPU execution; use perf-sched or bpftrace for off-CPU waits"
                 .into(),
         );
     }
-    let unsupported = if request.frequency != DEFAULT_SAMPLE_FREQUENCY {
-        Some("--frequency")
-    } else if request.event != PerfEvent::Default {
-        Some("--event")
-    } else if request.call_graph != PerfCallGraph::Dwarf {
-        Some("--call-graph")
-    } else if matches!(request.kind, ProfileKind::Offcpu | ProfileKind::Async) && !request.symbols {
-        Some("--no-symbols")
-    } else if request.symbolizer != SymbolizerKind::RustAddr2line {
-        Some("--symbolizer")
-    } else if method == OffcpuMethod::PerfSched
-        && request.duration_secs != DEFAULT_PROFILE_DURATION_SECS
-    {
-        Some("--duration-secs")
-    } else {
-        None
-    };
-    if let Some(control) = unsupported {
-        return Err(format!(
-            "offcpu ({}) does not support overriding {control}",
-            method.summary_label()
-        )
-        .into());
-    }
+    let mut caps = crate::backends::capabilities::linux_offcpu_capabilities(method);
+    caps.supports_no_symbols = !matches!(request.kind, ProfileKind::Offcpu | ProfileKind::Async);
+    crate::backends::capabilities::validate_request_controls(request, caps)?;
     Ok(method)
 }
 

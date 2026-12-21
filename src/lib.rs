@@ -432,10 +432,15 @@ where
     R: CommandRunner,
     F: FlamegraphRenderer,
 {
-    let invocation = cli
-        .command
-        .hotlap_command()
-        .into_profile_invocation(runner)?;
+    let hotlap_command = cli.command.hotlap_command();
+    let attach_only = hotlap_command.is_attach_only();
+    let preview = hotlap_command.preview_profile_invocation();
+    backends::capabilities::validate_static_invocation(
+        &preview,
+        platform,
+        backends::capabilities::ValidationMode::CargoPreBuild { attach_only },
+    )?;
+    let invocation = hotlap_command.into_profile_invocation(runner)?;
     run_profile_invocation(invocation, runner, flamegraph_renderer, platform)
 }
 
@@ -453,7 +458,11 @@ where
         .out
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from("hotlap-runs/latest"));
-    validate_profile_target(&invocation, platform)?;
+    backends::capabilities::validate_static_invocation(
+        &invocation,
+        platform,
+        backends::capabilities::ValidationMode::Direct,
+    )?;
     let offcpu_method = if invocation.kind == cli::ProfileKind::Offcpu && platform == "linux" {
         Some(select_linux_offcpu_method(
             invocation.offcpu_method,
@@ -512,7 +521,7 @@ where
         kind => {
             return Err(format!(
                 "{} profiling is not supported on {platform}",
-                profile_kind_name(kind)
+                backends::capabilities::profile_kind_name(kind)
             )
             .into());
         }
@@ -1136,75 +1145,6 @@ fn combined_completion(
     ))
 }
 
-fn validate_profile_target(
-    invocation: &cli::ProfileInvocation,
-    platform: &str,
-) -> backends::BackendResult<()> {
-    let attaching = invocation.pid.is_some()
-        || !invocation.tids.is_empty()
-        || invocation.threads_of_pid.is_some();
-    if attaching
-        && !(invocation.kind == cli::ProfileKind::Cpu && matches!(platform, "linux" | "macos"))
-    {
-        return Err(format!(
-            "{} profiling does not support attach targets on {platform}",
-            profile_kind_name(invocation.kind)
-        )
-        .into());
-    }
-    if invocation.offcpu_method.is_some()
-        && !matches!(
-            invocation.kind,
-            cli::ProfileKind::Offcpu | cli::ProfileKind::Async
-        )
-    {
-        return Err("--offcpu-method is only available for offcpu and async profiles".into());
-    }
-    if invocation.async_backend.is_some() && invocation.kind != cli::ProfileKind::Async {
-        return Err("--async-backend is only available for async profiles".into());
-    }
-    if invocation.tokio_console_addr.is_some() {
-        if invocation.kind != cli::ProfileKind::Async {
-            return Err("--tokio-console-addr is only available for async profiles".into());
-        }
-        if invocation.async_backend == Some(cli::AsyncBackendChoice::OsThreads) {
-            return Err(
-                "--tokio-console-addr cannot be combined with --async-backend os-threads".into(),
-            );
-        }
-        if let Some(raw_addr) = invocation.tokio_console_addr.as_deref() {
-            let endpoint = backends::async_runtime::AsyncEndpoint::parse(raw_addr)?;
-            if !invocation.command.is_empty()
-                && matches!(
-                    endpoint,
-                    backends::async_runtime::AsyncEndpoint::UnixSocket(_)
-                )
-            {
-                return Err(
-                    "Unix socket endpoints are supported for attach mode only; use http://host:port when launching a command"
-                        .into(),
-                );
-            }
-        }
-    }
-    if invocation.with_os_threads && invocation.kind != cli::ProfileKind::Async {
-        return Err("--with-os-threads is only available for async profiles".into());
-    }
-    if invocation.with_os_threads && invocation.command.is_empty() {
-        return Err("--with-os-threads requires a workload command (`-- <command>`)".into());
-    }
-    if invocation.async_backend == Some(cli::AsyncBackendChoice::TokioConsole)
-        && !invocation.with_os_threads
-        && invocation.offcpu_method.is_some()
-    {
-        return Err("--offcpu-method cannot be combined with --async-backend tokio-console".into());
-    }
-    if platform == "macos" && invocation.offcpu_method.is_some() {
-        return Err("--offcpu-method selects Linux recorders only. macOS uses System Trace".into());
-    }
-    Ok(())
-}
-
 fn select_linux_offcpu_method(
     choice: Option<cli::OffcpuChoice>,
     runner: &impl CommandRunner,
@@ -1305,16 +1245,6 @@ fn check_recorder_probe(
             output.status_code,
             String::from_utf8_lossy(&output.stderr).trim(),
         ))
-    }
-}
-
-fn profile_kind_name(kind: cli::ProfileKind) -> &'static str {
-    match kind {
-        cli::ProfileKind::Cpu => "cpu",
-        cli::ProfileKind::Memory => "memory",
-        cli::ProfileKind::Offcpu => "off-cpu",
-        cli::ProfileKind::Latency => "latency",
-        cli::ProfileKind::Async => "async",
     }
 }
 

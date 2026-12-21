@@ -3,13 +3,10 @@ use std::ffi::OsStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::artifacts::ArtifactLayout;
+use crate::backends::capabilities::{MACOS_HEAP_CAPABILITIES, validate_request_controls};
 use crate::backends::{
     BackendResult, ProfileCompletion, ProfileRequest, ProfileResult, ProfilerBackend,
     WorkloadOutcome,
-};
-use crate::cli::{
-    DEFAULT_PROFILE_DURATION_SECS, DEFAULT_SAMPLE_FREQUENCY, PerfCallGraph, PerfEvent,
-    SymbolizerKind,
 };
 use crate::manifest::{BackendName, RunManifest};
 use crate::process::{CommandOutput, CommandRunner, CommandSpec};
@@ -356,25 +353,7 @@ fn leaked_bytes(report: &str, status: Option<i32>) -> BackendResult<u64> {
 }
 
 fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {
-    let unsupported = if request.frequency != DEFAULT_SAMPLE_FREQUENCY {
-        Some("--frequency")
-    } else if request.event != PerfEvent::Default {
-        Some("--event")
-    } else if request.call_graph != PerfCallGraph::Dwarf {
-        Some("--call-graph")
-    } else if request.symbolizer != SymbolizerKind::RustAddr2line {
-        Some("--symbolizer")
-    } else if request.duration_secs != DEFAULT_PROFILE_DURATION_SECS {
-        Some("--duration-secs")
-    } else if request.offcpu_method.is_some() {
-        Some("--offcpu-method")
-    } else {
-        None
-    };
-    if let Some(control) = unsupported {
-        return Err(format!("macos_malloc_history does not support overriding {control}").into());
-    }
-    Ok(())
+    validate_request_controls(request, MACOS_HEAP_CAPABILITIES)
 }
 
 fn now_ms() -> u128 {

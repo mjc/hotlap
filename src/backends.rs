@@ -1,4 +1,5 @@
 pub mod async_runtime;
+pub mod capabilities;
 pub mod fake;
 pub mod heaptrack;
 pub mod linux_perf;

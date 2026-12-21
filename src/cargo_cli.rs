@@ -68,6 +68,49 @@ pub enum CargoHotlapCommand {
 }
 
 impl CargoHotlapCommand {
+    fn kind_and_args(&self) -> (ProfileKind, &CargoRunArgs) {
+        match self {
+            Self::Memory(args) => (ProfileKind::Memory, args),
+            Self::Cpu(args) => (ProfileKind::Cpu, args),
+            Self::Offcpu(args) => (ProfileKind::Offcpu, args),
+            Self::Latency(args) => (ProfileKind::Latency, args),
+            Self::Async(args) => (ProfileKind::Async, args),
+        }
+    }
+
+    #[must_use]
+    pub fn is_attach_only(&self) -> bool {
+        let (kind, args) = self.kind_and_args();
+        is_attach_only_invocation(kind, args)
+    }
+
+    /// Builds a profile invocation describing the requested controls without
+    /// querying Cargo metadata or building a target.
+    #[must_use]
+    pub fn preview_profile_invocation(&self) -> ProfileInvocation {
+        let (kind, args) = self.kind_and_args();
+        ProfileInvocation {
+            offcpu_method: args.offcpu_method,
+            async_backend: args.async_backend,
+            tokio_console_addr: args.tokio_console_addr.clone(),
+            with_os_threads: args.with_os_threads,
+            kind,
+            out: args.out.clone(),
+            name: args.name.clone(),
+            json: args.json,
+            symbols: profile_symbols_enabled(kind, args.no_symbols),
+            symbolizer: args.symbolizer,
+            frequency: args.frequency,
+            event: args.event,
+            call_graph: args.call_graph,
+            pid: None,
+            tids: Vec::new(),
+            threads_of_pid: None,
+            duration_secs: args.duration_secs,
+            command: Vec::new(),
+        }
+    }
+
     /// Resolves the selected Cargo target, builds it, and converts the result
     /// into a Hot Lap profile invocation.
     ///
@@ -87,18 +130,7 @@ impl CargoHotlapCommand {
             Self::Async(args) => (ProfileKind::Async, args),
         };
 
-        let attach_only = kind == ProfileKind::Async
-            && args.tokio_console_addr.is_some()
-            && args.package.is_none()
-            && args.manifest_path.is_none()
-            && args.target.is_none()
-            && args.bin.is_none()
-            && args.example.is_none()
-            && args.test.is_none()
-            && args.bench.is_none()
-            && args.unit_test.is_none()
-            && args.unit_bench.is_none()
-            && args.trailing_arguments.is_empty();
+        let attach_only = is_attach_only_invocation(kind, &args);
         let (artifacts, command) = if attach_only {
             (Vec::new(), Vec::new())
         } else {
@@ -156,6 +188,21 @@ impl CargoHotlapCommand {
             command,
         })
     }
+}
+
+fn is_attach_only_invocation(kind: ProfileKind, args: &CargoRunArgs) -> bool {
+    kind == ProfileKind::Async
+        && args.tokio_console_addr.is_some()
+        && args.package.is_none()
+        && args.manifest_path.is_none()
+        && args.target.is_none()
+        && args.bin.is_none()
+        && args.example.is_none()
+        && args.test.is_none()
+        && args.bench.is_none()
+        && args.unit_test.is_none()
+        && args.unit_bench.is_none()
+        && args.trailing_arguments.is_empty()
 }
 
 fn select_auto_async_backend(
