@@ -625,6 +625,7 @@ hotlap plumbing fold --no-count-periods perf.data > samples.folded
 hotlap plumbing flamegraph perf.data -o cpu.svg
 hotlap plumbing perf-script perf.data > perf.script
 hotlap plumbing parse perf summary perf.data --limit 20
+hotlap plumbing parse hstl summary profile.raw.task-stitch.hstl --json
 hotlap analyze cpu.svg top --self
 ```
 
@@ -722,7 +723,9 @@ hotlap plumbing fold <perf.data>
 hotlap plumbing flamegraph <perf.data> -o cpu.svg
 hotlap plumbing perf-script <perf.data>
 hotlap plumbing summarize <artifact-dir>
+hotlap plumbing summarize <stitch.hstl>
 hotlap plumbing parse perf summary <perf.data>
+hotlap plumbing parse hstl summary <stitch.hstl>
 hotlap plumbing parse flamegraph summary <flamegraph.svg>
 hotlap plumbing parse flamegraph top <flamegraph.svg>
 hotlap plumbing parse flamegraph search <flamegraph.svg> <pattern>

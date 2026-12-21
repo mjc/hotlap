@@ -98,8 +98,8 @@ fn cargo_subcommand_help_uses_cargo_invocation_name() {
 }
 use hotlap::cli::{
     Cli, CliCommand, FlamegraphAnalysisMode, ParseCommand, ParseFlamegraphCommand,
-    ParsePerfCommand, PerfCallGraph, PerfEvent, PlumbingCommand, ProfileArgs, ProfileKind, RunArgs,
-    SymbolizerKind,
+    ParseHstlCommand, ParsePerfCommand, PerfCallGraph, PerfEvent, PlumbingCommand, ProfileArgs,
+    ProfileKind, RunArgs, SymbolizerKind,
 };
 use proptest::prelude::*;
 use proptest::string::string_regex;
@@ -623,6 +623,35 @@ fn parses_plumbing_parse_commands() {
     assert!(
         matches!(perfdata_analysis.command, CliCommand::Plumbing { command: PlumbingCommand::Parse { command: ParseCommand::Perf { command: ParsePerfCommand::Summary(command) } } } if command.json && command.limit == 20 && command.input == std::path::Path::new("perf.data"))
     );
+
+    let hstl_summary = Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "hstl",
+        "summary",
+        "--json",
+        "--limit",
+        "10",
+        "--threshold-ns",
+        "500000,2000000",
+        "profile.raw.task-stitch.hstl",
+    ]);
+    assert!(
+        matches!(hstl_summary.command, CliCommand::Plumbing { command: PlumbingCommand::Parse { command: ParseCommand::Hstl { command: ParseHstlCommand::Summary(ref command) } } } if command.json && command.limit == 10 && command.thresholds_ns == vec![500_000, 2_000_000] && command.input == std::path::Path::new("profile.raw.task-stitch.hstl"))
+    );
+
+    let stitch_alias = Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "stitch",
+        "summary",
+        "stitch.jsonl",
+    ]);
+    assert!(
+        matches!(stitch_alias.command, CliCommand::Plumbing { command: PlumbingCommand::Parse { command: ParseCommand::Hstl { command: ParseHstlCommand::Summary(ref command) } } } if !command.json && command.limit == 25 && command.thresholds_ns.is_empty() && command.input == std::path::Path::new("stitch.jsonl"))
+    );
 }
 
 #[test]
@@ -749,6 +778,15 @@ fn cli_command_requests_json_covers_all_json_commands() {
             "summary",
             "--json",
             "perf.data",
+        ],
+        vec![
+            "hotlap",
+            "plumbing",
+            "parse",
+            "hstl",
+            "summary",
+            "--json",
+            "stitch.hstl",
         ],
         vec![
             "hotlap",

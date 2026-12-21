@@ -149,6 +149,12 @@ impl StitchLogSummary {
     /// Renders a concise human-readable report of poll latency tails and worker balance.
     #[must_use]
     pub fn text(&self) -> String {
+        self.text_with_limit(25)
+    }
+
+    /// Renders a concise human-readable report showing up to `task_limit` top tasks.
+    #[must_use]
+    pub fn text_with_limit(&self, task_limit: usize) -> String {
         let mut out = String::new();
         let _ = writeln!(
             out,
@@ -188,9 +194,9 @@ impl StitchLogSummary {
                 );
             }
         }
-        if !self.by_task.is_empty() {
+        if !self.by_task.is_empty() && task_limit > 0 {
             out.push_str("\nTop tasks by busy duration\n");
-            for task in self.by_task.iter().take(25) {
+            for task in self.by_task.iter().take(task_limit) {
                 let _ = writeln!(
                     out,
                     "task {:>6} polls={:>6} busy_ns={} p50_ns={} p95_ns={} p99_ns={} max_ns={}  {}",

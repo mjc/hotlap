@@ -26,7 +26,7 @@ use clap::Parser;
 use cli::{
     AnalyzeFlamegraphArgs, AnalyzePerfdataArgs, Cli, CliCommand, FlamegraphAnalysisMode,
     FlamegraphReportArgs, FlamegraphReportCommand, ParseCommand, ParseFlamegraphCommand,
-    ParsePerfCommand, PlumbingCommand,
+    ParseHstlCommand, ParsePerfCommand, PlumbingCommand,
 };
 use flamegraph::analysis::{
     FlamegraphCategory, FlamegraphDelta, FlamegraphEntry, FlamegraphProfile, categorize_profile,
@@ -1417,6 +1417,25 @@ fn run_parse_command(command: ParseCommand) -> backends::BackendResult<CliOutput
     match command {
         ParseCommand::Perf { command } => run_parse_perf_command(command),
         ParseCommand::Flamegraph { command } => run_parse_flamegraph_command(command),
+        ParseCommand::Hstl { command } => run_parse_hstl_command(command),
+    }
+}
+
+fn run_parse_hstl_command(command: ParseHstlCommand) -> backends::BackendResult<CliOutput> {
+    match command {
+        ParseHstlCommand::Summary(args) => {
+            let thresholds: &[u64] = if args.thresholds_ns.is_empty() {
+                &backends::task_stitch::DEFAULT_LONG_POLL_THRESHOLDS_NS
+            } else {
+                &args.thresholds_ns
+            };
+            let stdout = summarize_stitch_log_file(&args.input, thresholds, args.limit, args.json)?;
+            Ok(CliOutput {
+                stdout,
+                stderr: String::new(),
+                exit_code: 0,
+            })
+        }
     }
 }
 
@@ -1746,7 +1765,30 @@ fn render_flamegraph_deltas(
     }
 }
 
+fn summarize_stitch_log_file(
+    path: &std::path::Path,
+    thresholds_ns: &[u64],
+    task_limit: usize,
+    json: bool,
+) -> backends::BackendResult<String> {
+    let mut summary = backends::task_stitch::analyze_stitch_log_path(path, thresholds_ns)?;
+    summary.by_task.truncate(task_limit);
+    if json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&summary)?))
+    } else {
+        Ok(summary.text_with_limit(task_limit))
+    }
+}
+
 fn summarize_artifact_dir(path: &std::path::Path, json: bool) -> backends::BackendResult<String> {
+    if path.is_file() {
+        return summarize_stitch_log_file(
+            path,
+            &backends::task_stitch::DEFAULT_LONG_POLL_THRESHOLDS_NS,
+            25,
+            json,
+        );
+    }
     let layout = ArtifactLayout::new(path.to_path_buf());
     let summary_path = if json {
         layout.summary_json()
@@ -1769,7 +1811,23 @@ fn summarize_folded_artifact(
     let folded_stacks = match std::fs::read_to_string(layout.stacks_folded()) {
         Ok(folded_stacks) => folded_stacks,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fold_perfdata_file(&layout.raw_profile("perf.data"))?
+            let perf_path = layout.raw_profile("perf.data");
+            if perf_path.is_file() {
+                fold_perfdata_file(&perf_path)?
+            } else {
+                for raw_name in ["task-stitch.hstl", "task-stitch.jsonl"] {
+                    let stitch_path = layout.raw_profile(raw_name);
+                    if stitch_path.is_file() {
+                        return summarize_stitch_log_file(
+                            &stitch_path,
+                            &backends::task_stitch::DEFAULT_LONG_POLL_THRESHOLDS_NS,
+                            25,
+                            json,
+                        );
+                    }
+                }
+                fold_perfdata_file(&perf_path)?
+            }
         }
         Err(error) => return Err(error.into()),
     };

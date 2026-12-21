@@ -1929,6 +1929,135 @@ fn summarize_command_computes_json_from_raw_perfdata_when_summaries_are_missing(
     assert_eq!(summary["total_count"], 1);
 }
 
+fn tiny_hstl_v2_chunk16() -> Vec<u8> {
+    let base_ns = 1_700_000_000_000_000_000_u128;
+    let mut out = vec![0_u8; 32];
+    out[0..4].copy_from_slice(b"HSTL");
+    out[4] = 2;
+    out[8..24].copy_from_slice(&base_ns.to_le_bytes());
+    out[24..28].copy_from_slice(&1_u32.to_le_bytes());
+    out[28..32].copy_from_slice(&1_u32.to_le_bytes());
+
+    for (id, label) in [(0_u32, "fast_task"), (1_u32, "slow_task")] {
+        out.push(1); // TAG_LABEL_DEF
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&u16::try_from(label.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(5); // TAG_TID_DEF
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&42_u64.to_le_bytes());
+
+    out.push(7); // TAG_POLL_CHUNK_16
+    out.push(0);
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&3_u32.to_le_bytes());
+    out.extend_from_slice(&1_000_u64.to_le_bytes());
+    for &(start_off, dur_ns, task_id, label_id) in &[
+        (0_u32, 200_000_u32, 1_u32, 0_u32),
+        (500_000, 600_000, 1, 0),
+        (2_000_000, 6_000_000, 2, 1),
+    ] {
+        out.extend_from_slice(&start_off.to_le_bytes());
+        out.extend_from_slice(&dur_ns.to_le_bytes());
+        out.extend_from_slice(&task_id.to_le_bytes());
+        out.extend_from_slice(&label_id.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn summarize_and_parse_hstl_commands_summarize_binary_and_jsonl_stitch_logs() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let hstl_path = root.path().join("profile.raw.task-stitch.hstl");
+    std::fs::write(&hstl_path, tiny_hstl_v2_chunk16()).expect("write hstl");
+
+    // 1. `hotlap plumbing summarize <file.hstl>` (text & JSON)
+    let text_out = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        hstl_path.to_str().unwrap(),
+    ])
+    .expect("summarize hstl file");
+    assert!(text_out.stdout.contains("polls=3"), "{}", text_out.stdout);
+    assert!(text_out.stdout.contains("slow_task"), "{}", text_out.stdout);
+    assert!(text_out.stdout.contains("fast_task"), "{}", text_out.stdout);
+
+    let json_out = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        "--json",
+        hstl_path.to_str().unwrap(),
+    ])
+    .expect("summarize hstl json");
+    let parsed: serde_json::Value = serde_json::from_str(&json_out.stdout).expect("valid json");
+    assert_eq!(parsed["overall"]["count"], 3);
+    assert_eq!(parsed["overall"]["max_ns"], 6_000_000);
+    assert_eq!(parsed["overall"]["long_polls"]["1000000"], 1);
+    assert_eq!(parsed["overall"]["long_polls"]["5000000"], 1);
+    assert_eq!(parsed["overall"]["long_polls"]["10000000"], 0);
+    assert_eq!(parsed["by_task"].as_array().unwrap().len(), 2);
+
+    // 2. `hotlap plumbing summarize <stitch-artifact-dir>` fallback
+    let dir_out = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        "--json",
+        root.path().to_str().unwrap(),
+    ])
+    .expect("summarize stitch artifact dir");
+    assert_eq!(dir_out.stdout, json_out.stdout);
+
+    // 3. `hotlap plumbing parse hstl summary` with custom --limit and --threshold-ns
+    let custom_out = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "hstl",
+        "summary",
+        "--json",
+        "--limit",
+        "1",
+        "--threshold-ns",
+        "500000,2000000",
+        hstl_path.to_str().unwrap(),
+    ])
+    .expect("parse hstl summary");
+    let custom: serde_json::Value = serde_json::from_str(&custom_out.stdout).expect("valid json");
+    assert_eq!(custom["overall"]["long_polls"]["500000"], 2);
+    assert_eq!(custom["overall"]["long_polls"]["2000000"], 1);
+    assert_eq!(custom["by_task"].as_array().unwrap().len(), 1);
+    assert_eq!(custom["by_task"][0]["label"], "slow_task");
+
+    // 4. `hotlap plumbing parse stitch summary` alias on truncated legacy JSONL
+    let jsonl_path = root.path().join("legacy.jsonl");
+    std::fs::write(
+        &jsonl_path,
+        concat!(
+            "{\"tid\":7,\"start_ns\":100,\"end_ns\":250,\"task_id\":9,\"label\":\"worker\"}\n",
+            "{\"tid\":7,\"start_ns\":300"
+        ),
+    )
+    .expect("write jsonl");
+    let legacy_out = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "stitch",
+        "summary",
+        "--json",
+        jsonl_path.to_str().unwrap(),
+    ])
+    .expect("parse stitch alias");
+    let legacy: serde_json::Value = serde_json::from_str(&legacy_out.stdout).expect("valid json");
+    assert_eq!(legacy["overall"]["count"], 1);
+    assert_eq!(legacy["truncated_tail_dropped"], true);
+    assert_eq!(legacy["warnings"].as_array().unwrap().len(), 1);
+}
+
 #[test]
 fn top_level_cpu_command_uses_injected_perf_runner() {
     let root = tempfile::tempdir().expect("tempdir");
