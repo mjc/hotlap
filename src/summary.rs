@@ -3,6 +3,7 @@ mod streaming;
 pub mod syscalls;
 pub mod threads;
 pub mod timeline;
+pub mod wasm_mixed;
 
 use crate::perfdata::fold::{PerfSummary, summarize_perfdata};
 use serde::Serialize;
