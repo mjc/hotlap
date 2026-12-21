@@ -12,7 +12,8 @@
 pub(crate) const SINGLE_LANE_VIEWER_JS: &str = r#"
 "use strict";
 var framesSvg, detailsEl, unzoomEl, searchEl, matchedEl, themeEl;
-var frames = [];
+var frameNodes = [];
+var initialized = false;
 var totalSamples = 0;
 var zoomed = false, zoomStart = 0, zoomWidth = 0, zoomY = 0;
 var currentSearch = null;
@@ -20,7 +21,10 @@ var measureCtx = null;
 var activeFrame = null;
 
 function init() {
+    if (initialized) return;
     framesSvg = document.getElementById("frames");
+    if (!framesSvg) return;
+    initialized = true;
     detailsEl = document.getElementById("details");
     unzoomEl = document.getElementById("unzoom");
     searchEl = document.getElementById("search");
@@ -36,7 +40,7 @@ function init() {
             if (String(g.tagName).toLowerCase() !== "g") continue;
             var rect = g.getElementsByTagName("rect")[0];
             if (!rect) continue;
-            frames.push(g);
+            frameNodes.push(g);
             g.setAttribute("data-orig-x", rect.getAttribute("x") || "0");
             g.setAttribute("data-orig-w", rect.getAttribute("width") || "0");
             g.setAttribute("data-orig-rx", rect.getAttribute("rx") || "");
@@ -45,18 +49,18 @@ function init() {
             if (label) g.setAttribute("data-orig-tx", label.getAttribute("x") || "0");
             bindFrame(g);
         }
-        for (var j = 0; j < frames.length; j++) {
-            var frame = frames[j];
+        for (var j = 0; j < frameNodes.length; j++) {
+            var frame = frameNodes[j];
             var frameRect = frame.getElementsByTagName("rect")[0];
             updateFrameText(frame, parseFloat(frameRect.getAttribute("x")) || 0, parseFloat(frameRect.getAttribute("width")) || 0, true);
             frame.setAttribute("tabindex", j === 0 ? "0" : "-1");
         }
-        if (frames.length) {
-            activeFrame = frames[0];
-            inspectFrame(defaultStatusFrame(frames));
+        if (frameNodes.length) {
+            activeFrame = frameNodes[0];
+            inspectFrame(defaultStatusFrame(frameNodes));
         }
         setResetDisabled(true);
-        if (matchedEl && !matchedEl.textContent) matchedEl.textContent = frames.length + " frames";
+        if (matchedEl && !matchedEl.textContent) matchedEl.textContent = frameNodes.length + " frames";
     }
     if (unzoomEl) {
         unzoomEl.addEventListener("click", resetZoom);
@@ -159,10 +163,28 @@ function fitLabel(name, available) {
     return "";
 }
 
+function fgAttr(rect, localName) {
+    var value = rect.getAttribute("fg:" + localName);
+    if (value !== null && value !== "") return value;
+    if (rect.getAttributeNS) {
+        return rect.getAttributeNS("http://github.com/jonhoo/inferno", localName);
+    }
+    return null;
+}
+
 function updateFrameText(g, rectX, rectWidth, keepX) {
-    var text = labelText(g);
-    if (!text) return;
     var label = fitLabel(frameName(g), rectWidth - 14);
+    var text = labelText(g);
+    if (!text) {
+        if (!label || !document.createElementNS) return;
+        var rect = g.getElementsByTagName("rect")[0];
+        if (!rect) return;
+        var ry = parseFloat(rect.getAttribute("y")) || 0;
+        var rh = parseFloat(rect.getAttribute("height")) || 22.5;
+        text = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        text.setAttribute("y", (ry + rh * 0.5 + fontsize * 0.34).toFixed(1));
+        g.appendChild(text);
+    }
     text.textContent = label;
     var textX = rectX + 7;
     if (keepX) {
@@ -221,7 +243,7 @@ function inspectFrame(g) {
     var rect = g.getElementsByTagName("rect")[0];
     if (!rect) return;
     var name = frameName(g);
-    var inclusive = parseFloat(rect.getAttribute("fg:w"));
+    var inclusive = parseFloat(fgAttr(rect, "w"));
     if (!isFinite(inclusive)) inclusive = 0;
     var selfValue = parseFloat(g.getAttribute("data-self"));
     if (!isFinite(selfValue)) selfValue = 0;
@@ -241,7 +263,7 @@ function inspectFrame(g) {
 }
 
 function clearDetails() {
-    inspectFrame(activeFrame || defaultStatusFrame(frames));
+    inspectFrame(activeFrame || defaultStatusFrame(frameNodes));
 }
 
 function setActiveFrame(g) {
@@ -252,8 +274,8 @@ function setActiveFrame(g) {
 
 function visibleFrames() {
     var result = [];
-    for (var i = 0; i < frames.length; i++) {
-        if (!hasClass(frames[i], "hide")) result.push(frames[i]);
+    for (var i = 0; i < frameNodes.length; i++) {
+        if (!hasClass(frameNodes[i], "hide")) result.push(frameNodes[i]);
     }
     return result;
 }
@@ -262,8 +284,8 @@ function zoomFrame(g) {
     if (!framesSvg) return;
     var rect = g.getElementsByTagName("rect")[0];
     if (!rect) return;
-    var zStart = parseFloat(rect.getAttribute("fg:x"));
-    var zWidth = parseFloat(rect.getAttribute("fg:w"));
+    var zStart = parseFloat(fgAttr(rect, "x"));
+    var zWidth = parseFloat(fgAttr(rect, "w"));
     var zY = parseFloat(rect.getAttribute("y"));
     if (!isFinite(zStart) || !isFinite(zWidth) || zWidth <= 0) return;
     if (zoomed && zStart === zoomStart && zWidth === zoomWidth) { resetZoom(); return; }
@@ -282,12 +304,12 @@ function layoutZoomed() {
     var width = areaWidth();
     if (!(zoomWidth > 0)) return;
     var zEnd = zoomStart + zoomWidth;
-    for (var i = 0; i < frames.length; i++) {
-        var g = frames[i];
+    for (var i = 0; i < frameNodes.length; i++) {
+        var g = frameNodes[i];
         var rect = g.getElementsByTagName("rect")[0];
         if (!rect) continue;
-        var x = parseFloat(rect.getAttribute("fg:x"));
-        var w = parseFloat(rect.getAttribute("fg:w"));
+        var x = parseFloat(fgAttr(rect, "x"));
+        var w = parseFloat(fgAttr(rect, "w"));
         var y = parseFloat(rect.getAttribute("y")) || 0;
         if (!isFinite(x) || !isFinite(w) || w <= 0) continue;
         var end = x + w;
@@ -317,8 +339,8 @@ function layoutZoomed() {
 }
 
 function restoreAll() {
-    for (var i = 0; i < frames.length; i++) {
-        var g = frames[i];
+    for (var i = 0; i < frameNodes.length; i++) {
+        var g = frameNodes[i];
         var rect = g.getElementsByTagName("rect")[0];
         if (!rect) continue;
         g.classList.remove("hide", "parent", "ancestor");
@@ -475,8 +497,8 @@ function setSearchLabel(value) {
 }
 
 function clearHighlights() {
-    for (var i = 0; i < frames.length; i++) {
-        var g = frames[i];
+    for (var i = 0; i < frameNodes.length; i++) {
+        var g = frameNodes[i];
         g.classList.remove("found");
     }
 }
@@ -487,7 +509,7 @@ function clearSearch() {
     setSearchLabel("Search frames");
     if (searchEl) searchEl.classList.remove("show");
     if (matchedEl) {
-        matchedEl.textContent = frames.length + " frames";
+        matchedEl.textContent = frameNodes.length + " frames";
         matchedEl.classList.remove("error");
     }
 }
@@ -510,8 +532,8 @@ function applySearch(term) {
     currentSearch = term;
     var intervals = [];
     var count = 0;
-    for (var i = 0; i < frames.length; i++) {
-        var g = frames[i];
+    for (var i = 0; i < frameNodes.length; i++) {
+        var g = frameNodes[i];
         var rect = g.getElementsByTagName("rect")[0];
         if (!rect) continue;
         var name = frameName(g);
@@ -547,6 +569,11 @@ function unionPercent(intervals, width) {
     if (!(width > 0)) return 0;
     return Math.min(100, 100 * covered / width);
 }
+if (typeof document !== "undefined" && document.readyState && document.readyState !== "loading") {
+    init();
+} else if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("DOMContentLoaded", init);
+}
 "#;
 
 /// Viewer script for a multi-lane flamegraph SVG.
@@ -557,19 +584,23 @@ function unionPercent(intervals, width) {
 pub(crate) const MULTI_LANE_VIEWER_JS: &str = r#"
 "use strict";
 var lanes = [];
+var initialized = false;
 var detailsEl, searchEl, matchedEl, unzoomAllEl, themeEl;
 var currentSearch = null;
 var searchPattern = null;
 var measureCtx = null;
 
 function init() {
+    if (initialized) return;
+    var elements = document.getElementsByClassName("lane-frames");
+    if (!elements || !elements.length) return;
+    initialized = true;
     detailsEl = document.getElementById("details");
     searchEl = document.getElementById("search");
     matchedEl = document.getElementById("matched");
     unzoomAllEl = document.getElementById("unzoom");
     themeEl = document.getElementById("theme-toggle");
     measureCtx = makeMeasurer();
-    var elements = document.getElementsByClassName("lane-frames");
     for (var i = 0; i < elements.length; i++) initLane(elements[i], i);
     if (searchEl) {
         searchEl.addEventListener("click", toggleSearch);
@@ -775,10 +806,28 @@ function fitLabel(name, available) {
     return "";
 }
 
+function fgAttr(rect, localName) {
+    var value = rect.getAttribute("fg:" + localName);
+    if (value !== null && value !== "") return value;
+    if (rect.getAttributeNS) {
+        return rect.getAttributeNS("http://github.com/jonhoo/inferno", localName);
+    }
+    return null;
+}
+
 function updateFrameText(g, rectX, rectWidth, keepX) {
-    var text = labelText(g);
-    if (!text) return;
     var label = fitLabel(frameName(g), rectWidth - 14);
+    var text = labelText(g);
+    if (!text) {
+        if (!label || !document.createElementNS) return;
+        var rect = g.getElementsByTagName("rect")[0];
+        if (!rect) return;
+        var ry = parseFloat(rect.getAttribute("y")) || 0;
+        var rh = parseFloat(rect.getAttribute("height")) || 22.5;
+        text = document.createElementNS("http://www.w3.org/2000/svg", "text");
+        text.setAttribute("y", (ry + rh * 0.5 + fontsize * 0.34).toFixed(1));
+        g.appendChild(text);
+    }
     text.textContent = label;
     var textX = rectX + 7;
     if (keepX) {
@@ -814,7 +863,7 @@ function inspectFrame(lane, g) {
     var rect = g.getElementsByTagName("rect")[0];
     if (!rect) return;
     var name = frameName(g);
-    var inclusive = parseFloat(rect.getAttribute("fg:w"));
+    var inclusive = parseFloat(fgAttr(rect, "w"));
     if (!isFinite(inclusive)) inclusive = 0;
     var selfValue = parseFloat(g.getAttribute("data-self"));
     if (!isFinite(selfValue)) selfValue = 0;
@@ -858,8 +907,8 @@ function laneWidth(lane) {
 function zoomFrame(lane, g) {
     var rect = g.getElementsByTagName("rect")[0];
     if (!rect) return;
-    var zStart = parseFloat(rect.getAttribute("fg:x"));
-    var zWidth = parseFloat(rect.getAttribute("fg:w"));
+    var zStart = parseFloat(fgAttr(rect, "x"));
+    var zWidth = parseFloat(fgAttr(rect, "w"));
     var zY = parseFloat(rect.getAttribute("y")) || 0;
     if (!isFinite(zStart) || !isFinite(zWidth) || zWidth <= 0) return;
     if (lane.zoomed && zStart === lane.zoomStart && zWidth === lane.zoomWidth) { resetLaneZoom(lane); return; }
@@ -883,8 +932,8 @@ function layoutLaneZoom(lane) {
         var g = lane.frames[i];
         var rect = g.getElementsByTagName("rect")[0];
         if (!rect) continue;
-        var x = parseFloat(rect.getAttribute("fg:x"));
-        var w = parseFloat(rect.getAttribute("fg:w"));
+        var x = parseFloat(fgAttr(rect, "x"));
+        var w = parseFloat(fgAttr(rect, "w"));
         var y = parseFloat(rect.getAttribute("y")) || 0;
         if (!isFinite(x) || !isFinite(w) || w <= 0) continue;
         var end = x + w;
@@ -1184,6 +1233,11 @@ function unionPercent(intervals, width) {
     if (!(width > 0)) return 0;
     return Math.min(100, 100 * covered / width);
 }
+if (typeof document !== "undefined" && document.readyState && document.readyState !== "loading") {
+    init();
+} else if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("DOMContentLoaded", init);
+}
 "#;
 
 #[cfg(test)]
@@ -1202,8 +1256,9 @@ mod tests {
         "End",
         "Escape",
         "data-self",
-        "fg:x",
-        "fg:w",
+        "fg:",
+        "getAttributeNS",
+        "DOMContentLoaded",
         "total_samples",
         "theme-toggle",
     ];
