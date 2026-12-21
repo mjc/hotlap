@@ -684,11 +684,8 @@ fn check_pty_cancellation(direct: bool) {
     let root = tempfile::tempdir().unwrap();
     let (mut probe, mut master) = launch_pty(root.path());
     let group = probe.owned[0].group;
-    let foreground = || {
-        rustix::termios::tcgetpgrp(&master)
-            .map(rustix::process::Pid::as_raw_pid)
-            .unwrap_or(-1)
-    };
+    let foreground =
+        || rustix::termios::tcgetpgrp(&master).map_or(-1, rustix::process::Pid::as_raw_pid);
     // The child's PID publication can precede the parent's PTY handoff.
     // Wait for ownership itself before testing interactive input or signals.
     let ready = wait_until(
