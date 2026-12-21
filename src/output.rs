@@ -311,13 +311,85 @@ impl ErrorStage {
 #[must_use]
 pub fn format_cli_error(error: &(dyn std::error::Error + 'static)) -> String {
     let reason = ErrorReason::from_error(error);
+    let stage = find_error_stage(error).unwrap_or_else(|| reason.default_stage());
     let mut text = format!(
         "error: {}: {}\n",
-        reason.default_stage().as_str(),
+        stage.as_str(),
         crate::folded::printable_field(&error.to_string())
     );
     let _ = writeln!(text, "hint: {}", reason.remedy());
     text
+}
+
+/// Error wrapper that preserves the failing CLI stage without guessing from text.
+#[derive(Debug)]
+pub struct StageError {
+    pub stage: ErrorStage,
+    pub message: String,
+    source: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl StageError {
+    #[must_use]
+    pub fn new(stage: ErrorStage, message: impl Into<String>) -> Self {
+        Self {
+            stage,
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_source(
+        stage: ErrorStage,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    ) -> Self {
+        let message = source.to_string();
+        Self {
+            stage,
+            message,
+            source: Some(source),
+        }
+    }
+
+    #[must_use]
+    pub fn wrap(
+        stage: ErrorStage,
+        error: &(dyn std::error::Error + 'static),
+    ) -> Box<dyn std::error::Error + Send + Sync> {
+        Box::new(Self {
+            stage,
+            message: error.to_string(),
+            source: None,
+        })
+    }
+}
+
+impl std::fmt::Display for StageError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|err| err as &(dyn std::error::Error + 'static))
+    }
+}
+
+/// Returns the explicit stage attached to `error` (walking `.source()`), if any.
+#[must_use]
+pub fn find_error_stage(error: &(dyn std::error::Error + 'static)) -> Option<ErrorStage> {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(staged) = err.downcast_ref::<StageError>() {
+            return Some(staged.stage);
+        }
+        current = err.source();
+    }
+    None
 }
 
 /// Adds the failing operation and path to an I/O error while keeping its kind.
