@@ -878,4 +878,31 @@ fn round_two_quantity_dual_isolation_and_standalone_deannotate() {
     let err = hotlap::analysis::validate_diff_compatibility(&bad_a, &bad_b).unwrap_err();
     assert!(!err.to_string().contains('\x1b'), "{err:?}");
     assert!(!err.to_string().contains('\u{202e}'), "{err:?}");
+
+    // 5. Extensionless SVG sniff tolerates split multibyte UTF-8 at byte 512,
+    //    and blank profile.weight_unit falls through to top-level weight_unit.
+    let extless = native_dir.path().join("extensionless_svg");
+    let mut bytes = b"<?xml version=\"1.0\"?><svg>".to_vec();
+    bytes.resize(511, b' ');
+    bytes.extend_from_slice(&[0xc3, 0xa9]); // 'é' split across 512-byte boundary
+    std::fs::write(&extless, bytes).unwrap();
+    assert!(matches!(
+        hotlap::analysis::resolve_analysis_input(&extless, None).unwrap(),
+        hotlap::analysis::ResolvedAnalysisInput::LegacySvg { .. }
+    ));
+
+    let blank_unit_dir = tempfile::tempdir().unwrap();
+    std::fs::write(blank_unit_dir.path().join("stacks.folded"), "main;work 5\n").unwrap();
+    std::fs::write(
+        blank_unit_dir.path().join("run.json"),
+        r#"{"actual_backend":"offcpu","profile_kind":"offcpu"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        blank_unit_dir.path().join("summary.json"),
+        r#"{"profile":{"weight_unit":"   "},"weight_unit":"nanoseconds"}"#,
+    )
+    .unwrap();
+    let blank_report = analyze_input(blank_unit_dir.path(), None).unwrap();
+    assert_eq!(blank_report.source.unit, "nanoseconds");
 }

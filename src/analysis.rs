@@ -1184,7 +1184,7 @@ fn looks_like_svg(path: &Path) -> io::Result<bool> {
     let mut file = std::fs::File::open(path)?;
     let mut buffer = [0_u8; 512];
     let read = file.read(&mut buffer)?;
-    let prefix = std::str::from_utf8(&buffer[..read]).unwrap_or("");
+    let prefix = String::from_utf8_lossy(&buffer[..read]);
     let trimmed = prefix.trim_start_matches('\u{feff}').trim_start();
     Ok(trimmed.starts_with("<svg")
         || trimmed.starts_with("<?xml")
@@ -1456,18 +1456,20 @@ fn extract_summary_unit(summary: &serde_json::Value) -> Option<&str> {
         .get("profile")
         .and_then(|v| v.get("weight_unit"))
         .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
         .or_else(|| {
             summary
                 .get("weight_unit")
                 .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty())
         })
         .or_else(|| {
             summary
                 .get("blocked_stacks")
                 .and_then(|v| v.get("unit"))
                 .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.trim().is_empty())
         })
-        .filter(|value| !value.trim().is_empty())
 }
 
 fn read_optional_json(path: &Path) -> io::Result<Option<serde_json::Value>> {
