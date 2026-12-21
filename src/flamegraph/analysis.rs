@@ -158,8 +158,26 @@ pub fn categorize_profile(
     limit: usize,
     min_percent: f64,
 ) {
+    profile.categories = build_categories(
+        &profile.self_samples,
+        &profile.inclusive,
+        profile.total_samples,
+        rules,
+        limit,
+        min_percent,
+    );
+}
+
+pub(crate) fn build_categories(
+    self_samples: &[FlamegraphEntry],
+    inclusive: &[FlamegraphEntry],
+    total_samples: u64,
+    rules: &[CategoryRule],
+    limit: usize,
+    min_percent: f64,
+) -> Vec<FlamegraphCategory> {
     let mut categories = BTreeMap::<&str, FlamegraphCategory>::new();
-    for entry in &profile.self_samples {
+    for entry in self_samples {
         let name = category_name(&entry.name, rules);
         let category = categories
             .entry(name)
@@ -171,7 +189,7 @@ pub fn categorize_profile(
             });
         category.samples += entry.samples;
     }
-    for entry in &profile.inclusive {
+    for entry in inclusive {
         if entry.percent >= min_percent
             && let Some(category) = categories.get_mut(category_name(&entry.name, rules))
             && category.inclusive_functions.len() < limit
@@ -179,22 +197,23 @@ pub fn categorize_profile(
             category.inclusive_functions.push(entry.clone());
         }
     }
-    profile.categories = categories
+    let mut result = categories
         .into_values()
         .map(|mut category| {
-            category.percent = percentage(category.samples, profile.total_samples);
+            category.percent = percentage(category.samples, total_samples);
             category
         })
-        .collect();
-    profile.categories.sort_by(|left, right| {
+        .collect::<Vec<_>>();
+    result.sort_by(|left, right| {
         right
             .samples
             .cmp(&left.samples)
             .then_with(|| left.name.cmp(&right.name))
     });
+    result
 }
 
-fn category_name<'a>(name: &str, rules: &'a [CategoryRule]) -> &'a str {
+pub(crate) fn category_name<'a>(name: &str, rules: &'a [CategoryRule]) -> &'a str {
     if !rules.is_empty() {
         let lower = name.to_lowercase();
         if let Some(rule) = rules
@@ -220,8 +239,8 @@ pub fn top_entries(
         .collect::<Vec<_>>();
     top.sort_by(|left, right| {
         right
-            .percent
-            .total_cmp(&left.percent)
+            .samples
+            .cmp(&left.samples)
             .then_with(|| left.name.cmp(&right.name))
     });
     top.truncate(limit);
@@ -351,11 +370,28 @@ pub fn categorize_flamegraph_frame(name: &str) -> &'static str {
     }
 }
 
+pub(crate) struct ParsedSvgLane {
+    pub profile: FlamegraphProfile,
+    pub lane: Option<String>,
+    pub scope: Option<String>,
+    pub unit: Option<String>,
+}
+
 /// Select an entire lane before accounting so its sibling ranges and totals
-/// can never enter the profile. Plain Inferno SVGs use the original parser.
-pub(crate) fn parse_report_lane(svg: &str, lane: Option<&str>) -> io::Result<FlamegraphProfile> {
+/// can never enter the profile. Plain Inferno SVGs use the original parser,
+/// while preserving any explicit `data-lane-id`, `data-scope`, and `data-unit`
+/// attributes declared on the selected lane SVG.
+pub(crate) fn parse_report_lane_with_metadata(
+    svg: &str,
+    lane: Option<&str>,
+) -> io::Result<ParsedSvgLane> {
     if lane.is_none() && !svg.contains("data-lane-id") {
-        return parse_flamegraph(svg);
+        return Ok(ParsedSvgLane {
+            profile: parse_flamegraph(svg)?,
+            lane: None,
+            scope: None,
+            unit: None,
+        });
     }
     let mut reader = Reader::from_str(svg);
     let mut lanes = Vec::new();
@@ -367,11 +403,13 @@ pub(crate) fn parse_report_lane(svg: &str, lane: Option<&str>) -> io::Result<Fla
                 let Some(id) = attribute(&element, "data-lane-id")? else {
                     continue;
                 };
+                let scope = attribute(&element, "data-scope")?;
+                let unit = attribute(&element, "data-unit")?;
                 reader.read_to_end(element.name()).map_err(invalid_data)?;
                 if lane.is_none_or(|requested| requested == id) {
                     let range = usize::try_from(start).map_err(invalid_data)?
                         ..usize::try_from(reader.buffer_position()).map_err(invalid_data)?;
-                    selected = Some(&svg[range]);
+                    selected = Some((&svg[range], id.clone(), scope, unit));
                 }
                 if lanes.contains(&id) {
                     return Err(invalid_data("duplicate flamegraph lane"));
@@ -383,12 +421,22 @@ pub(crate) fn parse_report_lane(svg: &str, lane: Option<&str>) -> io::Result<Fla
         }
     }
     if lanes.is_empty() && lane.is_none() {
-        return parse_flamegraph(svg);
+        return Ok(ParsedSvgLane {
+            profile: parse_flamegraph(svg)?,
+            lane: None,
+            scope: None,
+            unit: None,
+        });
     }
-    if let Some(fragment) = selected
+    if let Some((fragment, id, scope, unit)) = selected
         && (lane.is_some() || lanes.len() == 1)
     {
-        return parse_flamegraph(fragment);
+        return Ok(ParsedSvgLane {
+            profile: parse_flamegraph(fragment)?,
+            lane: Some(id),
+            scope,
+            unit,
+        });
     }
     if lanes.is_empty() {
         return Err(invalid_data("this SVG has no named lanes"));
@@ -536,11 +584,11 @@ fn invalid_data(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
-fn percentage(samples: u64, total: u64) -> f64 {
+pub(crate) fn percentage(samples: u64, total: u64) -> f64 {
     count_as_f64(samples) / count_as_f64(total) * 100.0
 }
 
-fn count_as_f64(value: u64) -> f64 {
+pub(crate) fn count_as_f64(value: u64) -> f64 {
     let high = u32::try_from(value >> 32).expect("upper 32 bits");
     let low = u32::try_from(value & u64::from(u32::MAX)).expect("lower 32 bits");
     f64::from(high).mul_add(4_294_967_296.0, f64::from(low))
@@ -566,7 +614,7 @@ fn range_entries(ranges: BTreeMap<&str, Vec<(u64, u64)>>, total: u64) -> Vec<Fla
     )
 }
 
-fn count_entries(counts: BTreeMap<&str, u64>, total: u64) -> Vec<FlamegraphEntry> {
+pub(crate) fn count_entries(counts: BTreeMap<&str, u64>, total: u64) -> Vec<FlamegraphEntry> {
     let mut entries = counts
         .into_iter()
         .filter(|(_, samples)| *samples > 0)
@@ -625,7 +673,8 @@ fn deepest_samples(frames: &[Frame], total: u64, inverted: bool) -> BTreeMap<&st
     counts
 }
 
-fn syscall_name(name: &str) -> Option<&str> {
+pub(crate) fn syscall_name(name: &str) -> Option<&str> {
+    let name = crate::folded::deannotate(name);
     if let Some(stripped) = ["__x64_sys_", "__x86_sys_", "__ia32_sys_", "__arm64_sys_"]
         .iter()
         .find_map(|prefix| name.strip_prefix(prefix))

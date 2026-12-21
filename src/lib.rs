@@ -1,3 +1,4 @@
+pub mod analysis;
 pub mod artifacts;
 pub mod backends;
 pub mod benchmarks;
@@ -30,8 +31,8 @@ use cli::{
     ParseHstlCommand, ParsePerfCommand, PlumbingCommand,
 };
 use flamegraph::analysis::{
-    FlamegraphCategory, FlamegraphDelta, FlamegraphEntry, FlamegraphProfile, categorize_profile,
-    diff_flamegraphs, parse_category_rules, parse_report_lane, search_entries, top_entries,
+    FlamegraphCategory, FlamegraphDelta, FlamegraphEntry, diff_flamegraphs, parse_category_rules,
+    parse_report_lane_with_metadata, search_entries, top_entries,
 };
 use flamegraph::{BuiltinFlamegraphRenderer, FlamegraphRenderer, FlamegraphRequest};
 pub use output::{CliOutput, write_cli_output};
@@ -1330,11 +1331,7 @@ where
         CliCommand::Plumbing { command } => {
             run_plumbing_command(command, runner, flamegraph_renderer)
         }
-        CliCommand::Analyze(command) => Ok(CliOutput {
-            stdout: analyze_svg_report_for_cli(&command)?,
-            stderr: String::new(),
-            exit_code: 0,
-        }),
+        CliCommand::Analyze(command) => analyze_report_for_cli(&command),
         CliCommand::Memory(_)
         | CliCommand::Cpu(_)
         | CliCommand::Offcpu(_)
@@ -1593,10 +1590,8 @@ fn resolve_flamegraph_input_path(
     }
 }
 
-fn analyze_svg_report_for_cli(command: &FlamegraphReportArgs) -> backends::BackendResult<String> {
-    let input_path = resolve_flamegraph_input_path(&command.input)?;
-    let svg = std::fs::read_to_string(input_path)?;
-    let mut profile = parse_report_lane(&svg, command.lane.as_deref())?;
+fn analyze_report_for_cli(command: &FlamegraphReportArgs) -> backends::BackendResult<CliOutput> {
+    let mut report = analysis::analyze_input(&command.input, command.lane.as_deref())?;
     let min_percent = command.min_percent.unwrap_or(match command.mode {
         Some(FlamegraphReportCommand::Search { .. }) => 0.0,
         Some(FlamegraphReportCommand::Diff { .. }) => 0.01,
@@ -1612,112 +1607,185 @@ fn analyze_svg_report_for_cli(command: &FlamegraphReportArgs) -> backends::Backe
         .transpose()?
         .unwrap_or_default();
     if matches!(command.mode, None | Some(FlamegraphReportCommand::Summary)) {
-        categorize_profile(&mut profile, &rules, command.limit, min_percent);
+        report.recategorize(&rules, command.limit, min_percent);
     }
     if let Some(mode) = &command.mode {
-        let entries = if mode.uses_self_samples() {
-            &profile.self_samples
-        } else {
-            &profile.inclusive
-        };
-        return match mode {
-            FlamegraphReportCommand::Top { .. } => render_flamegraph_entries(
-                &top_entries(entries, command.limit, min_percent),
-                command.json,
-            ),
-            FlamegraphReportCommand::Search { pattern, .. } => {
-                let found = search_entries(entries, pattern);
-                render_flamegraph_entries(
-                    &top_entries(&found, command.limit, min_percent),
-                    command.json,
-                )
+        let mut stderr = String::new();
+        if !command.json {
+            for warning in &report.warnings {
+                use std::fmt::Write as _;
+                let _ = writeln!(stderr, "Warning: {}", folded::printable_field(warning));
             }
-            FlamegraphReportCommand::Syscalls => render_flamegraph_entries(
-                &top_entries(&profile.syscalls, command.limit, min_percent),
-                command.json,
-            ),
-            FlamegraphReportCommand::Summary => {
-                render_flamegraph_categories(&profile.categories, command.json)
-            }
-            FlamegraphReportCommand::Diff { other, .. } => {
-                let other_path = resolve_flamegraph_input_path(other)?;
-                let other_svg = std::fs::read_to_string(other_path)?;
-                let other_profile = parse_report_lane(&other_svg, command.lane.as_deref())?;
-                let other_entries = if mode.uses_self_samples() {
-                    &other_profile.self_samples
-                } else {
-                    &other_profile.inclusive
-                };
-                let mut deltas = diff_flamegraphs(entries, other_entries, min_percent);
-                deltas.truncate(command.limit);
-                render_flamegraph_deltas(&deltas, command.json)
-            }
-        };
+        }
+        let stdout = dispatch_report_mode(
+            &report,
+            mode,
+            command.lane.as_deref(),
+            command.limit,
+            min_percent,
+            command.json,
+            &mut stderr,
+        )?;
+        return Ok(CliOutput {
+            stdout,
+            stderr,
+            exit_code: 0,
+        });
     }
-    profile.inclusive = top_entries(&profile.inclusive, command.limit, min_percent);
-    profile.self_samples = top_entries(&profile.self_samples, command.limit, min_percent);
-    profile.syscalls = top_entries(&profile.syscalls, command.limit, min_percent);
-    render_svg_report(&profile, command.json)
+    report.truncate_for_report(command.limit, min_percent);
+    Ok(CliOutput {
+        stdout: analysis::render_analysis_report(&report, command.json)?,
+        stderr: String::new(),
+        exit_code: 0,
+    })
 }
 
-fn render_svg_report(profile: &FlamegraphProfile, json: bool) -> backends::BackendResult<String> {
-    use std::fmt::Write as _;
-    if json {
-        return Ok(format!("{}\n", serde_json::to_string_pretty(&profile)?));
+fn dispatch_report_mode(
+    report: &analysis::ProfileAnalysis,
+    mode: &FlamegraphReportCommand,
+    lane: Option<&str>,
+    limit: usize,
+    min_percent: f64,
+    json: bool,
+    stderr: &mut String,
+) -> backends::BackendResult<String> {
+    let entries = if mode.uses_self_samples() {
+        &report.self_samples
+    } else {
+        &report.inclusive
+    };
+    match mode {
+        FlamegraphReportCommand::Top { .. } => {
+            render_flamegraph_entries(&top_entries(entries, limit, min_percent), json)
+        }
+        FlamegraphReportCommand::Search { pattern, .. } => {
+            let found = search_entries(entries, pattern);
+            render_flamegraph_entries(&top_entries(&found, limit, min_percent), json)
+        }
+        FlamegraphReportCommand::Syscalls => {
+            render_flamegraph_entries(&top_entries(&report.syscalls, limit, min_percent), json)
+        }
+        FlamegraphReportCommand::Summary => render_flamegraph_categories(&report.categories, json),
+        FlamegraphReportCommand::Diff { other, .. } => {
+            let other_report = analysis::analyze_input(other, lane)?;
+            if !json {
+                for warning in &other_report.warnings {
+                    if !report.warnings.contains(warning) {
+                        use std::fmt::Write as _;
+                        let _ = writeln!(stderr, "Warning: {}", folded::printable_field(warning));
+                    }
+                }
+            }
+            diff_reports(
+                report,
+                &other_report,
+                mode.uses_self_samples(),
+                limit,
+                min_percent,
+                json,
+            )
+        }
     }
-    let mut output = format!("{} sample units\n", profile.total_samples);
-    for (heading, entries) in [
-        ("Inclusive coverage (rows overlap)", &profile.inclusive),
-        (
-            "Self coverage (deepest visible frame)",
-            &profile.self_samples,
-        ),
-    ] {
-        writeln!(output, "\n{heading}")?;
-        output.push_str(&render_flamegraph_entries(entries, false)?);
-    }
-    writeln!(output, "\nExclusive categories (all samples)")?;
-    output.push_str(&render_flamegraph_categories(&profile.categories, false)?);
-    if profile.any_syscall_samples > 0 {
-        writeln!(output, "\nSyscall coverage (rows may overlap)")?;
-        output.push_str(&render_flamegraph_entries(&profile.syscalls, false)?);
-        writeln!(
-            output,
-            "Any syscall: {} sample units",
-            profile.any_syscall_samples
-        )?;
-    }
-    Ok(output)
 }
 
 fn analyze_flamegraph_for_cli(command: &AnalyzeFlamegraphArgs) -> backends::BackendResult<String> {
-    let mode = match command.mode {
-        FlamegraphAnalysisMode::Top => FlamegraphReportCommand::Top {
-            self_samples: false,
-        },
-        FlamegraphAnalysisMode::Search => FlamegraphReportCommand::Search {
-            pattern: command.search.clone().unwrap_or_default(),
-            self_samples: false,
-        },
-        FlamegraphAnalysisMode::Syscalls => FlamegraphReportCommand::Syscalls,
-        FlamegraphAnalysisMode::Summary => FlamegraphReportCommand::Summary,
-        FlamegraphAnalysisMode::Diff => FlamegraphReportCommand::Diff {
-            other: command
+    let input_path = resolve_flamegraph_input_path(&command.input)?;
+    let svg = std::fs::read_to_string(&input_path)?;
+    let mut report = analysis::ProfileAnalysis::from_legacy_svg(
+        parse_report_lane_with_metadata(&svg, None)?,
+        &input_path,
+    );
+    if matches!(command.mode, FlamegraphAnalysisMode::Summary) {
+        report.recategorize(&[], command.limit, command.min_percent);
+    }
+    let mut stderr = String::new();
+    match command.mode {
+        FlamegraphAnalysisMode::Top => dispatch_report_mode(
+            &report,
+            &FlamegraphReportCommand::Top {
+                self_samples: false,
+            },
+            None,
+            command.limit,
+            command.min_percent,
+            command.json,
+            &mut stderr,
+        ),
+        FlamegraphAnalysisMode::Search => dispatch_report_mode(
+            &report,
+            &FlamegraphReportCommand::Search {
+                pattern: command.search.clone().unwrap_or_default(),
+                self_samples: false,
+            },
+            None,
+            command.limit,
+            command.min_percent,
+            command.json,
+            &mut stderr,
+        ),
+        FlamegraphAnalysisMode::Syscalls => dispatch_report_mode(
+            &report,
+            &FlamegraphReportCommand::Syscalls,
+            None,
+            command.limit,
+            command.min_percent,
+            command.json,
+            &mut stderr,
+        ),
+        FlamegraphAnalysisMode::Summary => dispatch_report_mode(
+            &report,
+            &FlamegraphReportCommand::Summary,
+            None,
+            command.limit,
+            command.min_percent,
+            command.json,
+            &mut stderr,
+        ),
+        FlamegraphAnalysisMode::Diff => {
+            let other = command
                 .other
-                .clone()
-                .ok_or("other SVG is required for flamegraph diff")?,
-            self_samples: false,
-        },
+                .as_deref()
+                .ok_or("other SVG is required for flamegraph diff")?;
+            let other_path = resolve_flamegraph_input_path(other)?;
+            let other_svg = std::fs::read_to_string(&other_path)?;
+            let other_report = analysis::ProfileAnalysis::from_legacy_svg(
+                parse_report_lane_with_metadata(&other_svg, None)?,
+                &other_path,
+            );
+            diff_reports(
+                &report,
+                &other_report,
+                false,
+                command.limit,
+                command.min_percent,
+                command.json,
+            )
+        }
+    }
+}
+
+fn diff_reports(
+    before: &analysis::ProfileAnalysis,
+    after: &analysis::ProfileAnalysis,
+    use_self: bool,
+    limit: usize,
+    min_percent: f64,
+    json: bool,
+) -> backends::BackendResult<String> {
+    analysis::validate_diff_compatibility(&before.source, &after.source)?;
+    let before_entries = if use_self {
+        &before.self_samples
+    } else {
+        &before.inclusive
     };
-    analyze_svg_report_for_cli(&FlamegraphReportArgs {
-        lane: None,
-        input: command.input.clone(),
-        json: command.json,
-        limit: command.limit,
-        min_percent: Some(command.min_percent),
-        mode: Some(mode),
-        categories: None,
-    })
+    let after_entries = if use_self {
+        &after.self_samples
+    } else {
+        &after.inclusive
+    };
+    let mut deltas = diff_flamegraphs(before_entries, after_entries, min_percent);
+    deltas.truncate(limit);
+    render_flamegraph_deltas(&deltas, json)
 }
 
 fn render_flamegraph_entries(
@@ -1727,16 +1795,7 @@ fn render_flamegraph_entries(
     if json {
         Ok(format!("{}\n", serde_json::to_string_pretty(entries)?))
     } else {
-        let mut output = String::new();
-        for entry in entries {
-            use std::fmt::Write as _;
-            writeln!(
-                output,
-                "{:>6.2}% {:>10}  {}",
-                entry.percent, entry.samples, entry.name
-            )?;
-        }
-        Ok(output)
+        Ok(analysis::render_entries_string(entries))
     }
 }
 
@@ -1747,19 +1806,7 @@ fn render_flamegraph_categories(
     if json {
         Ok(format!("{}\n", serde_json::to_string_pretty(categories)?))
     } else {
-        let mut output = String::new();
-        for category in categories {
-            use std::fmt::Write as _;
-            writeln!(output, "{:>6.2}%  {}", category.percent, category.name)?;
-            for entry in &category.inclusive_functions {
-                writeln!(
-                    output,
-                    "    {:>6.2}% inclusive {:>10}  {}",
-                    entry.percent, entry.samples, entry.name
-                )?;
-            }
-        }
-        Ok(output)
+        Ok(analysis::render_categories_string(categories))
     }
 }
 
@@ -1770,21 +1817,7 @@ fn render_flamegraph_deltas(
     if json {
         Ok(format!("{}\n", serde_json::to_string_pretty(deltas)?))
     } else {
-        let mut output = String::new();
-        for delta in deltas {
-            use std::fmt::Write as _;
-            writeln!(
-                output,
-                "{:>7.2}% {:>7.2}% {:+7.2}% {:>10} {:>10}  {}",
-                delta.before_percent,
-                delta.after_percent,
-                delta.delta_percent,
-                delta.before_samples,
-                delta.after_samples,
-                delta.name
-            )?;
-        }
-        Ok(output)
+        Ok(analysis::render_deltas_string(deltas))
     }
 }
 
