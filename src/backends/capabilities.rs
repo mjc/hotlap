@@ -537,6 +537,12 @@ fn validate_controls_with_caps(
         )
         .into());
     }
+    if caps.backend == "offcpu"
+        && caps.duration == DurationSupport::Always
+        && values.duration_secs == 0
+    {
+        return Err("--duration-secs must be positive for bpftrace off-CPU profiling".into());
+    }
     Ok(())
 }
 

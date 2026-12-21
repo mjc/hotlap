@@ -870,3 +870,48 @@ fn linux_perf_duration_applies_only_to_attach_targets() {
         );
     }
 }
+
+#[test]
+fn linux_bpftrace_rejects_zero_duration_before_build_or_launch() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let out_dir = root.path().join("latest");
+    let previous = seed_previous_run(&out_dir);
+    let out = out_dir.to_str().expect("out utf8");
+
+    for args in [
+        vec![
+            "hotlap",
+            "offcpu",
+            "--offcpu-method",
+            "bpftrace",
+            "--duration-secs",
+            "0",
+            "--out",
+            out,
+            "--",
+            "true",
+        ],
+        vec![
+            "hotlap",
+            "async",
+            "--offcpu-method",
+            "bpftrace",
+            "--duration-secs",
+            "0",
+            "--out",
+            out,
+            "--",
+            "true",
+        ],
+    ] {
+        let error = hotlap::run_parsed_cli_with_runner_on_platform(
+            Cli::parse_from(args),
+            &ForbidBuildAndLaunch,
+            "linux",
+        )
+        .expect_err("zero duration bpftrace must fail")
+        .to_string();
+        assert!(error.contains("positive"), "{error}");
+        assert_previous_run_intact(&previous);
+    }
+}
