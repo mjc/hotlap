@@ -642,6 +642,7 @@ const fn backend_label(backend: manifest::BackendName) -> &'static str {
         manifest::BackendName::Heaptrack => "heaptrack",
         manifest::BackendName::Strace => "strace",
         manifest::BackendName::Offcpu => "offcpu",
+        manifest::BackendName::Hstl => "hstl",
         manifest::BackendName::TokioConsole => "tokio_console",
     }
 }
@@ -701,20 +702,27 @@ fn dispatch_async_profile(
             fallback_reason = reason;
             res
         }
-        explicit @ cli::AsyncBackendChoice::TokioConsole => {
+        explicit @ (cli::AsyncBackendChoice::Hstl | cli::AsyncBackendChoice::TokioConsole) => {
             if offcpu_choice.is_some() {
-                return Err(
-                    "--offcpu-method cannot be combined with --async-backend tokio-console".into(),
-                );
+                let name = match explicit {
+                    cli::AsyncBackendChoice::Hstl => "hstl",
+                    _ => "tokio-console",
+                };
+                return Err(format!(
+                    "--offcpu-method cannot be combined with --async-backend {name}"
+                )
+                .into());
             }
-            if let Some(collector) = backends::async_collectors()
+            if explicit == cli::AsyncBackendChoice::Hstl {
+                backends::hstl::HstlBackend.collect_with_runner(request, runner)?
+            } else if let Some(collector) = backends::async_collectors()
                 .iter()
                 .find(|collector| collector.backend_choice() == explicit)
             {
                 collector.collect(request)?
             } else {
                 return Err(
-                    "tokio-console profiling requires building hotlap with `--features tokio-console`; install with `cargo install hotlap --features tokio-console` or pass `--async-backend os-threads`"
+                    "tokio-console profiling requires building hotlap with `--features tokio-console`; install with `cargo install hotlap --features tokio-console` or pass `--async-backend hstl` / `--async-backend os-threads`"
                         .into(),
                 );
             }
@@ -770,6 +778,11 @@ fn dispatch_auto_async(
     let mut selected = None;
     let mut unavailable_reasons = Vec::new();
     for collector in backends::async_collectors() {
+        // `hstl` requires explicit opt-in (`--async-backend hstl`) so uninstrumented
+        // apps continue falling back to OS worker-thread profiling in `auto` mode.
+        if collector.backend_choice() == cli::AsyncBackendChoice::Hstl {
+            continue;
+        }
         match collector.probe(request) {
             backends::async_runtime::AsyncProbeResult::Available { .. } => {
                 selected = Some(*collector);
@@ -820,16 +833,23 @@ fn run_dual_async_profile(
     let choice = request
         .async_backend
         .unwrap_or(cli::AsyncBackendChoice::TokioConsole);
-    let collector = backends::async_collectors()
-        .iter()
-        .copied()
-        .find(|c| choice == cli::AsyncBackendChoice::Auto || c.backend_choice() == choice)
-        .ok_or(
-            "--with-os-threads requires an async task collector (build hotlap with `--features tokio-console`)",
-        )?;
     if matches!(choice, cli::AsyncBackendChoice::OsThreads) {
         return Err("--with-os-threads cannot be combined with --async-backend os-threads".into());
     }
+    let collector = backends::async_collectors()
+        .iter()
+        .copied()
+        .find(|c| {
+            if choice == cli::AsyncBackendChoice::Auto {
+                c.backend_choice() == cli::AsyncBackendChoice::TokioConsole
+            } else {
+                c.backend_choice() == choice
+            }
+        })
+        .ok_or(
+            "--with-os-threads requires an async task collector (pass `--async-backend hstl` or build hotlap with `--features tokio-console`)",
+        )?;
+    let is_hstl = collector.backend_choice() == cli::AsyncBackendChoice::Hstl;
     if request.duration_secs == 0 {
         return Err("--duration-secs must be positive for dual capture".into());
     }
@@ -841,36 +861,36 @@ fn run_dual_async_profile(
             format!("--with-os-threads requires a usable bpftrace recorder on Linux: {err}")
         })?;
     }
-    let (endpoint_url, bind_value) =
-        resolve_dual_tcp_endpoint(request.tokio_console_addr.as_deref())?;
+    let endpoint_pair = if is_hstl {
+        None
+    } else {
+        Some(resolve_dual_tcp_endpoint(
+            request.tokio_console_addr.as_deref(),
+        )?)
+    };
 
     let private = tempfile::tempdir()?;
     let pid_path = private.path().join("workload.pid");
     let os_out = std::path::absolute(&request.out_dir)?.join("os_threads");
     let os_stitch_log = os_out.join(backends::task_stitch::STITCH_LOG_FILE);
+    let os_metrics_log = os_out.join(backends::runtime_metrics::RUNTIME_METRICS_LOG_FILE);
     let mut os_request = request.clone();
     os_request.out_dir.clone_from(&os_out);
-    let mut wrapped_command = vec![
-        "/bin/sh".to_owned(),
-        "-c".to_owned(),
-        r#"printf '%s\n' "$$" > "$1" || exit 1; shift; exec "$@""#.to_owned(),
-        "hotlap-dual".to_owned(),
-        pid_path.to_string_lossy().into_owned(),
-        "env".to_owned(),
-        format!("TOKIO_CONSOLE_BIND={bind_value}"),
-        format!(
-            "{}={}",
-            backends::task_stitch::STITCH_LOG_ENV,
-            os_stitch_log.display()
-        ),
-    ];
-    wrapped_command.extend(request.command.iter().cloned());
-    os_request.command = wrapped_command;
+    os_request.command = build_dual_wrapped_command(
+        &pid_path,
+        endpoint_pair.as_ref().map(|(_, bind)| bind.as_str()),
+        &os_stitch_log,
+        &os_metrics_log,
+        &request.command,
+    );
 
     let mut attach_request = request.clone();
     attach_request.command.clear();
-    attach_request.tokio_console_addr = Some(endpoint_url);
+    attach_request.tokio_console_addr = endpoint_pair.as_ref().map(|(url, _)| url.clone());
 
+    let started_at_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis());
     let (os_result, mut task_result) = collect_dual(collector, &attach_request, &pid_path, || {
         if platform == "macos" {
             MacosXctraceBackend::for_dual_capture(runner).profile(&os_request)
@@ -883,15 +903,98 @@ fn run_dual_async_profile(
             )
         }
     })?;
+    let stitch_for_merge = if is_hstl {
+        task_result = finalize_dual_hstl(
+            request,
+            task_result,
+            started_at_unix_ms,
+            &os_stitch_log,
+            &os_metrics_log,
+        )?;
+        task_result.layout.raw_profile("task-stitch.hstl")
+    } else {
+        os_stitch_log
+    };
     merge_dual_async_artifacts(
         request,
         &os_result,
         &mut task_result,
-        &os_stitch_log,
+        &stitch_for_merge,
         runner,
         platform,
     )?;
     Ok(task_result)
+}
+
+fn build_dual_wrapped_command(
+    pid_path: &std::path::Path,
+    console_bind: Option<&str>,
+    stitch_log: &std::path::Path,
+    metrics_log: &std::path::Path,
+    command: &[String],
+) -> Vec<String> {
+    let mut wrapped = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        r#"printf '%s\n' "$$" > "$1" || exit 1; shift; exec "$@""#.to_owned(),
+        "hotlap-dual".to_owned(),
+        pid_path.to_string_lossy().into_owned(),
+        "env".to_owned(),
+    ];
+    if let Some(bind_value) = console_bind {
+        wrapped.push(format!("TOKIO_CONSOLE_BIND={bind_value}"));
+    }
+    wrapped.push(format!(
+        "{}={}",
+        backends::task_stitch::STITCH_LOG_ENV,
+        stitch_log.display()
+    ));
+    wrapped.push(format!(
+        "{}={}",
+        backends::runtime_metrics::RUNTIME_METRICS_LOG_ENV,
+        metrics_log.display()
+    ));
+    wrapped.extend(command.iter().cloned());
+    wrapped
+}
+
+fn finalize_dual_hstl(
+    request: &ProfileRequest,
+    mut task_result: backends::ProfileResult,
+    started_at_unix_ms: u128,
+    os_stitch_log: &std::path::Path,
+    os_metrics_log: &std::path::Path,
+) -> backends::BackendResult<backends::ProfileResult> {
+    let dst_stitch = task_result.layout.raw_profile("task-stitch.hstl");
+    if os_stitch_log != dst_stitch
+        && os_stitch_log.is_file()
+        && std::fs::rename(os_stitch_log, &dst_stitch).is_err()
+    {
+        std::fs::copy(os_stitch_log, &dst_stitch)?;
+    }
+    let dst_metrics = task_result.layout.raw_profile("runtime-metrics.jsonl");
+    if os_metrics_log != dst_metrics
+        && os_metrics_log.is_file()
+        && std::fs::rename(os_metrics_log, &dst_metrics).is_err()
+    {
+        std::fs::copy(os_metrics_log, &dst_metrics)?;
+    }
+    task_result.manifest.started_at_unix_ms = started_at_unix_ms;
+    task_result.manifest.command.clone_from(&request.command);
+    task_result.manifest.duration_secs = Some(request.duration_secs);
+    std::fs::write(
+        task_result.layout.command_txt(),
+        format!("{}\n", request.command.join(" ")),
+    )?;
+    backends::hstl::finalize_hstl_artifacts_with_os_threads(
+        task_result.layout,
+        request,
+        task_result.manifest,
+        backends::ProfileCompletion::from_recorder(Some(0), None),
+        &dst_stitch,
+        &dst_metrics,
+        true,
+    )
 }
 
 fn collect_dual(
@@ -1077,7 +1180,7 @@ fn collect_stitched_lane(
     }
     let layout = &task_result.layout;
     let dst = layout.raw_profile("task-stitch.hstl");
-    if std::fs::rename(os_stitch_log, &dst).is_err() {
+    if os_stitch_log != dst && std::fs::rename(os_stitch_log, &dst).is_err() {
         std::fs::copy(os_stitch_log, &dst)?;
     }
     if !task_result.manifest.artifacts.contains(&dst) {

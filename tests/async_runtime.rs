@@ -806,10 +806,14 @@ fn async_endpoint_flag_aliases_tokio_console_addr() {
         Some("http://127.0.0.1:6669")
     );
     let collectors = hotlap::backends::async_collectors();
-    #[cfg(feature = "tokio-console")]
-    assert_eq!(collectors.len(), 1);
-    #[cfg(not(feature = "tokio-console"))]
-    assert!(collectors.is_empty());
+    let has_tokio_console = collectors
+        .iter()
+        .any(|c| c.backend_choice() == hotlap::cli::AsyncBackendChoice::TokioConsole);
+    let has_hstl = collectors
+        .iter()
+        .any(|c| c.backend_choice() == hotlap::cli::AsyncBackendChoice::Hstl);
+    assert!(has_hstl);
+    assert_eq!(has_tokio_console, cfg!(feature = "tokio-console"));
 }
 
 #[test]

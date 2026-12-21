@@ -1,11 +1,14 @@
 pub mod async_runtime;
+pub mod async_scope;
 pub mod capabilities;
 pub mod fake;
 pub mod heaptrack;
+pub mod hstl;
 pub mod linux_perf;
 pub(crate) mod macos_heap;
 pub mod macos_xctrace;
 pub mod offcpu;
+pub mod runtime_metrics;
 pub mod strace;
 pub mod task_stitch;
 #[cfg(feature = "tokio-console")]
@@ -21,23 +24,22 @@ use crate::symbols::SymbolizerKind;
 
 pub type BackendResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+static HSTL_COLLECTOR: hstl::HstlBackend = hstl::HstlBackend;
+
 #[cfg(feature = "tokio-console")]
 static TOKIO_CONSOLE_COLLECTOR: tokio_console::TokioConsoleBackend =
     tokio_console::TokioConsoleBackend;
 
 #[cfg(feature = "tokio-console")]
-static ASYNC_COLLECTORS: &[&dyn async_runtime::AsyncCollector] = &[&TOKIO_CONSOLE_COLLECTOR];
+static ASYNC_COLLECTORS: &[&dyn async_runtime::AsyncCollector] =
+    &[&TOKIO_CONSOLE_COLLECTOR, &HSTL_COLLECTOR];
+
+#[cfg(not(feature = "tokio-console"))]
+static ASYNC_COLLECTORS: &[&dyn async_runtime::AsyncCollector] = &[&HSTL_COLLECTOR];
 
 #[must_use]
 pub fn async_collectors() -> &'static [&'static dyn async_runtime::AsyncCollector] {
-    #[cfg(feature = "tokio-console")]
-    {
-        ASYNC_COLLECTORS
-    }
-    #[cfg(not(feature = "tokio-console"))]
-    {
-        &[]
-    }
+    ASYNC_COLLECTORS
 }
 
 pub const ASYNC_OS_THREADS_SCOPE: &str = "os_threads";

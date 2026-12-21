@@ -31,6 +31,12 @@ const HSTL_V2_VERSION: u8 = 2;
 const HSTL_V1_HEADER_LEN: usize = 24;
 const HSTL_V2_HEADER_LEN: usize = 32;
 
+const HSTL_FLAG_INSTRUMENTED_FUTURES: u8 = 1 << 0;
+const HSTL_FLAG_TRACING_SPANS: u8 = 1 << 1;
+const HSTL_FLAG_RUNTIME_HOOKS: u8 = 1 << 2;
+const HSTL_KNOWN_FLAGS: u8 =
+    HSTL_FLAG_INSTRUMENTED_FUTURES | HSTL_FLAG_TRACING_SPANS | HSTL_FLAG_RUNTIME_HOOKS;
+
 const TAG_LABEL_DEF: u8 = 1;
 const TAG_POLL_COMPACT: u8 = 2;
 const TAG_POLL_WIDE: u8 = 3;
@@ -132,6 +138,7 @@ pub struct WorkerBalanceSummary {
     pub share_pct: f64,
 }
 
+#[allow(clippy::struct_excessive_bools)] // Independent stream status and provenance flags.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StitchLogSummary {
     pub overall: PollDurationStats,
@@ -143,6 +150,12 @@ pub struct StitchLogSummary {
     pub truncated_tail_dropped: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub long_polls_estimated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_instrumented_futures: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_tracing_spans: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_runtime_hooks: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -392,6 +405,7 @@ pub struct TaskStitchIndex {
     terminate_events: usize,
     skipped_reversed_intervals: usize,
     truncated_tail_dropped: bool,
+    provenance_flags: u8,
     warnings: Vec<String>,
 }
 
@@ -578,7 +592,9 @@ enum ParsedLine<'a> {
         task_id: u64,
         label: Cow<'a, str>,
     },
-    Spawn,
+    Spawn {
+        is_span: bool,
+    },
     Terminate,
     ClockAnchor,
 }
@@ -790,7 +806,11 @@ fn parse_stitch_line<'a>(
                     is_eof: false,
                 });
             }
-            Ok(ParsedLine::Spawn)
+            let is_span = raw
+                .label
+                .as_deref()
+                .is_some_and(|label| label.starts_with("[span] "));
+            Ok(ParsedLine::Spawn { is_span })
         }
         Some("terminate") => {
             let missing = if raw.tid.is_none() {
@@ -842,6 +862,7 @@ fn parse_stitch_line<'a>(
 #[derive(Default)]
 struct StreamMeta {
     truncated_tail_dropped: bool,
+    provenance_flags: u8,
     warnings: Vec<String>,
 }
 
@@ -867,6 +888,7 @@ struct HstlHeader {
     tick_numer: u32,
     tick_denom: u32,
     header_len: u64,
+    flags: u8,
 }
 
 impl HstlHeader {
@@ -1101,6 +1123,9 @@ fn decode_hstl_label_def<R: Read>(
             format!("invalid UTF-8 in HSTL label at offset {}: {err}", *offset),
         )
     })?;
+    if text.starts_with("[span] ") {
+        meta.provenance_flags |= HSTL_FLAG_TRACING_SPANS;
+    }
     sink.define_binary_label(text);
     r.consume(total);
     *label_count += 1;
@@ -1474,7 +1499,10 @@ fn stream_hstl_body<R: Read>(
     header: HstlHeader,
     sink: &mut impl StitchSink,
 ) -> io::Result<StreamMeta> {
-    let mut meta = StreamMeta::default();
+    let mut meta = StreamMeta {
+        provenance_flags: header.flags & HSTL_KNOWN_FLAGS,
+        ..StreamMeta::default()
+    };
     let mut r = ChunkedReader::new(reader);
     let mut tids: Vec<u64> = Vec::new();
     let mut label_count = 0_usize;
@@ -1590,21 +1618,30 @@ fn stream_auto_reader<R: Read>(
             return Ok(meta);
         }
         let version = head[4];
-        if head[5..8] != [0, 0, 0] {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported non-zero HSTL header flags",
-            ));
-        }
         let base_unix_ns = le_u128(&head[8..24]);
         let header = match version {
-            HSTL_V1_VERSION => HstlHeader {
-                base_unix_ns,
-                tick_numer: 1,
-                tick_denom: 1,
-                header_len: HSTL_V1_HEADER_LEN as u64,
-            },
+            HSTL_V1_VERSION => {
+                if head[5..8] != [0, 0, 0] {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unsupported non-zero HSTL header flags",
+                    ));
+                }
+                HstlHeader {
+                    base_unix_ns,
+                    tick_numer: 1,
+                    tick_denom: 1,
+                    header_len: HSTL_V1_HEADER_LEN as u64,
+                    flags: 0,
+                }
+            }
             HSTL_V2_VERSION => {
+                if head[5] & !HSTL_KNOWN_FLAGS != 0 || head[6..8] != [0, 0] {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unsupported non-zero HSTL header flags",
+                    ));
+                }
                 let mut ext = [0_u8; HSTL_V2_HEADER_LEN - HSTL_V1_HEADER_LEN];
                 let ext_n = read_prefix_up_to(&mut reader, &mut ext)?;
                 if ext_n < ext.len() {
@@ -1625,6 +1662,7 @@ fn stream_auto_reader<R: Read>(
                     tick_numer,
                     tick_denom,
                     header_len: HSTL_V2_HEADER_LEN as u64,
+                    flags: head[5],
                 }
             }
             other => {
@@ -2114,28 +2152,51 @@ fn is_default_location_label(label: &str) -> bool {
         && col.bytes().all(|b| b.is_ascii_digit())
 }
 
-enum TaskLabel {
-    Binary(usize),
-    Owned(String),
-}
-
-struct TaskAccum {
-    label: TaskLabel,
-    is_default_label: bool,
-    sketch: DurationSketch,
+fn task_sketch_entry<'a>(
+    by_task: &'a mut FxHashMap<(u64, u32), DurationSketch>,
+    default_task_label: &mut FxHashMap<u64, u32>,
+    label_is_default: &[bool],
+    task_id: u64,
+    label_id: u32,
+    thresholds_len: usize,
+) -> &'a mut DurationSketch {
+    let is_default = label_is_default[label_id as usize];
+    if task_id != 0 {
+        if !is_default {
+            if let Some(prev_label_id) = default_task_label.remove(&task_id)
+                && prev_label_id != label_id
+                && let Some(prev_sketch) = by_task.remove(&(task_id, prev_label_id))
+            {
+                let entry = by_task
+                    .entry((task_id, label_id))
+                    .or_insert_with(|| DurationSketch::new(thresholds_len));
+                entry.merge_from(&prev_sketch);
+                return entry;
+            }
+        } else if !by_task.contains_key(&(task_id, label_id)) {
+            default_task_label.entry(task_id).or_insert(label_id);
+        }
+    }
+    by_task
+        .entry((task_id, label_id))
+        .or_insert_with(|| DurationSketch::new(thresholds_len))
 }
 
 struct SummaryAccumulator<'t> {
     thresholds_ns: &'t [u64],
     min_threshold_ns: u64,
-    bin_labels: Vec<(Box<str>, bool)>,
+    interner: LabelInterner,
+    label_is_default: Vec<bool>,
+    bin_label_map: Vec<u32>,
     bin_workers: Vec<(u64, usize, u128)>,
-    by_task: FxHashMap<u64, TaskAccum>,
+    by_task: FxHashMap<(u64, u32), DurationSketch>,
+    default_task_label: FxHashMap<u64, u32>,
     by_worker: FxHashMap<u64, (usize, u128)>,
     spawn_events: usize,
     terminate_events: usize,
     skipped_reversed_intervals: usize,
     long_polls_estimated: bool,
+    provenance_flags: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -2187,6 +2248,7 @@ where
             .cmp(&left.stats.total_busy_ns)
             .then_with(|| right.stats.count.cmp(&left.stats.count))
             .then_with(|| left.task_id.cmp(&right.task_id))
+            .then_with(|| left.label.cmp(&right.label))
     });
 
     let total_busy = overall.total_busy_ns;
@@ -2224,6 +2286,10 @@ where
         skipped_reversed_intervals: counts.skipped_reversed_intervals,
         truncated_tail_dropped: meta.truncated_tail_dropped,
         long_polls_estimated: counts.long_polls_estimated,
+        has_instrumented_futures: meta.provenance_flags & HSTL_FLAG_INSTRUMENTED_FUTURES != 0,
+        has_tracing_spans: meta.provenance_flags & HSTL_FLAG_TRACING_SPANS != 0,
+        has_runtime_hooks: meta.provenance_flags & HSTL_FLAG_RUNTIME_HOOKS != 0
+            || counts.spawn_events > 0,
         warnings: meta.warnings,
     }
 }
@@ -2234,44 +2300,46 @@ impl<'t> SummaryAccumulator<'t> {
         Self {
             thresholds_ns,
             min_threshold_ns,
-            bin_labels: Vec::new(),
+            interner: LabelInterner::new(),
+            label_is_default: Vec::new(),
+            bin_label_map: Vec::new(),
             bin_workers: Vec::new(),
             by_task: FxHashMap::default(),
+            default_task_label: FxHashMap::default(),
             by_worker: FxHashMap::default(),
             spawn_events: 0,
             terminate_events: 0,
             skipped_reversed_intervals: 0,
             long_polls_estimated: false,
+            provenance_flags: 0,
         }
     }
 
     #[inline]
-    fn record_binary_task_poll(&mut self, task_id: u64, bin_label_id: usize, dur_ns: u64) {
-        let is_default = self.bin_labels[bin_label_id].1;
-        match self.by_task.entry(task_id) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                let mut sketch = DurationSketch::new(self.thresholds_ns.len());
-                sketch.record(dur_ns, self.thresholds_ns, self.min_threshold_ns);
-                slot.insert(TaskAccum {
-                    label: TaskLabel::Binary(bin_label_id),
-                    is_default_label: is_default,
-                    sketch,
-                });
-            }
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                let task_entry = slot.get_mut();
-                if task_entry.is_default_label && !is_default {
-                    task_entry.label = TaskLabel::Binary(bin_label_id);
-                    task_entry.is_default_label = false;
-                }
-                task_entry
-                    .sketch
-                    .record(dur_ns, self.thresholds_ns, self.min_threshold_ns);
-            }
+    fn intern_label(&mut self, label: &str) -> u32 {
+        let id = self.interner.intern(label);
+        if id as usize == self.label_is_default.len() {
+            self.label_is_default.push(is_default_location_label(label));
         }
+        id
     }
 
-    fn finish(mut self, meta: StreamMeta) -> StitchLogSummary {
+    #[inline]
+    fn record_binary_task_poll(&mut self, task_id: u64, bin_label_id: usize, dur_ns: u64) {
+        let label_id = self.bin_label_map[bin_label_id];
+        let entry = task_sketch_entry(
+            &mut self.by_task,
+            &mut self.default_task_label,
+            &self.label_is_default,
+            task_id,
+            label_id,
+            self.thresholds_ns.len(),
+        );
+        entry.record(dur_ns, self.thresholds_ns, self.min_threshold_ns);
+    }
+
+    fn finish(mut self, mut meta: StreamMeta) -> StitchLogSummary {
+        meta.provenance_flags |= self.provenance_flags;
         for (tid, poll_count, busy_ns) in self.bin_workers {
             if poll_count > 0 {
                 let entry = self.by_worker.entry(tid).or_default();
@@ -2279,14 +2347,13 @@ impl<'t> SummaryAccumulator<'t> {
                 entry.1 = entry.1.saturating_add(busy_ns);
             }
         }
-        let bin_labels = self.bin_labels;
-        let tasks = self.by_task.into_iter().map(|(task_id, acc)| {
-            let label = match acc.label {
-                TaskLabel::Binary(id) => bin_labels[id].0.to_string(),
-                TaskLabel::Owned(s) => s,
-            };
-            (task_id, label, acc.sketch)
-        });
+        let labels = self.interner.into_labels();
+        let tasks = self
+            .by_task
+            .into_iter()
+            .map(|((task_id, label_id), sketch)| {
+                (task_id, labels[label_id as usize].to_string(), sketch)
+            });
         finalize_stitch_summary(
             tasks,
             self.by_worker,
@@ -2304,8 +2371,8 @@ impl<'t> SummaryAccumulator<'t> {
 
 impl StitchSink for SummaryAccumulator<'_> {
     fn define_binary_label(&mut self, label: &str) {
-        self.bin_labels
-            .push((Box::from(label), is_default_location_label(label)));
+        let id = self.intern_label(label);
+        self.bin_label_map.push(id);
     }
 
     fn define_binary_tid(&mut self, tid: u64) {
@@ -2376,21 +2443,16 @@ impl StitchSink for SummaryAccumulator<'_> {
         }
         let mut newly_estimated = false;
         for task_snap in snapshot.tasks {
-            let label_id = task_snap.label_id;
-            let is_default = self.bin_labels[label_id].1;
-            let entry = self
-                .by_task
-                .entry(task_snap.task_id)
-                .or_insert_with(|| TaskAccum {
-                    label: TaskLabel::Binary(label_id),
-                    is_default_label: is_default,
-                    sketch: DurationSketch::new(self.thresholds_ns.len()),
-                });
-            if entry.is_default_label && !is_default {
-                entry.label = TaskLabel::Binary(label_id);
-                entry.is_default_label = false;
-            }
-            if entry.sketch.merge_snapshot(task_snap, self.thresholds_ns) {
+            let label_id = self.bin_label_map[task_snap.label_id];
+            let entry = task_sketch_entry(
+                &mut self.by_task,
+                &mut self.default_task_label,
+                &self.label_is_default,
+                task_snap.task_id,
+                label_id,
+                self.thresholds_ns.len(),
+            );
+            if entry.merge_snapshot(task_snap, self.thresholds_ns) {
                 newly_estimated = true;
             }
         }
@@ -2406,7 +2468,12 @@ impl StitchSink for SummaryAccumulator<'_> {
     #[inline]
     fn on_text_record(&mut self, record: ParsedLine<'_>) {
         match record {
-            ParsedLine::Spawn => self.spawn_events += 1,
+            ParsedLine::Spawn { is_span } => {
+                self.spawn_events += 1;
+                if is_span {
+                    self.provenance_flags |= HSTL_FLAG_TRACING_SPANS;
+                }
+            }
             ParsedLine::Terminate => self.terminate_events += 1,
             ParsedLine::ClockAnchor => {}
             ParsedLine::Poll {
@@ -2420,41 +2487,24 @@ impl StitchSink for SummaryAccumulator<'_> {
                     self.skipped_reversed_intervals += 1;
                     return;
                 }
+                if label.starts_with("[span] ") {
+                    self.provenance_flags |= HSTL_FLAG_TRACING_SPANS;
+                }
                 let dur_ns = u64::try_from(end_ns - start_ns).unwrap_or(u64::MAX);
                 let worker_entry = self.by_worker.entry(tid).or_default();
                 worker_entry.0 += 1;
                 worker_entry.1 = worker_entry.1.saturating_add(u128::from(dur_ns));
 
-                match self.by_task.entry(task_id) {
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        let is_default = is_default_location_label(&label);
-                        let mut sketch = DurationSketch::new(self.thresholds_ns.len());
-                        sketch.record(dur_ns, self.thresholds_ns, self.min_threshold_ns);
-                        slot.insert(TaskAccum {
-                            label: TaskLabel::Owned(label.into_owned()),
-                            is_default_label: is_default,
-                            sketch,
-                        });
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut slot) => {
-                        let task_entry = slot.get_mut();
-                        if task_entry.is_default_label && !is_default_location_label(&label) {
-                            match &mut task_entry.label {
-                                TaskLabel::Owned(s) => {
-                                    s.clear();
-                                    s.push_str(&label);
-                                }
-                                TaskLabel::Binary(_) => {
-                                    task_entry.label = TaskLabel::Owned(label.into_owned());
-                                }
-                            }
-                            task_entry.is_default_label = false;
-                        }
-                        task_entry
-                            .sketch
-                            .record(dur_ns, self.thresholds_ns, self.min_threshold_ns);
-                    }
-                }
+                let label_id = self.intern_label(&label);
+                let entry = task_sketch_entry(
+                    &mut self.by_task,
+                    &mut self.default_task_label,
+                    &self.label_is_default,
+                    task_id,
+                    label_id,
+                    self.thresholds_ns.len(),
+                );
+                entry.record(dur_ns, self.thresholds_ns, self.min_threshold_ns);
             }
         }
     }
@@ -2653,6 +2703,7 @@ struct IndexBuilder {
     terminate_events: usize,
     skipped_reversed_intervals: usize,
     saw_summary_snapshot: bool,
+    provenance_flags: u8,
 }
 
 impl IndexBuilder {
@@ -2672,6 +2723,7 @@ impl IndexBuilder {
             terminate_events: 0,
             skipped_reversed_intervals: 0,
             saw_summary_snapshot: false,
+            provenance_flags: 0,
         }
     }
 
@@ -2726,6 +2778,7 @@ impl IndexBuilder {
             terminate_events: self.terminate_events,
             skipped_reversed_intervals: self.skipped_reversed_intervals,
             truncated_tail_dropped: meta.truncated_tail_dropped,
+            provenance_flags: meta.provenance_flags | self.provenance_flags,
             warnings: meta.warnings,
         }
     }
@@ -2825,7 +2878,12 @@ impl StitchSink for IndexBuilder {
     #[inline]
     fn on_text_record(&mut self, record: ParsedLine<'_>) {
         match record {
-            ParsedLine::Spawn => self.spawn_events += 1,
+            ParsedLine::Spawn { is_span } => {
+                self.spawn_events += 1;
+                if is_span {
+                    self.provenance_flags |= HSTL_FLAG_TRACING_SPANS;
+                }
+            }
             ParsedLine::Terminate => self.terminate_events += 1,
             ParsedLine::ClockAnchor => {}
             ParsedLine::Poll {
@@ -2838,6 +2896,9 @@ impl StitchSink for IndexBuilder {
                 if end_ns < start_ns {
                     self.skipped_reversed_intervals += 1;
                     return;
+                }
+                if label.starts_with("[span] ") {
+                    self.provenance_flags |= HSTL_FLAG_TRACING_SPANS;
                 }
                 let dur_ns = u64::try_from(end_ns - start_ns).unwrap_or(u64::MAX);
                 let label_id = self.interner.intern(&label);
@@ -2934,12 +2995,6 @@ impl TaskStitchIndex {
     /// balance from the loaded intervals using bounded-memory hybrid sketches.
     #[must_use]
     pub fn summarize(&self, long_poll_thresholds_ns: &[u64]) -> StitchLogSummary {
-        struct IndexedTaskAccum {
-            label_id: u32,
-            is_default_label: bool,
-            sketch: DurationSketch,
-        }
-
         let min_threshold_ns = long_poll_thresholds_ns
             .iter()
             .copied()
@@ -2950,8 +3005,8 @@ impl TaskStitchIndex {
             .iter()
             .map(|l| is_default_location_label(l))
             .collect();
-        let mut by_task_slots: Vec<Option<IndexedTaskAccum>> =
-            (0..self.task_ids.len()).map(|_| None).collect();
+        let mut by_task: FxHashMap<(u64, u32), DurationSketch> = FxHashMap::default();
+        let mut default_task_label: FxHashMap<u64, u32> = FxHashMap::default();
         let mut by_worker_raw: FxHashMap<u64, (usize, u128)> =
             FxHashMap::with_capacity_and_hasher(self.by_tid.len(), FxBuildHasher);
 
@@ -2963,41 +3018,31 @@ impl TaskStitchIndex {
                 let dur_ns = self.poll_duration_ns(iv);
                 worker_busy = worker_busy.saturating_add(u128::from(dur_ns));
 
-                let slot = &mut by_task_slots[iv.task_idx as usize];
-                let task_entry = slot.get_or_insert_with(|| IndexedTaskAccum {
-                    label_id: iv.label_id,
-                    is_default_label: label_is_default[iv.label_id as usize],
-                    sketch: DurationSketch::new(long_poll_thresholds_ns.len()),
-                });
-                if task_entry.is_default_label
-                    && iv.label_id != task_entry.label_id
-                    && !label_is_default[iv.label_id as usize]
-                {
-                    task_entry.label_id = iv.label_id;
-                    task_entry.is_default_label = false;
-                }
-                task_entry
-                    .sketch
-                    .record(dur_ns, long_poll_thresholds_ns, min_threshold_ns);
+                let task_id = self.task_ids[iv.task_idx as usize];
+                let entry = task_sketch_entry(
+                    &mut by_task,
+                    &mut default_task_label,
+                    &label_is_default,
+                    task_id,
+                    iv.label_id,
+                    long_poll_thresholds_ns.len(),
+                );
+                entry.record(dur_ns, long_poll_thresholds_ns, min_threshold_ns);
             }
             worker_entry.1 = worker_busy;
         }
 
-        let tasks: Vec<(u64, String, DurationSketch)> = by_task_slots
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, slot)| {
-                let acc = slot?;
-                Some((
-                    self.task_ids[idx],
-                    self.labels[acc.label_id as usize].to_string(),
-                    acc.sketch,
-                ))
-            })
-            .collect();
+        let tasks = by_task.into_iter().map(|((task_id, label_id), sketch)| {
+            (task_id, self.labels[label_id as usize].to_string(), sketch)
+        });
+
+        let mut provenance_flags = self.provenance_flags;
+        if self.labels.iter().any(|l| l.starts_with("[span] ")) {
+            provenance_flags |= HSTL_FLAG_TRACING_SPANS;
+        }
 
         finalize_stitch_summary(
-            tasks.into_iter(),
+            tasks,
             by_worker_raw,
             SummaryCounts {
                 spawn_events: self.spawn_events,
@@ -3008,6 +3053,7 @@ impl TaskStitchIndex {
             long_poll_thresholds_ns,
             StreamMeta {
                 truncated_tail_dropped: self.truncated_tail_dropped,
+                provenance_flags,
                 warnings: self.warnings.clone(),
             },
         )
@@ -3929,5 +3975,169 @@ mod tests {
             stitch_xctrace_trace(0, thread_state, switch_sample, &brief, Some(10)).unwrap();
         assert_eq!(stats.stitched_ns, 0);
         assert_eq!(plain, folded.replace(";[task] blocking_poll_task", ""));
+    }
+
+    #[test]
+    fn hstl_v2_header_provenance_flags_and_legacy_spawn_fallback() {
+        let base = 1_700_000_000_000_000_000_u128;
+
+        let mut hooks_buf = hstl_v2_header(base, 1, 1);
+        hooks_buf[5] = HSTL_FLAG_RUNTIME_HOOKS;
+        push_hstl_label(&mut hooks_buf, 0, "worker");
+        push_hstl_tid(&mut hooks_buf, 0, 1);
+        push_hstl_poll_compact(&mut hooks_buf, 0, 0, 1_000, 1, 0);
+
+        let hooks = analyze_stitch_bytes(&hooks_buf, &DEFAULT_LONG_POLL_THRESHOLDS_NS).unwrap();
+        let hooks_indexed = TaskStitchIndex::from_bytes(&hooks_buf)
+            .unwrap()
+            .summarize(&DEFAULT_LONG_POLL_THRESHOLDS_NS);
+        assert_eq!(hooks, hooks_indexed);
+        assert_eq!(hooks.spawn_events, 0);
+        assert!(hooks.has_runtime_hooks);
+        assert!(!hooks.has_instrumented_futures);
+        assert!(!hooks.has_tracing_spans);
+
+        let mut combo_buf = hstl_v2_header(base, 1, 1);
+        combo_buf[5] = HSTL_FLAG_INSTRUMENTED_FUTURES | HSTL_FLAG_TRACING_SPANS;
+        push_hstl_label(&mut combo_buf, 0, "future_work");
+        push_hstl_tid(&mut combo_buf, 0, 1);
+        push_hstl_poll_compact(&mut combo_buf, 0, 0, 2_000, 1, 0);
+
+        let combo = analyze_stitch_bytes(&combo_buf, &DEFAULT_LONG_POLL_THRESHOLDS_NS).unwrap();
+        let combo_indexed = TaskStitchIndex::from_bytes(&combo_buf)
+            .unwrap()
+            .summarize(&DEFAULT_LONG_POLL_THRESHOLDS_NS);
+        assert_eq!(combo, combo_indexed);
+        assert!(combo.has_instrumented_futures);
+        assert!(combo.has_tracing_spans);
+        assert!(!combo.has_runtime_hooks);
+
+        let mut legacy_spawn = hstl_v2_header(base, 1, 1);
+        push_hstl_label(&mut legacy_spawn, 0, "spawned_task");
+        push_hstl_tid(&mut legacy_spawn, 0, 1);
+        push_hstl_spawn(&mut legacy_spawn, 0, 1, 7, base);
+        push_hstl_poll_compact(&mut legacy_spawn, 0, 0, 1_500, 7, 10);
+
+        let legacy = analyze_stitch_bytes(&legacy_spawn, &DEFAULT_LONG_POLL_THRESHOLDS_NS).unwrap();
+        assert_eq!(legacy.spawn_events, 1);
+        assert!(legacy.has_runtime_hooks);
+        assert!(!legacy.has_instrumented_futures);
+        assert!(!legacy.has_tracing_spans);
+
+        let mut unknown_flag = hstl_v2_header(base, 1, 1);
+        unknown_flag[5] = 1 << 3;
+        assert!(analyze_stitch_bytes(&unknown_flag, &DEFAULT_LONG_POLL_THRESHOLDS_NS).is_err());
+
+        let mut nonzero_reserved = hstl_v2_header(base, 1, 1);
+        nonzero_reserved[6] = 1;
+        assert!(analyze_stitch_bytes(&nonzero_reserved, &DEFAULT_LONG_POLL_THRESHOLDS_NS).is_err());
+
+        let mut v1_flag = hstl_v1_header(base);
+        v1_flag[5] = HSTL_FLAG_RUNTIME_HOOKS;
+        assert!(analyze_stitch_bytes(&v1_flag, &DEFAULT_LONG_POLL_THRESHOLDS_NS).is_err());
+    }
+
+    #[test]
+    fn preserves_distinct_labels_sharing_task_id_zero_and_nonzero() {
+        let base = 1_700_000_000_000_000_000_u128;
+        let mut buf = hstl_v2_header(base, 1, 1);
+        push_hstl_label(&mut buf, 0, "src/main.rs:10:5");
+        push_hstl_label(&mut buf, 1, "future_a");
+        push_hstl_label(&mut buf, 2, "future_b");
+        push_hstl_label(&mut buf, 3, "outer");
+        push_hstl_label(&mut buf, 4, "[span] db_query");
+        push_hstl_tid(&mut buf, 0, 1);
+        push_hstl_poll_chunk_16(
+            &mut buf,
+            0,
+            0,
+            &[
+                (0, 1_000, 0, 0),
+                (2_000, 2_000, 0, 1),
+                (5_000, 3_000, 0, 2),
+                (9_000, 500, 7, 0),
+                (10_000, 1_500, 7, 3),
+                (12_000, 4_000, 7, 4),
+            ],
+        );
+
+        let streamed = analyze_stitch_bytes(&buf, &DEFAULT_LONG_POLL_THRESHOLDS_NS).unwrap();
+        let indexed = TaskStitchIndex::from_bytes(&buf)
+            .unwrap()
+            .summarize(&DEFAULT_LONG_POLL_THRESHOLDS_NS);
+        assert_eq!(streamed, indexed);
+        assert!(streamed.has_tracing_spans);
+        assert_eq!(streamed.by_task.len(), 5);
+
+        let task_zero: Vec<(&str, u128)> = streamed
+            .by_task
+            .iter()
+            .filter(|task| task.task_id == 0)
+            .map(|task| (task.label.as_str(), task.stats.total_busy_ns))
+            .collect();
+        assert_eq!(
+            task_zero,
+            vec![
+                ("future_b", 3_000),
+                ("future_a", 2_000),
+                ("src/main.rs:10:5", 1_000),
+            ]
+        );
+
+        let task_seven: Vec<(&str, u128)> = streamed
+            .by_task
+            .iter()
+            .filter(|task| task.task_id == 7)
+            .map(|task| (task.label.as_str(), task.stats.total_busy_ns))
+            .collect();
+        assert_eq!(
+            task_seven,
+            vec![("[span] db_query", 4_000), ("outer", 2_000)]
+        );
+    }
+
+    #[test]
+    fn detects_span_labels_even_when_unreferenced_by_task_summary() {
+        let base = 1_700_000_000_000_000_000_u128;
+        let mut buf = hstl_v2_header(base, 1, 1);
+        push_hstl_label(&mut buf, 0, "worker_future");
+        push_hstl_label(&mut buf, 1, "[span] myapp::handle");
+        push_hstl_tid(&mut buf, 0, 1);
+        push_hstl_poll_compact(&mut buf, 0, 0, 5_000, 1, 0);
+
+        let streamed = analyze_stitch_bytes(&buf, &DEFAULT_LONG_POLL_THRESHOLDS_NS).unwrap();
+        assert!(streamed.has_tracing_spans);
+        assert_eq!(streamed.by_task.len(), 1);
+        assert_eq!(streamed.by_task[0].label, "worker_future");
+
+        let jsonl = concat!(
+            r#"{"tid":1,"start_ns":0,"end_ns":1000,"task_id":0,"label":"future_root"}"#,
+            "\n",
+            r#"{"tid":1,"start_ns":1000,"end_ns":2500,"task_id":0,"label":"[span] req"}"#,
+            "\n",
+        );
+        let text_sum = analyze_stitch_jsonl(jsonl, &DEFAULT_LONG_POLL_THRESHOLDS_NS).unwrap();
+        let text_idx = TaskStitchIndex::from_jsonl(jsonl)
+            .unwrap()
+            .summarize(&DEFAULT_LONG_POLL_THRESHOLDS_NS);
+        assert_eq!(text_sum, text_idx);
+        assert!(text_sum.has_tracing_spans);
+        assert_eq!(text_sum.by_task.len(), 2);
+
+        let spawn_only_span =
+            r#"{"kind":"spawn","tid":1,"ts_ns":0,"task_id":9,"label":"[span] spawned"}"#;
+        let spawn_sum =
+            analyze_stitch_jsonl(spawn_only_span, &DEFAULT_LONG_POLL_THRESHOLDS_NS).unwrap();
+        let spawn_idx = TaskStitchIndex::from_jsonl(spawn_only_span)
+            .unwrap()
+            .summarize(&DEFAULT_LONG_POLL_THRESHOLDS_NS);
+        assert_eq!(spawn_sum, spawn_idx);
+        assert!(spawn_sum.has_tracing_spans);
+        assert!(spawn_sum.has_runtime_hooks);
+
+        let default_json = serde_json::to_value(StitchLogSummary::default()).unwrap();
+        assert!(default_json.get("has_instrumented_futures").is_none());
+        assert!(default_json.get("has_tracing_spans").is_none());
+        assert!(default_json.get("has_runtime_hooks").is_none());
     }
 }

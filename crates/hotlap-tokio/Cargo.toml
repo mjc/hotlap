@@ -2,12 +2,35 @@
 name = "hotlap-tokio"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.91"
 license = "Apache-2.0 OR MIT"
 description = "Opt-in Tokio task poll interval hooks for Hot Lap stitched OS-thread + async flamegraphs."
+repository = "https://github.com/mjc/hotlap"
+documentation = "https://docs.rs/hotlap-tokio"
+keywords = ["profiling", "tokio", "async", "flamegraph", "tracing"]
+categories = ["development-tools::profiling", "asynchronous"]
+
+[features]
+default = ["runtime-metrics"]
+runtime-metrics = ["dep:tokio"]
+tracing = ["dep:tracing", "dep:tracing-subscriber"]
+runtime-hooks = ["dep:tokio"]
 
 [dependencies]
+tokio = { version = "1.46.1", features = ["rt"], optional = true }
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
-tokio = { version = "1", features = ["rt"] }
+
+[dev-dependencies]
+tokio = { version = "1.46.1", features = ["rt-multi-thread"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
+
+[package.metadata.docs.rs]
+all-features = true
+rustc-args = ["--cfg", "tokio_unstable"]
+rustdoc-args = ["--cfg", "tokio_unstable"]

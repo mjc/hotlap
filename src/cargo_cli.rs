@@ -138,14 +138,38 @@ impl CargoHotlapCommand {
             Self::Async(args) => (ProfileKind::Async, args),
         };
 
+        if args.runtime_hooks && kind != ProfileKind::Async {
+            return Err(format!(
+                "`--runtime-hooks` is only supported with `cargo hotlap async`, not `cargo hotlap {}`",
+                profile_kind_name(kind)
+            )
+            .into());
+        }
+        if args.runtime_hooks
+            && args.async_backend == Some(crate::cli::AsyncBackendChoice::OsThreads)
+        {
+            return Err(
+                "`--runtime-hooks` cannot be combined with `--async-backend os-threads`".into(),
+            );
+        }
+
         let attach_only = is_attach_only_invocation(kind, &args);
-        let (artifacts, command) = if attach_only {
-            (Vec::new(), Vec::new())
+        if attach_only && args.runtime_hooks {
+            return Err(
+                "`--runtime-hooks` requires a Cargo build target and cannot be used in attach-only mode"
+                    .into(),
+            );
+        }
+        let (artifacts, command, effective_rustflags) = if attach_only {
+            (Vec::new(), Vec::new(), None)
         } else {
             let target_kind = auto_select_target(&mut args)?;
-            let artifacts = build(&args, &target_kind, runner)?;
+            let effective_rustflags = args
+                .runtime_hooks
+                .then(|| compute_runtime_hooks_rustflags(&args));
+            let artifacts = build(&args, &target_kind, effective_rustflags.as_deref(), runner)?;
             let command = workload(&args, &artifacts)?;
-            (artifacts, command)
+            (artifacts, command, effective_rustflags)
         };
         let mut async_backend = args.async_backend;
         if kind == ProfileKind::Async
@@ -171,8 +195,12 @@ impl CargoHotlapCommand {
                 no_default_features: args.no_default_features,
                 target: args.target.as_deref(),
                 include_dev_deps,
+                effective_rustflags,
             };
             async_backend = select_auto_async_backend(&query).or(async_backend);
+        }
+        if kind == ProfileKind::Async && args.runtime_hooks && async_backend.is_none() {
+            async_backend = Some(crate::cli::AsyncBackendChoice::Hstl);
         }
 
         Ok(ProfileInvocation {
@@ -195,6 +223,16 @@ impl CargoHotlapCommand {
             duration_secs: args.duration_secs,
             command,
         })
+    }
+}
+
+const fn profile_kind_name(kind: ProfileKind) -> &'static str {
+    match kind {
+        ProfileKind::Memory => "memory",
+        ProfileKind::Cpu => "cpu",
+        ProfileKind::Offcpu => "offcpu",
+        ProfileKind::Latency => "latency",
+        ProfileKind::Async => "async",
     }
 }
 
@@ -232,7 +270,9 @@ fn select_auto_async_backend(
             }
         }
     }
-    if collectors.is_empty()
+    if !collectors
+        .iter()
+        .any(|c| c.backend_choice() == crate::cli::AsyncBackendChoice::TokioConsole)
         && let Some(prereqs) =
             crate::backends::async_runtime::inspect_tokio_console_prereqs_for_query(query)
         && prereqs.has_console_subscriber
@@ -251,7 +291,7 @@ pub struct CargoRunArgs {
     /// Override automatic blocked-time recorder selection.
     #[arg(long, value_enum)]
     pub offcpu_method: Option<crate::cli::OffcpuChoice>,
-    /// Select async profiling backend (`auto`, `os-threads`, or `tokio-console`).
+    /// Select async profiling backend.
     #[arg(long, value_enum)]
     pub async_backend: Option<crate::cli::AsyncBackendChoice>,
     /// Attach to an async profiling endpoint (`http://...` or `file://localhost/...`).
@@ -260,6 +300,9 @@ pub struct CargoRunArgs {
     /// Capture OS worker-thread scheduling alongside async task profiling.
     #[arg(long)]
     pub with_os_threads: bool,
+    /// Build with `--cfg tokio_unstable` in an isolated target dir (async only).
+    #[arg(long)]
+    pub runtime_hooks: bool,
     /// Build in the dev profile instead of release.
     #[arg(long)]
     pub dev: bool,
@@ -460,7 +503,7 @@ fn leading_cargo_build_arg_len(args: &[OsString], index: usize) -> Option<usize>
 
     if matches!(
         token.as_ref(),
-        "--dev" | "--no-default-features" | "--release" | "-r"
+        "--dev" | "--no-default-features" | "--release" | "-r" | "--runtime-hooks"
     ) {
         return Some(1);
     }
@@ -555,7 +598,131 @@ fn auto_select_target(args: &mut CargoRunArgs) -> BackendResult<Vec<TargetKind>>
     }
 }
 
-fn build<R>(args: &CargoRunArgs, kind: &[TargetKind], runner: &R) -> BackendResult<Vec<Artifact>>
+/// Builds a `CARGO_ENCODED_RUSTFLAGS` value that enables `tokio_unstable`.
+///
+/// Follows Cargo precedence (`CARGO_ENCODED_RUSTFLAGS` over `RUSTFLAGS` over
+/// `config_flags`), preserves existing flags in order, and appends
+/// `--cfg\x1ftokio_unstable` only when neither `--cfg tokio_unstable` nor
+/// `--cfg=tokio_unstable` is already present.
+#[must_use]
+pub fn build_runtime_hooks_rustflags(
+    existing_encoded: Option<&str>,
+    existing_rustflags: Option<&str>,
+    config_flags: &[String],
+) -> String {
+    let mut flags: Vec<&str> = if let Some(encoded) = existing_encoded {
+        encoded.split('\x1f').filter(|s| !s.is_empty()).collect()
+    } else if let Some(rustflags) = existing_rustflags {
+        rustflags.split_ascii_whitespace().collect()
+    } else {
+        config_flags
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+
+    let already_enabled = flags
+        .windows(2)
+        .any(|window| window[0] == "--cfg" && window[1] == "tokio_unstable")
+        || flags.contains(&"--cfg=tokio_unstable");
+    if !already_enabled {
+        flags.push("--cfg");
+        flags.push("tokio_unstable");
+    }
+
+    flags.join("\x1f")
+}
+
+/// Resolves the Cargo target directory used for `--runtime-hooks` builds.
+///
+/// Returns `explicit_target_dir` when provided; otherwise isolates artifacts
+/// under `<base_target_dir>/hotlap-runtime-hooks` so normal builds are not
+/// invalidated by `--cfg tokio_unstable`.
+#[must_use]
+pub fn resolve_runtime_hooks_target_dir(
+    base_target_dir: &Path,
+    explicit_target_dir: Option<&Path>,
+) -> PathBuf {
+    explicit_target_dir.map_or_else(
+        || base_target_dir.join("hotlap-runtime-hooks"),
+        Path::to_path_buf,
+    )
+}
+
+fn compute_runtime_hooks_rustflags(args: &CargoRunArgs) -> String {
+    let existing_encoded = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
+    let existing_rustflags = std::env::var("RUSTFLAGS").ok();
+    let config_flags = if existing_encoded.is_none() && existing_rustflags.is_none() {
+        let env_target = std::env::var("CARGO_BUILD_TARGET")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let target = args.target.as_deref().or(env_target.as_deref());
+        std::env::current_dir().ok().map_or_else(Vec::new, |dir| {
+            crate::backends::async_runtime::collect_cargo_config_rustflags(&dir, target)
+        })
+    } else {
+        Vec::new()
+    };
+    build_runtime_hooks_rustflags(
+        existing_encoded.as_deref(),
+        existing_rustflags.as_deref(),
+        &config_flags,
+    )
+}
+
+fn apply_runtime_hooks_build_env(
+    command: CommandSpec,
+    args: &CargoRunArgs,
+    encoded_rustflags: &str,
+) -> BackendResult<CommandSpec> {
+    let (target_dir, isolated) =
+        resolve_cargo_runtime_hooks_target_dir(args.manifest_path.as_deref())?;
+    let target_label = if isolated {
+        "isolated target dir"
+    } else {
+        "target dir"
+    };
+    let display_flags = encoded_rustflags.replace('\x1f', " ");
+    eprintln!(
+        "note: --runtime-hooks enabled; building with --cfg tokio_unstable (CARGO_ENCODED_RUSTFLAGS: {display_flags}) in {target_label} '{}'",
+        target_dir.display()
+    );
+    Ok(command
+        .env("CARGO_ENCODED_RUSTFLAGS", encoded_rustflags)
+        .args(["--target-dir".to_string(), target_dir.display().to_string()]))
+}
+
+fn resolve_cargo_runtime_hooks_target_dir(
+    manifest_path: Option<&Path>,
+) -> BackendResult<(PathBuf, bool)> {
+    if let Some(explicit) = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        return Ok((
+            resolve_runtime_hooks_target_dir(&explicit, Some(&explicit)),
+            false,
+        ));
+    }
+    let mut metadata_command = MetadataCommand::new();
+    metadata_command.no_deps();
+    if let Some(manifest_path) = manifest_path {
+        metadata_command.manifest_path(manifest_path);
+    }
+    let metadata = metadata_command.exec()?;
+    Ok((
+        resolve_runtime_hooks_target_dir(metadata.target_directory.as_std_path(), None),
+        true,
+    ))
+}
+
+fn build<R>(
+    args: &CargoRunArgs,
+    kind: &[TargetKind],
+    effective_rustflags: Option<&str>,
+    runner: &R,
+) -> BackendResult<Vec<Artifact>>
 where
     R: CommandRunner,
 {
@@ -634,6 +801,10 @@ where
 
     if args.no_default_features {
         command = command.arg("--no-default-features");
+    }
+
+    if let Some(encoded_rustflags) = effective_rustflags {
+        command = apply_runtime_hooks_build_env(command, args, encoded_rustflags)?;
     }
 
     command = command

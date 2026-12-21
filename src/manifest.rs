@@ -18,6 +18,7 @@ pub enum BackendName {
     Heaptrack,
     Strace,
     Offcpu,
+    Hstl,
     TokioConsole,
 }
 

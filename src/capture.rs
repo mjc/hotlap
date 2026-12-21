@@ -1627,6 +1627,7 @@ fn backend_str(backend: BackendName) -> &'static str {
         BackendName::Heaptrack => "heaptrack",
         BackendName::Strace => "strace",
         BackendName::Offcpu => "offcpu",
+        BackendName::Hstl => "hstl",
         BackendName::TokioConsole => "tokio_console",
     }
 }
