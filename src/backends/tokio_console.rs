@@ -250,7 +250,28 @@ impl crate::backends::async_runtime::AsyncCollector for TokioConsoleBackend {
             .enable_all()
             .build()?;
         runtime.block_on(async {
-            let mut capture = std::pin::pin!(self.profile_async(request, Some(pid_path)));
+            // Recorder startup (especially System Trace) precedes the workload
+            // and must not consume or extend its requested capture window.
+            let mut capture = std::pin::pin!(async {
+                let launch_deadline = Instant::now() + Duration::from_secs(60);
+                let pid = loop {
+                    if let Some(pid) = std::fs::read_to_string(pid_path)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok())
+                        .filter(|pid| *pid > 0)
+                    {
+                        break pid;
+                    }
+                    if crate::process::cancellation_signal().is_some() {
+                        return Err("cancelled while waiting for workload launch".into());
+                    }
+                    if Instant::now() >= launch_deadline {
+                        return Err("timed out waiting for the OS recorder to launch the workload".into());
+                    }
+                    tokio::time::sleep(CONNECT_POLL_INTERVAL).await;
+                };
+                self.profile_async(request, Some(SocketOwner::Process(pid))).await
+            });
             loop {
                 if let Ok(result) = tokio::time::timeout(CANCEL_POLL_INTERVAL, &mut capture).await {
                     return result;
@@ -288,7 +309,7 @@ impl TokioConsoleBackend {
     async fn profile_async(
         &self,
         request: &ProfileRequest,
-        pid_path: Option<&std::path::Path>,
+        workload_owner: Option<SocketOwner>,
     ) -> BackendResult<ProfileResult> {
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
@@ -318,7 +339,7 @@ impl TokioConsoleBackend {
         let (mut child, mut stdout_handle, mut stderr_handle) =
             spawn_target(request, launching, bind_env.as_deref())?;
         let client_res = wait_for_client(
-            pid_path,
+            workload_owner,
             &endpoint,
             deadline,
             &layout,
@@ -588,7 +609,7 @@ enum ConnectResult {
 }
 
 async fn wait_for_client(
-    pid_path: Option<&std::path::Path>,
+    workload_owner: Option<SocketOwner>,
     endpoint: &AsyncEndpoint,
     deadline: Instant,
     layout: &ArtifactLayout,
@@ -601,31 +622,14 @@ async fn wait_for_client(
     } else {
         deadline
     };
-    let mut owner = child
+    let owner = child
         .as_ref()
         .and_then(OwnedChild::pgid)
-        .map(SocketOwner::Group);
+        .map(SocketOwner::Group)
+        .or(workload_owner);
     loop {
         if let Some(sig) = crate::process::cancellation_signal() {
             return Ok(ConnectResult::Interrupted(sig));
-        }
-        if owner.is_none()
-            && let Some(path) = pid_path
-        {
-            // The recorder's exec wrapper publishes its own PID before the
-            // target starts. Never make an unchecked connection while waiting.
-            if let Some(pid) = std::fs::read_to_string(path)
-                .ok()
-                .and_then(|s| s.trim().parse::<i32>().ok())
-                .filter(|pid| *pid > 0)
-            {
-                owner = Some(SocketOwner::Process(pid));
-            } else if Instant::now() >= connect_deadline {
-                return Err("timed out waiting for the OS recorder to launch the workload".into());
-            } else {
-                tokio::time::sleep(CONNECT_POLL_INTERVAL).await;
-                continue;
-            }
         }
         let connect_err = match run_cancellable(
             connect_deadline,
@@ -1621,6 +1625,7 @@ fn record_update(
 
 #[derive(Default)]
 struct TaskTimeBounds {
+    completed_busy_ns: u64,
     created_at: Option<u64>,
     dropped_at: Option<u64>,
     last_poll_started: Option<u64>,
@@ -1752,9 +1757,10 @@ impl ConsoleAggregator {
 
         let mut last_poll_started_ns = None;
         let mut last_poll_ended_ns = None;
+        let bounds = self.task_bounds.entry(id).or_default();
         if let Some(poll_stats) = &stats.poll_stats {
             entry.polls = poll_stats.polls;
-            entry.busy_ns = poll_stats.busy_time.as_ref().map_or(0, duration_to_ns);
+            bounds.completed_busy_ns = poll_stats.busy_time.as_ref().map_or(0, duration_to_ns);
             last_poll_started_ns = poll_stats
                 .last_poll_started
                 .as_ref()
@@ -1766,7 +1772,6 @@ impl ConsoleAggregator {
             entry.last_poll_ns = last_poll_ended_ns.or(last_poll_started_ns);
         }
 
-        let bounds = self.task_bounds.entry(id).or_default();
         bounds.created_at = created_ns.or(bounds.created_at);
         bounds.dropped_at = dropped_ns.or(bounds.dropped_at);
         bounds.last_poll_started = last_poll_started_ns.or(bounds.last_poll_started);
@@ -1928,6 +1933,7 @@ fn recompute_task_durations(
     bounds: &TaskTimeBounds,
     end_ns: Option<u64>,
 ) {
+    entry.busy_ns = bounds.completed_busy_ns;
     let (Some(created), Some(end)) = (bounds.created_at, end_ns) else {
         return;
     };
@@ -1937,10 +1943,10 @@ fn recompute_task_durations(
         (Some(started), None) => end.saturating_sub(started),
         _ => 0,
     };
+    entry.busy_ns = bounds.completed_busy_ns.saturating_add(active_poll_ns);
     entry.idle_ns = entry
         .total_ns
         .saturating_sub(entry.busy_ns)
-        .saturating_sub(active_poll_ns)
         .saturating_sub(entry.scheduled_ns);
 }
 
@@ -2127,6 +2133,32 @@ mod tests {
         assert_eq!(summary.resources[0].kind, "Mutex");
         assert_eq!(summary.resources[0].total_ops, 1);
         assert!(summary.warnings.iter().any(|w| w.code == "self_wakes"));
+    }
+
+    #[test]
+    fn unfinished_poll_counts_once_through_last_update() {
+        let mut agg = ConsoleAggregator::default();
+        let mut update = sample_update();
+        let stats = update
+            .task_update
+            .as_mut()
+            .unwrap()
+            .stats_update
+            .get_mut(&7)
+            .unwrap();
+        let poll = stats.poll_stats.as_mut().unwrap();
+        poll.last_poll_started = Some(ts(101, 750_000_000));
+        agg.apply(&update);
+        agg.apply(&Update {
+            now: Some(ts(103, 0)),
+            ..Update::default()
+        });
+        let summary = agg.finish(3000);
+        let task = &summary.tasks[0];
+        assert_eq!(task.busy_ns, 1_500_000_000);
+        assert_eq!(task.idle_ns, 1_450_000_000);
+        assert_eq!(task.ranking_ns(), 1_550_000_000);
+        assert!(summary.folded_busy_stacks().ends_with(" 1500000000\n"));
     }
 
     struct FakeInstrument(Vec<Update>);

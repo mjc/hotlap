@@ -368,6 +368,29 @@ fn async_task_summary_sorts_deterministically_and_emits_lint_warnings() {
 }
 
 #[test]
+fn console_fields_cannot_insert_terminal_controls_or_report_lines() {
+    let mut summary = test_summary();
+    summary.tasks.push(AsyncTaskEntry {
+        name: Some("bad\u{1b}[2J\nforged".into()),
+        spawn_location: Some("src/\rfile.rs".into()),
+        busy_ns: 1,
+        wakes: 1,
+        self_wakes: 1,
+        ..AsyncTaskEntry::default()
+    });
+    summary.finalize();
+    for output in [summary.text(), summary.folded_busy_stacks()] {
+        assert!(!output.contains(['\u{1b}', '\r']));
+        assert!(!output.contains("\nforged"));
+        assert!(output.contains("bad [2J forged"));
+    }
+    assert_eq!(
+        serde_json::to_value(summary).unwrap()["tasks"][0]["name"],
+        "bad\u{1b}[2J\nforged"
+    );
+}
+
+#[test]
 fn cli_accepts_async_backend_and_console_addr_without_command() {
     let cli = Cli::parse_from([
         "hotlap",
@@ -901,6 +924,37 @@ fn analyze_selects_one_task_lane_and_preserves_frame_names() {
         assert!(output.stdout.contains("fetch;a 42"), "{}", output.stdout);
     }
     assert!(hotlap::run_cli(["hotlap", "analyze", dir, "--lane", "missing"]).is_err());
+}
+
+#[cfg(feature = "tokio-console")]
+#[test]
+fn dual_linux_uses_bpftrace_by_default_and_accepts_an_explicit_override() {
+    for method in [None, Some("bpftrace"), Some("perf-sched")] {
+        let mut args = vec![
+            "hotlap",
+            "async",
+            "--with-os-threads",
+            "--async-backend",
+            "tokio-console",
+        ];
+        if let Some(method) = method {
+            args.extend(["--offcpu-method", method]);
+        }
+        // Stop after recorder selection, before launching a workload.
+        args.extend(["--async-endpoint", "http://127.0.0.1:0", "--", "workload"]);
+        let runner = RecordingAsyncRunner::default();
+        let error =
+            hotlap::run_parsed_cli_with_runner_on_platform(Cli::parse_from(args), &runner, "linux")
+                .unwrap_err()
+                .to_string();
+        if method == Some("perf-sched") {
+            assert!(error.contains("no folded stacks"), "{error}");
+            assert!(runner.programs().is_empty());
+        } else {
+            assert!(error.contains("nonzero"), "{error}");
+            assert_eq!(runner.programs(), ["bpftrace"]);
+        }
+    }
 }
 
 #[cfg(feature = "tokio-console")]

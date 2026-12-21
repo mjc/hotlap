@@ -672,8 +672,16 @@ fn run_dual_async_profile(
     if matches!(choice, cli::AsyncBackendChoice::OsThreads) {
         return Err("--with-os-threads cannot be combined with --async-backend os-threads".into());
     }
+    if request.duration_secs == 0 {
+        return Err("--duration-secs must be positive for dual capture".into());
+    }
     if platform == "linux" {
-        let _ = select_linux_offcpu_method(offcpu_choice, runner)?;
+        if offcpu_choice == Some(cli::OffcpuChoice::PerfSched) {
+            return Err("perf-sched has no folded stacks for --with-os-threads; use --offcpu-method bpftrace".into());
+        }
+        probe_bpftrace_offcpu(runner).map_err(|err| {
+            format!("--with-os-threads requires a usable bpftrace recorder on Linux: {err}")
+        })?;
     }
     let (endpoint_url, bind_value) =
         resolve_dual_tcp_endpoint(request.tokio_console_addr.as_deref())?;
@@ -684,10 +692,6 @@ fn run_dual_async_profile(
     let os_stitch_log = os_out.join(backends::task_stitch::STITCH_LOG_FILE);
     let mut os_request = request.clone();
     os_request.out_dir.clone_from(&os_out);
-    if platform == "macos" {
-        // xctrace rejects non-default --duration-secs for command launches; the template controls duration.
-        os_request.duration_secs = cli::DEFAULT_PROFILE_DURATION_SECS;
-    }
     let mut wrapped_command = vec![
         "/bin/sh".to_owned(),
         "-c".to_owned(),
@@ -708,13 +712,18 @@ fn run_dual_async_profile(
     let mut attach_request = request.clone();
     attach_request.command.clear();
     attach_request.tokio_console_addr = Some(endpoint_url);
-    if platform == "macos" {
-        // Allow time for xctrace System Trace startup before the child binds console-subscriber.
-        attach_request.duration_secs = request.duration_secs.max(60);
-    }
 
     let (os_result, mut task_result) = collect_dual(collector, &attach_request, &pid_path, || {
-        run_async_os_threads(&mut os_request, offcpu_choice, runner, platform)
+        if platform == "macos" {
+            MacosXctraceBackend::for_dual_capture(runner).profile(&os_request)
+        } else {
+            run_async_os_threads(
+                &mut os_request,
+                Some(cli::OffcpuChoice::Bpftrace),
+                runner,
+                platform,
+            )
+        }
     })?;
     merge_dual_async_artifacts(
         request,
@@ -1041,6 +1050,12 @@ fn merge_dual_async_artifacts(
             .to_owned(),
     );
     task_result.completion = dual_completion(task_result.completion, os_result.completion);
+    if task_result.completion.workload == backends::WorkloadOutcome::DurationLimited {
+        task_result
+            .manifest
+            .diagnostics
+            .push("dual capture reached the requested duration".to_owned());
+    }
     std::fs::write(
         layout.run_json(),
         serde_json::to_string_pretty(&task_result.manifest)?,
@@ -1113,6 +1128,7 @@ fn validate_profile_target(
         return Err("--with-os-threads requires a workload command (`-- <command>`)".into());
     }
     if invocation.async_backend == Some(cli::AsyncBackendChoice::TokioConsole)
+        && !invocation.with_os_threads
         && invocation.offcpu_method.is_some()
     {
         return Err("--offcpu-method cannot be combined with --async-backend tokio-console".into());

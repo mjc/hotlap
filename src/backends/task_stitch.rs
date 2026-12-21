@@ -24,9 +24,11 @@ pub struct StitchStats {
     pub matched_samples: usize,
 }
 
+type PollsByThread = HashMap<u64, Vec<(TaskPollInterval, Option<usize>)>>;
+
 #[derive(Clone, Debug, Default)]
 pub struct TaskStitchIndex {
-    by_tid: HashMap<u64, Vec<TaskPollInterval>>,
+    by_tid: PollsByThread,
     intervals_loaded: usize,
 }
 
@@ -37,8 +39,19 @@ impl TaskStitchIndex {
     ///
     /// Returns an `io::Error` if the file cannot be read or contains malformed JSON lines.
     pub fn from_path(path: &Path) -> std::io::Result<Self> {
-        let text = std::fs::read_to_string(path)?;
-        Self::from_jsonl(&text)
+        let mut bytes = std::fs::read(path)?;
+        // A recorder deadline can kill the writer partway through a buffered
+        // JSONL write. Keep the raw file and all complete records intact.
+        if !bytes.ends_with(b"\n")
+            && let Some(last) = bytes.iter().rposition(|&b| b == b'\n')
+            && serde_json::from_slice::<TaskPollInterval>(&bytes[last + 1..])
+                .is_err_and(|err| err.is_eof())
+        {
+            bytes.truncate(last + 1);
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        Self::from_jsonl(text)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
     }
 
@@ -48,7 +61,7 @@ impl TaskStitchIndex {
     ///
     /// Returns an error if any non-empty line fails JSON deserialization.
     pub fn from_jsonl(jsonl: &str) -> Result<Self, String> {
-        let mut by_tid: HashMap<u64, Vec<TaskPollInterval>> = HashMap::new();
+        let mut by_tid = PollsByThread::new();
         let mut count = 0usize;
         for (line_idx, raw) in jsonl.lines().enumerate() {
             let trimmed = raw.trim();
@@ -61,11 +74,26 @@ impl TaskStitchIndex {
             if interval.end_ns < interval.start_ns {
                 continue;
             }
-            by_tid.entry(interval.tid).or_default().push(interval);
+            by_tid
+                .entry(interval.tid)
+                .or_default()
+                .push((interval, None));
             count += 1;
         }
         for list in by_tid.values_mut() {
-            list.sort_by_key(|iv| (iv.start_ns, iv.end_ns));
+            list.sort_by_key(|(iv, _)| (iv.start_ns, std::cmp::Reverse(iv.end_ns)));
+            // Link to the nearest earlier poll ending later. This skips expired
+            // siblings and keeps gap lookups bounded by the nesting depth.
+            for i in 1..list.len() {
+                let mut parent = Some(i - 1);
+                while let Some(j) = parent {
+                    if list[j].0.end_ns > list[i].0.end_ns {
+                        break;
+                    }
+                    parent = list[j].1;
+                }
+                list[i].1 = parent;
+            }
         }
         Ok(Self {
             by_tid,
@@ -87,12 +115,15 @@ impl TaskStitchIndex {
     #[must_use]
     pub fn find(&self, tid: u64, abs_unix_ns: u128) -> Option<&TaskPollInterval> {
         let list = self.by_tid.get(&tid)?;
-        let pos = list.partition_point(|iv| iv.start_ns <= abs_unix_ns);
-        if pos == 0 {
-            return None;
+        let pos = list.partition_point(|(iv, _)| iv.start_ns <= abs_unix_ns);
+        let mut i = pos.checked_sub(1)?;
+        loop {
+            let (candidate, parent) = &list[i];
+            if abs_unix_ns <= candidate.end_ns {
+                return Some(candidate);
+            }
+            i = (*parent)?;
         }
-        let candidate = &list[pos - 1];
-        (abs_unix_ns <= candidate.end_ns).then_some(candidate)
     }
 
     fn poll_for_wait(&self, tid: u64, start: u128, duration: u64) -> Option<&TaskPollInterval> {
@@ -290,6 +321,35 @@ mod tests {
         assert!(index.find(42, 225).is_none());
         assert_eq!(index.find(42, 400).unwrap().label, "http_write");
         assert!(index.find(99, 150).is_none());
+    }
+
+    #[test]
+    fn interrupted_file_keeps_complete_polls_but_rejects_malformed_lines() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let poll = r#"{"tid":1,"start_ns":0,"end_ns":20,"task_id":1,"label":"a"}"#;
+        std::fs::write(file.path(), format!("{poll}\n{{\"tid\":")).unwrap();
+        assert_eq!(
+            TaskStitchIndex::from_path(file.path())
+                .unwrap()
+                .intervals_loaded(),
+            1
+        );
+        std::fs::write(file.path(), format!("{poll}\n{{\"tid\":\n")).unwrap();
+        assert!(TaskStitchIndex::from_path(file.path()).is_err());
+    }
+
+    #[test]
+    fn resumes_outer_poll_after_nested_polls_end() {
+        let index = TaskStitchIndex::from_jsonl(
+            r#"{"tid":1,"start_ns":0,"end_ns":20,"task_id":1,"label":"outer"}
+{"tid":1,"start_ns":2,"end_ns":3,"task_id":3,"label":"inner"}
+{"tid":1,"start_ns":2,"end_ns":5,"task_id":2,"label":"middle"}"#,
+        )
+        .unwrap();
+        assert_eq!(index.find(1, 2).unwrap().task_id, 3);
+        assert_eq!(index.find(1, 4).unwrap().task_id, 2);
+        assert_eq!(index.find(1, 10).unwrap().task_id, 1);
+        assert!(index.find(1, 21).is_none());
     }
 
     #[test]

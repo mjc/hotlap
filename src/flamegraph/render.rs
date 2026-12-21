@@ -456,7 +456,7 @@ function updateLabel(lane, g, widthPct) {
     var name = frameName(g);
     if (name === "all") { text.textContent = ""; return; }
     var frameAreaWidth = parseFloat(lane.el.getAttribute("width")) || 1180;
-    var charWidthPct = 100.0 * fontsize * fontwidth / (frameAreaWidth + 2 * xpad);
+    var charWidthPct = 100.0 * fontsize * fontwidth / frameAreaWidth;
     var fit = Math.floor(widthPct / charWidthPct);
     if (fit < 3) text.textContent = "";
     else if (name.length <= fit) text.textContent = name;
@@ -473,7 +473,7 @@ function onFrameClick(lane, target) {
     var zEnd = zStart + zWidth;
     var total = parseFloat(lane.el.getAttribute("total_samples"));
     if (zStart === 0 && zWidth === total) { resetLaneZoom(lane); return; }
-    var textOffsetPct = 100.0 * 3.0 / ((parseFloat(lane.el.getAttribute("width")) || 1180) + 2 * xpad);
+    var textOffsetPct = 100.0 * 3.0 / (parseFloat(lane.el.getAttribute("width")) || 1180);
     for (var i = 0; i < lane.groups.length; i++) {
         var g = lane.groups[i];
         var r = g.getElementsByTagName("rect")[0];
@@ -613,9 +613,9 @@ pub fn render_multi_lane_flamegraph<W: Write>(
     let bottom_pad = font_size * 2 + 12;
     let image_width = options.image_width;
     let frames_width = image_width.saturating_sub(2 * XPAD);
-    let image_width_f64 = usize_as_f64(image_width.max(1));
-    let text_x_offset_pct = 100.0 * 3.0 / image_width_f64;
-    let char_width_pct = 100.0 * usize_as_f64(font_size) * options.font_width / image_width_f64;
+    let frames_width_f64 = usize_as_f64(frames_width.max(1));
+    let text_x_offset_pct = 100.0 * 3.0 / frames_width_f64;
+    let char_width_pct = 100.0 * usize_as_f64(font_size) * options.font_width / frames_width_f64;
 
     let mut prepared = Vec::new();
     let mut cursor_y = top_pad;
@@ -779,7 +779,7 @@ var searchcolor = "{searchcolor_js}";
             } else {
                 deannotate(frame.function)
             };
-            let samples_txt = format_grouped_samples(samples, 1.0);
+            let samples_txt = format_grouped_samples(samples, options.factor);
             title_buf.clear();
             if is_root {
                 let _ = write!(title_buf, "all ({samples_txt} {lane_count}, 100%)");
@@ -1620,6 +1620,7 @@ mod tests {
         super::render_multi_lane_flamegraph(
             &RenderOptions {
                 title: "Dual Profile".to_owned(),
+                factor: 2.0,
                 ..RenderOptions::default()
             },
             &lanes,
@@ -1633,8 +1634,10 @@ mod tests {
         assert!(text.contains("total_samples=\"5000000\""));
         assert!(text.contains("OS Worker Threads [os_threads · microseconds]"));
         assert!(text.contains("Tokio Tasks (Busy) [tasks_busy · nanoseconds]"));
-        assert!(text.contains("all (1,000 us, 100%)"));
-        assert!(text.contains("all (5,000,000 ns, 100%)"));
+        assert!(text.contains("all (2,000 us, 100%)"));
+        assert!(text.contains("x=\"0.2542%\""));
+        assert!(!text.contains("+ 2 * xpad"));
+        assert!(text.contains("all (10,000,000 ns, 100%)"));
     }
 
     #[test]

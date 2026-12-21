@@ -247,6 +247,11 @@ To capture OS worker threads and Tokio tasks simultaneously into one multi-lane
 hotlap async --async-backend tokio-console --with-os-threads --out hotlap-runs/dual -- ./my-app
 ```
 
+Linux dual capture requires permission to run `bpftrace`. Hot Lap selects it
+automatically because `perf sched` does not provide folded stacks. On macOS,
+Hot Lap records System Trace with `xctrace`. Both recorders can stop the
+launched workload when `--duration-secs` expires.
+
 Select one measurement when analyzing a multi-lane graph. Run
 `hotlap analyze hotlap-runs/dual` to list available lanes, then choose one
 for the report. A diff uses the same lane in both captures.
@@ -256,14 +261,24 @@ hotlap analyze hotlap-runs/dual --lane tasks_busy top
 hotlap analyze hotlap-runs/dual --lane tasks_scheduled search worker
 ```
 
-To stitch Tokio task names directly inside OS worker-thread stacks on macOS
-(`xctrace`), add the opt-in `hotlap-tokio` helper crate (`crates/hotlap-tokio`),
-call `hotlap_tokio::TaskStitchRecorder::from_env()?.map(|r| r.install(&mut builder))`
-when building your Tokio runtime under `RUSTFLAGS="--cfg tokio_unstable"`, and run
-with `--with-os-threads`. Hot Lap sets `HOTLAP_STITCH_LOG`, demangles `xctrace`
-frames in-process, writes `stacks.stitched.folded` plus
-`profile.raw.task-stitch.jsonl`, and prepends the `stitched_os_threads` lane to
-`flamegraph.svg`.
+On macOS, you can also place task labels inside the worker-thread stacks.
+Add `crates/hotlap-tokio` to your application's dependencies, build with
+`RUSTFLAGS="--cfg tokio_unstable"`, and install the hooks before building
+the runtime.
+
+```rust
+let recorder = hotlap_tokio::TaskStitchRecorder::from_env()?;
+if let Some(recorder) = &recorder {
+    recorder.install(&mut builder);
+}
+```
+
+By default, tasks spawned at the same source location share a label. Call
+`recorder.register_label(task_id, "read_orders")` with the live task's numeric
+ID to label subsequent polls. Run with `--with-os-threads` so Hot Lap sets
+`HOTLAP_STITCH_LOG`. Hot Lap uses the recorded poll intervals in
+`profile.raw.task-stitch.jsonl` to write `stacks.stitched.folded` and add the
+`stitched_os_threads` lane to `flamegraph.svg`.
 
 Attaching reports lifetime cumulative counters for
 retained tasks. Because Tokio drives `block_on` with a `ParkThread` waker that
@@ -389,9 +404,10 @@ Memory, syscall, off-CPU, and OS-thread async profiling require a launched
 command. Tokio task profiling also supports attaching to an existing
 `console-subscriber` endpoint with `hotlap async --tokio-console-addr <URI>`.
 
-`--duration-secs` defaults to 3,600 seconds. It limits CPU attachment and
-Linux `bpftrace` recordings. For a launched CPU workload, arrange for the
-program itself to finish after the work you want to measure.
+`--duration-secs` defaults to 3,600 seconds. It limits CPU attachment,
+Linux `bpftrace` recordings, and async task and dual captures. For a launched
+CPU workload, arrange for the program itself to finish after the work you
+want to measure.
 
 ## Read a saved capture
 

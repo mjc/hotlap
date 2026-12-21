@@ -344,13 +344,14 @@ impl AsyncTaskSummary {
 
     #[must_use]
     pub fn text(&self) -> String {
+        use crate::folded::printable_field;
         let mut out = String::new();
         let _ = writeln!(out, "runtime: {}", self.runtime.as_str());
         let _ = writeln!(out, "source: {}", self.source);
         let _ = writeln!(out, "scope: {} ({})", self.scope, self.scope_note);
         let _ = writeln!(out, "unit: {}", self.unit);
         if let Some(endpoint) = &self.endpoint {
-            let _ = writeln!(out, "endpoint: {endpoint}");
+            let _ = writeln!(out, "endpoint: {}", printable_field(endpoint));
         }
         if let Some(window_ms) = self.capture_window_ms {
             let _ = writeln!(out, "capture window (ms): {window_ms}");
@@ -385,12 +386,12 @@ impl AsyncTaskSummary {
                     task.idle_ns,
                     task.wakes,
                     task.self_wakes,
-                    task.display_label(),
+                    printable_field(&task.display_label()),
                 );
                 if let Some(location) = &task.spawn_location
                     && task.display_label() != *location
                 {
-                    let _ = writeln!(out, "    at {location}");
+                    let _ = writeln!(out, "    at {}", printable_field(location));
                 }
             }
         }
@@ -405,20 +406,28 @@ impl AsyncTaskSummary {
                 let _ = writeln!(
                     out,
                     "resource {:>6} [{}] ops={:>6}  {}",
-                    resource.id, resource.kind, resource.total_ops, label
+                    resource.id,
+                    printable_field(&resource.kind),
+                    resource.total_ops,
+                    printable_field(label)
                 );
             }
         }
         if !self.warnings.is_empty() {
             out.push_str("\nWarnings\n");
             for warning in &self.warnings {
-                let _ = writeln!(out, "- [{}] {}", warning.code, warning.message);
+                let _ = writeln!(
+                    out,
+                    "- [{}] {}",
+                    warning.code,
+                    printable_field(&warning.message)
+                );
             }
         }
         if !self.diagnostics.is_empty() {
             out.push_str("\nDiagnostics\n");
             for diagnostic in &self.diagnostics {
-                let _ = writeln!(out, "- {diagnostic}");
+                let _ = writeln!(out, "- {}", printable_field(diagnostic));
             }
         }
         out

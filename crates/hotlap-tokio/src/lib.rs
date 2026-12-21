@@ -1,6 +1,6 @@
 //! Opt-in Tokio runtime hook crate that records `(os_tid, start_unix_ns, end_unix_ns, task_id, label)`
 //! poll intervals to `HOTLAP_STITCH_LOG` so Hot Lap can stitch Tokio tasks directly inside OS
-//! worker-thread flamegraph stacks (`xctrace` on macOS, `perf` on Linux).
+//! worker-thread flamegraph stacks (`xctrace` on macOS).
 //!
 //! Compile your target application with `RUSTFLAGS="--cfg tokio_unstable"` to enable Tokio's
 //! `on_task_spawn`, `on_before_task_poll`, and `on_after_task_poll` runtime hooks.
@@ -70,6 +70,10 @@ fn escape_json_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c < ' ' => {
+                use std::fmt::Write as _;
+                write!(out, "\\u{:04x}", u32::from(c)).expect("writing to a string cannot fail");
+            }
             c => out.push(c),
         }
     }
@@ -118,10 +122,12 @@ impl TaskStitchRecorder {
         &self.path
     }
 
-    /// Registers a human-readable label for a task ID (for example, a named task).
+    /// Labels subsequent polls of a live task spawned on the instrumented runtime.
     pub fn register_label(&self, task_id: u64, label: impl Into<String>) {
-        if let Ok(mut guard) = self.labels.lock() {
-            guard.insert(task_id, label.into());
+        if let Ok(mut guard) = self.labels.lock()
+            && let Some(current) = guard.get_mut(&task_id)
+        {
+            *current = label.into();
         }
     }
 
@@ -141,6 +147,7 @@ impl TaskStitchRecorder {
         builder: &'a mut tokio::runtime::Builder,
     ) -> &'a mut tokio::runtime::Builder {
         let spawn_labels = Arc::clone(&self.labels);
+        let terminate_labels = Arc::clone(&self.labels);
         let before_labels = Arc::clone(&self.labels);
         let after_writer = Arc::clone(&self.writer);
 
@@ -151,6 +158,13 @@ impl TaskStitchRecorder {
                 let label = format!("{}:{}:{}", loc.file(), loc.line(), loc.column());
                 if let Ok(mut guard) = spawn_labels.lock() {
                     guard.entry(id).or_insert(label);
+                }
+            })
+            .on_task_terminate(move |meta| {
+                if let Ok(id) = meta.id().to_string().parse::<u64>()
+                    && let Ok(mut guard) = terminate_labels.lock()
+                {
+                    guard.remove(&id);
                 }
             })
             .on_before_task_poll(move |meta| {
@@ -207,25 +221,27 @@ mod tests {
     #[cfg(tokio_unstable)]
     #[test]
     fn installs_hooks_and_records_poll_interval() {
-        let dir = std::env::temp_dir().join(format!(
-            "hotlap-tokio-unstable-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("hotlap-tokio-unstable-test-{}", std::process::id()));
         let log_path = dir.join("stitch.jsonl");
         let recorder = TaskStitchRecorder::to_path(&log_path).expect("create recorder");
         let mut builder = tokio::runtime::Builder::new_current_thread();
         recorder.install(&mut builder);
         let rt = builder.build().expect("build runtime");
         rt.block_on(async {
-            tokio::spawn(async {
+            let task = tokio::spawn(async {
                 tokio::task::yield_now().await;
-            })
-            .await
-            .expect("spawned task");
+            });
+            let id = task.id().to_string().parse().unwrap();
+            recorder.register_label(id, "db\u{8}query\u{1f}");
+            task.await.expect("spawned task");
+            recorder.register_label(id, "late");
+            assert!(recorder.labels.lock().unwrap().is_empty());
         });
         drop(rt);
         recorder.flush();
         let contents = std::fs::read_to_string(&log_path).expect("read stitch log");
+        assert!(contents.contains(r#"db\u0008query\u001f"#), "{contents}");
         assert!(
             contents.contains("\"start_ns\"") && contents.contains("\"end_ns\""),
             "expected recorded interval JSONL, got: {contents}"
