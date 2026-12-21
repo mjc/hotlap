@@ -625,6 +625,15 @@ pub(crate) fn collect_cargo_config_rustflags(
     crate_root: &Path,
     target: Option<&str>,
 ) -> Vec<String> {
+    let (target_flags, build_flags) = collect_cargo_config_rustflags_layers(crate_root, target);
+    // Match Cargo precedence: matching [target.*].rustflags overrides [build].rustflags.
+    target_flags.or(build_flags).unwrap_or_default()
+}
+
+pub(crate) fn collect_cargo_config_rustflags_layers(
+    crate_root: &Path,
+    target: Option<&str>,
+) -> (Option<Vec<String>>, Option<Vec<String>>) {
     let resolved_target = target
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -657,8 +666,7 @@ pub(crate) fn collect_cargo_config_rustflags(
             }
         }
     }
-    // Match Cargo precedence: matching [target.*].rustflags overrides [build].rustflags.
-    target_flags.or(build_flags).unwrap_or_default()
+    (target_flags, build_flags)
 }
 
 fn cargo_config_home() -> Option<PathBuf> {
@@ -895,9 +903,12 @@ fn extract_cargo_config_rustflags(
                   build_out: &mut Option<ParsedRustflags>| {
         let parsed = parse_rustflags_value(val);
         if matches_target(sec) {
-            match (target_out.as_mut(), parsed.0) {
-                (Some((true, existing)), true) => existing.extend(parsed.1),
-                _ => *target_out = Some(parsed),
+            if let Some((is_array, existing)) = target_out.as_mut() {
+                // Distinct matching [target.*] sections within one file join in order.
+                *is_array = *is_array && parsed.0;
+                existing.extend(parsed.1);
+            } else {
+                *target_out = Some(parsed);
             }
         } else if sec == "[build]" {
             *build_out = Some(parsed);
@@ -1381,5 +1392,60 @@ mod rustflags_toml_tests {
 
         let array = parse_toml_string_array(r#""--cfg", "mode=\"fast\"", "path\\to\\file""#);
         assert_eq!(array, vec!["--cfg", r#"mode="fast""#, r"path\to\file"]);
+    }
+
+    #[test]
+    fn joins_distinct_matching_target_sections_mixed_and_scalar() {
+        let cfg_atoms: std::collections::BTreeSet<String> =
+            ["unix".to_owned()].into_iter().collect();
+        let mixed = r#"
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["--cfg", "triple_flag"]
+
+[target.'cfg(unix)']
+rustflags = "--cfg cfg_flag"
+"#;
+        let (target_flags, _) = super::extract_cargo_config_rustflags(
+            mixed,
+            Some("x86_64-unknown-linux-gnu"),
+            Some(&cfg_atoms),
+        );
+        assert_eq!(
+            target_flags,
+            Some((
+                false,
+                vec![
+                    "--cfg".to_owned(),
+                    "triple_flag".to_owned(),
+                    "--cfg".to_owned(),
+                    "cfg_flag".to_owned(),
+                ]
+            ))
+        );
+
+        let two_scalars = r#"
+[target.x86_64-unknown-linux-gnu]
+rustflags = "--cfg first_flag"
+
+[target.'cfg(unix)']
+rustflags = "--cfg second_flag"
+"#;
+        let (target_flags, _) = super::extract_cargo_config_rustflags(
+            two_scalars,
+            Some("x86_64-unknown-linux-gnu"),
+            Some(&cfg_atoms),
+        );
+        assert_eq!(
+            target_flags,
+            Some((
+                false,
+                vec![
+                    "--cfg".to_owned(),
+                    "first_flag".to_owned(),
+                    "--cfg".to_owned(),
+                    "second_flag".to_owned(),
+                ]
+            ))
+        );
     }
 }

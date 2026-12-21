@@ -87,7 +87,7 @@ hotlap analyze hotlap-runs/before diff hotlap-runs/after --self --json
 
 ## Data-quality and non-misattribution checklist
 
-- [ ] Check `run.json`, `capture.json`, and `summary.json` first, including `instrumentation` (`instrumentation`, `coverage`, `tokio_unstable`, `capabilities`), `warnings`, `exit_status`, and `workload_outcome`.
+- [ ] Check `run.json`, `capture.json`, and `summary.json` first, including `warnings`, `exit_status`, `workload_outcome`, and — for HSTL captures — `instrumentation` (`instrumentation`, `coverage`, `tokio_unstable`, `capabilities`). For `tokio-console` captures, inspect `scope` (`tasks`) and `scope_note` in `summary.json` and the measurement scope in `run.json`.
 - [ ] Do not report `selected_futures` (`instrumented_futures`) or `enabled_spans` (`tracing_spans`) as runtime-wide task observation. When `capabilities.runtime_wide_task_observation` is `false`, third-party spawned tasks are unattributed; `tracing_spans` can also include synchronous or `Drop`-time enters rather than exact task polls.
 - [ ] Confirm the sampled process and threads actually did the work. Launchers, shells, and managed runtimes (JVM/Python/Node) can obscure application frames. Hot Lap 0.2.0 supports optional Tokio task profiling, not JVM/Python/Node.js runtime profilers.
 - [ ] Never sum overlapping Linux `perf` loss counters: `lost_records`, `lost_samples`, `dropped_samples`. They can overlap; report each separately.
@@ -115,9 +115,9 @@ cargo hotlap async --async-backend hstl --out hotlap-runs/hstl-cargo
 cargo hotlap async --async-backend hstl --runtime-hooks --out hotlap-runs/runtime-hooks
 ```
 
-- **Machine-readable scope in `summary.json`:** Inspect `instrumentation` before describing async coverage:
-  - `instrumentation`: `instrumented_futures`, `tracing_spans`, `runtime_metrics`, `runtime_hooks`, `tokio_console`, or `os_threads`.
-  - `coverage`: `selected_futures`, `enabled_spans`, `runtime_wide`, or `os_threads_only`.
+- **Machine-readable scope in HSTL `summary.json`:** Inspect `instrumentation` before describing HSTL async coverage (`tokio-console` `summary.json` files have no `instrumentation` object; use their `scope` and `scope_note` fields and `run.json` measurement scope instead):
+  - `instrumentation`: `instrumented_futures`, `tracing_spans`, `runtime_metrics`, `runtime_hooks`, `os_threads`, or `none`.
+  - `coverage`: `selected_futures`, `enabled_spans`, `runtime_wide`, `os_threads_only`, or `none`.
   - `tokio_unstable`: `true` or `false`.
   - `capabilities`: `runtime_metrics`, `poll_intervals`, `os_thread_attribution`, `runtime_wide_task_observation`, `scheduling_delay`, `wake_attribution`.
   Never describe `selected_futures` or `enabled_spans` as runtime-wide task observation (`capabilities.runtime_wide_task_observation` is `false`).

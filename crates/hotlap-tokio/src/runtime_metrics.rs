@@ -202,8 +202,13 @@ impl RuntimeMetricsRecorder {
     ///
     /// The first error from the initial snapshot write, the sampler thread's
     /// writes, thread spawn, or thread join is retained and returned by
-    /// [`RuntimeMetricsGuard::finish`]. If the thread cannot be spawned, the
-    /// guard still records a final snapshot when it finishes.
+    /// [`RuntimeMetricsGuard::finish`]. A recorder is bound to the first
+    /// runtime ID it observes; passing a handle from a different runtime
+    /// returns a finished guard without spawning a sampler or writing snapshots,
+    /// and [`RuntimeMetricsGuard::finish`] surfaces `io::ErrorKind::InvalidInput`.
+    /// Call `finish()` explicitly so binding or write errors are never missed
+    /// on `Drop`. If the thread cannot be spawned, the guard still records a
+    /// final snapshot when it finishes.
     #[must_use]
     pub fn spawn_sampler(&self, handle: Handle, interval: Duration) -> RuntimeMetricsGuard {
         let interval = interval.max(MIN_SAMPLER_INTERVAL);

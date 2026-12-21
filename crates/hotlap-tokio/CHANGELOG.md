@@ -12,7 +12,7 @@ Initial self-contained release of `hotlap-tokio` (MSRV Rust 1.91, `edition = "20
 
 - **Explicit Cargo feature flags**:
   - `default = ["runtime-metrics"]` — works on stable Rust with zero `RUSTFLAGS` and no `--cfg tokio_unstable`.
-  - `runtime-metrics` — enables `RuntimeMetricsRecorder`, `RuntimeMetricsGuard`, `RuntimeMetricsSnapshot`, `WorkerMetricsSnapshot`, and `TaskStitchRecorder::spawn` (`tokio >= 1.46.1`).
+  - `runtime-metrics` — enables `RuntimeMetricsRecorder`, `RuntimeMetricsGuard`, `RuntimeMetricsSnapshot`, `WorkerMetricsSnapshot`, and `TaskStitchRecorder::spawn` (`tokio >= 1.49.0`).
   - `tracing` — enables `HotlapTracingLayer`, `layer`, and `layer_from_env`.
   - `runtime-hooks` — enables `TaskStitchRecorder::install` and optional lifecycle records; triggers a `compile_error!` when enabled without `--cfg tokio_unstable`.
   - Scoped `libc` to `[target.'cfg(unix)'.dependencies]`; the core `HSTL` v2 recorder and `TaskStitchRecorder::instrument` compile with `default-features = false` and no Tokio dependency.

@@ -18,7 +18,7 @@ tracing = ["dep:tracing", "dep:tracing-subscriber"]
 runtime-hooks = ["dep:tokio"]
 
 [dependencies]
-tokio = { version = "1.46.1", features = ["rt"], optional = true }
+tokio = { version = "1.49.0", features = ["rt"], optional = true }
 tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"], optional = true }
 
@@ -26,7 +26,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["s
 libc = "0.2"
 
 [dev-dependencies]
-tokio = { version = "1.46.1", features = ["rt-multi-thread"] }
+tokio = { version = "1.49.0", features = ["rt-multi-thread"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }

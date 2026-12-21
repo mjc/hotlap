@@ -673,19 +673,26 @@ fn compute_runtime_hooks_rustflags(args: &CargoRunArgs) -> String {
                 "CARGO_TARGET_{}_RUSTFLAGS",
                 triple.to_ascii_uppercase().replace(['-', '.'], "_")
             );
-            std::env::var(key).ok()
-        });
-        let build_env_flags = std::env::var("CARGO_BUILD_RUSTFLAGS").ok();
-        if let Some(env_flags) = target_env_flags.or(build_env_flags) {
-            env_flags
-                .split_ascii_whitespace()
-                .map(ToOwned::to_owned)
-                .collect()
-        } else {
-            std::env::current_dir().ok().map_or_else(Vec::new, |dir| {
-                crate::backends::async_runtime::collect_cargo_config_rustflags(&dir, target)
+            std::env::var(key).ok().map(|raw| {
+                raw.split_ascii_whitespace()
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
             })
-        }
+        });
+        let build_env_flags = std::env::var("CARGO_BUILD_RUSTFLAGS").ok().map(|raw| {
+            raw.split_ascii_whitespace()
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        });
+        let (file_target, file_build) = std::env::current_dir().ok().map_or((None, None), |dir| {
+            crate::backends::async_runtime::collect_cargo_config_rustflags_layers(&dir, target)
+        });
+        // Match Cargo precedence: target env > target config > build env > build config.
+        target_env_flags
+            .or(file_target)
+            .or(build_env_flags)
+            .or(file_build)
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -708,9 +715,8 @@ fn apply_runtime_hooks_build_env(
     } else {
         "target dir"
     };
-    let display_flags = encoded_rustflags.replace('\x1f', " ");
     eprintln!(
-        "note: --runtime-hooks enabled; building with --cfg tokio_unstable (CARGO_ENCODED_RUSTFLAGS: {display_flags}) in {target_label} '{}'",
+        "note: --runtime-hooks enabled; building with --cfg tokio_unstable in {target_label} '{}'",
         target_dir.display()
     );
     Ok(command
