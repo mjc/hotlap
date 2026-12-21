@@ -76,7 +76,11 @@ summary { cursor: pointer; width: fit-content }
 </style>
 </head>
 <body>
-<main>
+<style>
+.examples {display:flex;flex-wrap:wrap;align-items:center;gap:6px 17px;font-size:13px;padding:0 0 12px;margin-bottom:12px;border-bottom:1px solid #6e879644}
+.examples a,main a{color:inherit;text-underline-offset:3px}.examples a{text-decoration:none;opacity:.8}.examples a:hover,.examples a:focus-visible,.examples a[aria-current]{opacity:1;text-decoration:underline;text-decoration-color:#45bda6;text-decoration-thickness:2px;text-underline-offset:5px}
+.explain{margin:14px 0;font:14px/1.5 system-ui,sans-serif;max-width:88ch}.explain summary{cursor:pointer;font-weight:600}.explain p{margin:6px 0}.explain a{display:inline-block;margin:3px 12px 3px 0;text-decoration:underline;text-underline-offset:3px;font-size:13px}.explain table{border-collapse:collapse;font-size:13px;width:100%;font-variant-numeric:tabular-nums}.explain td,.explain th{padding:5px 3px;text-align:right;border-bottom:1px solid #70809066}.explain td:first-child,.explain th:first-child{text-align:left}.explain code{overflow-wrap:anywhere}
+</style><main><div class="examples" role="navigation" aria-label="Hotlap examples"><a href="./" aria-current="page">Demo</a><a href="./tokio/">Tokio fairness</a><a href="./cpu/">CPU flame graph</a></div>
 <header>
   <h1><b><svg aria-hidden="true" width="25" height="20" viewBox="0 0 25 20">
     <path fill="#44baab" d="M0 14h25v5H0zM0 7h10v5H0zM12 7h7v5h-7z"/>
