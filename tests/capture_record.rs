@@ -1245,15 +1245,67 @@ fn safe_sum_rejects_retained_bytes_event_runtime_method_clock_invalid_capture_an
         })
     ));
 
-    // Distinct processes can sum RetainedBytes.
+    // Distinct processes with non-overlapping windows cannot sum RetainedBytes.
     retained_windows.series[1].process.lifetime_id = Some("proc-2".to_owned());
+    assert!(matches!(
+        retained_windows.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::NonAdditiveQuantity {
+            quantity: MeasurementQuantity::RetainedBytes,
+            ..
+        })
+    ));
+
+    // Distinct processes with overlapping windows on an incomparable clock cannot sum RetainedBytes.
+    retained_windows.series[1].window.start_ns = Some(400);
+    for clock in [
+        ClockDomain::WallUnixMs,
+        ClockDomain::Monotonic { source: None },
+        ClockDomain::DeviceTicks {
+            source: Some("cntvct".to_owned()),
+        },
+        ClockDomain::Unknown,
+    ] {
+        let mut incomparable = retained_windows.clone();
+        incomparable.series[0].clock = clock.clone();
+        incomparable.series[1].clock = clock;
+        assert!(matches!(
+            incomparable.try_sum_series(&["tid_1", "tid_2"]),
+            Err(SumRejection::NonAdditiveQuantity {
+                quantity: MeasurementQuantity::RetainedBytes,
+                ..
+            })
+        ));
+    }
+
+    // Distinct processes with incomplete window bounds cannot sum RetainedBytes.
+    let mut missing_bound = retained_windows.clone();
+    missing_bound.series[1].window.end_ns = None;
+    assert!(matches!(
+        missing_bound.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::NonAdditiveQuantity {
+            quantity: MeasurementQuantity::RetainedBytes,
+            ..
+        })
+    ));
+
+    // Distinct processes with overlapping windows on the same named monotonic clock can sum.
     assert_eq!(
         retained_windows
             .try_sum_series(&["tid_1", "tid_2"])
-            .expect("distinct processes retained sum")
+            .expect("distinct simultaneous processes retained sum")
             .total,
         750
     );
+
+    // Distinct-looking whitespace-padded duplicate lifetime IDs are NOT disjoint.
+    retained_windows.series[1].process.lifetime_id = Some(" proc-1 ".to_owned());
+    assert!(matches!(
+        retained_windows.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::NonAdditiveQuantity {
+            quantity: MeasurementQuantity::RetainedBytes,
+            ..
+        })
+    ));
 
     // Source event and runtime mismatches.
     let mut diff_event = base();
@@ -1345,6 +1397,127 @@ fn safe_sum_rejects_retained_bytes_event_runtime_method_clock_invalid_capture_an
         drop_overflow.try_sum_series(&["tid_1", "tid_2"]),
         Err(SumRejection::DroppedRecordsOverflow { .. })
     ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn empty_or_whitespace_identifiers_do_not_prove_disjointness() {
+    let mut base = disjoint_series_fixture();
+    base.series.truncate(2);
+    // Force overlapping windows so only process/execution identity could prove disjointness.
+    base.series[0].window.start_ns = Some(0);
+    base.series[0].window.end_ns = Some(1000);
+    base.series[1].window.start_ns = Some(0);
+    base.series[1].window.end_ns = Some(1000);
+    base.series[0].execution_unit = ExecutionUnit::ProcessWide;
+    base.series[1].execution_unit = ExecutionUnit::ProcessWide;
+
+    // Empty / whitespace / padded-equal process lifetime_id values.
+    for (left, right) in [
+        (Some(""), Some("proc-2")),
+        (Some("   "), Some("proc-2")),
+        (Some("proc-1"), Some("  ")),
+        (Some("proc-1"), Some(" proc-1 ")),
+    ] {
+        let mut cap = base.clone();
+        cap.series[0].process.lifetime_id = left.map(str::to_owned);
+        cap.series[1].process.lifetime_id = right.map(str::to_owned);
+        assert!(
+            matches!(
+                cap.try_sum_series(&["tid_1", "tid_2"]),
+                Err(SumRejection::OverlappingOrAmbiguousPopulation { .. })
+            ),
+            "lifetime_id pair ({left:?}, {right:?}) must not prove disjointness"
+        );
+    }
+
+    // Empty / whitespace / padded-equal AsyncTask task_id values.
+    for (left, right) in [
+        (Some(""), Some("task-2")),
+        (Some("  "), Some("task-2")),
+        (Some("task-1"), Some(" task-1 ")),
+    ] {
+        let mut cap = base.clone();
+        cap.series[0].execution_unit = ExecutionUnit::AsyncTask {
+            task_id: left.map(str::to_owned),
+            name: None,
+        };
+        cap.series[1].execution_unit = ExecutionUnit::AsyncTask {
+            task_id: right.map(str::to_owned),
+            name: None,
+        };
+        assert!(
+            matches!(
+                cap.try_sum_series(&["tid_1", "tid_2"]),
+                Err(SumRejection::OverlappingOrAmbiguousPopulation { .. })
+            ),
+            "task_id pair ({left:?}, {right:?}) must not prove disjointness"
+        );
+    }
+
+    // Empty / whitespace / padded-equal RuntimeThread identifiers and blank runtime name.
+    for ((r1, t1), (r2, t2)) in [
+        (("   ", Some("1")), ("   ", Some("2"))),
+        (("jvm", Some("")), ("jvm", Some("2"))),
+        (("jvm", Some("  ")), ("jvm", Some("2"))),
+        (("jvm", Some("t1")), ("jvm", Some(" t1 "))),
+    ] {
+        let mut cap = base.clone();
+        cap.series[0].execution_unit = ExecutionUnit::RuntimeThread {
+            runtime: r1.to_owned(),
+            thread_id: t1.map(str::to_owned),
+            name: None,
+        };
+        cap.series[1].execution_unit = ExecutionUnit::RuntimeThread {
+            runtime: r2.to_owned(),
+            thread_id: t2.map(str::to_owned),
+            name: None,
+        };
+        assert!(
+            matches!(
+                cap.try_sum_series(&["tid_1", "tid_2"]),
+                Err(SumRejection::OverlappingOrAmbiguousPopulation { .. })
+            ),
+            "runtime thread pair (({r1:?},{t1:?}), ({r2:?},{t2:?})) must not prove disjointness"
+        );
+    }
+
+    // Positive control: distinct non-empty task IDs and runtime thread IDs still prove disjointness.
+    let mut good_tasks = base.clone();
+    good_tasks.series[0].execution_unit = ExecutionUnit::AsyncTask {
+        task_id: Some("task-1".to_owned()),
+        name: None,
+    };
+    good_tasks.series[1].execution_unit = ExecutionUnit::AsyncTask {
+        task_id: Some("task-2".to_owned()),
+        name: None,
+    };
+    assert_eq!(
+        good_tasks
+            .try_sum_series(&["tid_1", "tid_2"])
+            .expect("distinct tasks")
+            .total,
+        750
+    );
+
+    let mut good_rt = base;
+    good_rt.series[0].execution_unit = ExecutionUnit::RuntimeThread {
+        runtime: "jvm".to_owned(),
+        thread_id: Some("1".to_owned()),
+        name: None,
+    };
+    good_rt.series[1].execution_unit = ExecutionUnit::RuntimeThread {
+        runtime: "jvm".to_owned(),
+        thread_id: Some("2".to_owned()),
+        name: None,
+    };
+    assert_eq!(
+        good_rt
+            .try_sum_series(&["tid_1", "tid_2"])
+            .expect("distinct runtime threads")
+            .total,
+        750
+    );
 }
 
 #[test]

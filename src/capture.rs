@@ -206,6 +206,15 @@ impl TimeWindow {
             _ => false,
         }
     }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        match (self.start_ns, self.end_ns, other.start_ns, other.end_ns) {
+            (Some(a_start), Some(a_end), Some(b_start), Some(b_end)) => {
+                a_start < b_end && b_start < a_end
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -257,11 +266,18 @@ impl ProcessLifetime {
     }
 
     fn is_disjoint_from(&self, other: &Self) -> bool {
-        match (&self.lifetime_id, &other.lifetime_id) {
+        match (
+            non_empty_trimmed(self.lifetime_id.as_deref()),
+            non_empty_trimmed(other.lifetime_id.as_deref()),
+        ) {
             (Some(left), Some(right)) => left != right,
             _ => false,
         }
     }
+}
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|trimmed| !trimmed.is_empty())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -294,26 +310,39 @@ impl ExecutionUnit {
     fn is_disjoint_from(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::OsThread { tid: Some(a), .. }, Self::OsThread { tid: Some(b), .. }) => a != b,
-            (
-                Self::AsyncTask {
-                    task_id: Some(a), ..
-                },
-                Self::AsyncTask {
-                    task_id: Some(b), ..
-                },
-            ) => a != b,
+            (Self::AsyncTask { task_id: a, .. }, Self::AsyncTask { task_id: b, .. }) => {
+                matches!(
+                    (
+                        non_empty_trimmed(a.as_deref()),
+                        non_empty_trimmed(b.as_deref()),
+                    ),
+                    (Some(left), Some(right)) if left != right
+                )
+            }
             (
                 Self::RuntimeThread {
                     runtime: r1,
-                    thread_id: Some(a),
+                    thread_id: a,
                     ..
                 },
                 Self::RuntimeThread {
                     runtime: r2,
-                    thread_id: Some(b),
+                    thread_id: b,
                     ..
                 },
-            ) => r1 == r2 && a != b,
+            ) => {
+                let r1 = r1.trim();
+                let r2 = r2.trim();
+                !r1.is_empty()
+                    && r1 == r2
+                    && matches!(
+                        (
+                            non_empty_trimmed(a.as_deref()),
+                            non_empty_trimmed(b.as_deref()),
+                        ),
+                        (Some(left), Some(right)) if left != right
+                    )
+            }
             _ => false,
         }
     }
@@ -945,14 +974,19 @@ impl CaptureRecord {
         for (idx, right) in selected.iter().enumerate().skip(1) {
             check_pair_compatible(first, right)?;
             for left in &selected[..idx] {
-                if left.quantity == MeasurementQuantity::RetainedBytes
-                    && !left.process.is_disjoint_from(&right.process)
-                {
-                    return Err(SumRejection::NonAdditiveQuantity {
-                        first_id: left.id.clone(),
-                        second_id: right.id.clone(),
-                        quantity: left.quantity,
-                    });
+                if left.quantity == MeasurementQuantity::RetainedBytes {
+                    let simultaneous_disjoint_processes =
+                        left.process.is_disjoint_from(&right.process)
+                            && left.clock.is_comparable_monotonic()
+                            && left.clock == right.clock
+                            && left.window.overlaps(&right.window);
+                    if !simultaneous_disjoint_processes {
+                        return Err(SumRejection::NonAdditiveQuantity {
+                            first_id: left.id.clone(),
+                            second_id: right.id.clone(),
+                            quantity: left.quantity,
+                        });
+                    }
                 }
                 check_pair_disjoint(left, right)?;
             }
