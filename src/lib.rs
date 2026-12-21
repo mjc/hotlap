@@ -923,6 +923,12 @@ fn collect_stitched_lane(
     }
     match try_stitch_macos_xctrace(os_layout, layout, &dst, runner) {
         Ok((stitched_folded, stats)) => {
+            if stats.truncated_tail_dropped {
+                task_result.manifest.diagnostics.push(
+                    "task stitch warning: ignored truncated trailing JSONL line (call TaskStitchRecorder::flush() on shutdown)"
+                        .to_owned(),
+                );
+            }
             task_result.manifest.diagnostics.push(format!(
                 "task stitch: intervals={} matched_samples={} stitched_ns={} total_blocked_ns={}",
                 stats.intervals_loaded,
