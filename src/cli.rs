@@ -37,7 +37,7 @@ pub enum CliCommand {
     /// Profile async worker-thread scheduling (or task-level runtime metrics when enabled).
     Async(RunArgs),
     Profile(ProfileArgs),
-    /// Report hotspots and category coverage from an Inferno flamegraph SVG.
+    /// Report hotspots and category coverage from recorded stacks, folded files, or legacy SVGs.
     Analyze(FlamegraphReportArgs),
     Plumbing {
         #[command(subcommand)]
@@ -485,7 +485,7 @@ pub struct SummarizeArgs {
 
 #[derive(Debug, Args)]
 pub struct FlamegraphReportArgs {
-    /// Select one measurement in a multi-lane SVG (for example, `tasks_busy`).
+    /// Select one measurement lane in a multi-lane recording or SVG (for example, `tasks_busy`).
     #[arg(long, global = true)]
     pub lane: Option<String>,
 
