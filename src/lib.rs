@@ -223,21 +223,22 @@ where
                 .map(|()| output.exit_code)
                 .map_err(Into::into),
             Err(error) => {
+                let stage = runtime_error_stage(stage_hint, &*error);
                 if json_output
                     && let Err(write_error) = std::io::Write::write_all(
                         &mut stream,
-                        json_error_envelope_for(
-                            &*error,
-                            runtime_error_stage(stage_hint, &*error),
-                            1,
-                        )
-                        .as_bytes(),
+                        json_error_envelope_for(&*error, stage, 1).as_bytes(),
                     )
                     && write_error.kind() != std::io::ErrorKind::BrokenPipe
                 {
                     return Err(write_error.into());
                 }
-                Err(error)
+                if output::find_error_stage(&*error).is_none() {
+                    Err(Box::new(output::StageError::with_source(stage, error))
+                        as Box<dyn std::error::Error + Send + Sync>)
+                } else {
+                    Err(error)
+                }
             }
         },
     };

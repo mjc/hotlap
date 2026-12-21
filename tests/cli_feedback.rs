@@ -282,3 +282,67 @@ fn does_not_support_overriding_classifies_as_unsupported_option_preflight() {
     assert_eq!(envelope["reason"], "unsupported_option");
     assert_eq!(envelope["stage"], "preflight");
 }
+
+#[test]
+fn format_cli_error_uses_explicit_stage_and_preserves_io_kind() {
+    let source = std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "source stacks (stacks.folded) declared in run.json are missing",
+    );
+    let error = hotlap::output::StageError::with_source(
+        hotlap::output::ErrorStage::Analyze,
+        Box::new(source),
+    );
+    let text = hotlap::output::format_cli_error(&error);
+    assert!(
+        text.starts_with("error: analyze: source stacks (stacks.folded)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("hint: check that the input path exists"),
+        "{text}"
+    );
+}
+
+#[test]
+fn analyze_missing_declared_stacks_matches_json_and_stderr_stage() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("run.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "kind": "cpu",
+            "actual_backend": "macos_xctrace",
+            "command": ["true"],
+            "started_at_unix_ms": 0,
+            "artifacts": [dir.path().join("stacks.folded")]
+        })
+        .to_string(),
+    )
+    .expect("write run.json");
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let error = hotlap::run_cli_to_writers(
+        [
+            "hotlap",
+            "analyze",
+            dir.path().to_str().expect("utf8 path"),
+            "top",
+            "--self",
+            "--json",
+        ],
+        &mut stdout,
+        &mut stderr,
+    )
+    .expect_err("missing declared stacks must fail");
+
+    let envelope: serde_json::Value = serde_json::from_slice(&stdout).expect("valid json");
+    let formatted = hotlap::output::format_cli_error(&*error);
+    assert_eq!(envelope["reason"], "missing_input");
+    assert_eq!(envelope["stage"], "analyze");
+    assert!(
+        formatted.starts_with("error: analyze: "),
+        "stdout={envelope}\nstderr={formatted}"
+    );
+}
