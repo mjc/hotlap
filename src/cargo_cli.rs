@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -99,6 +100,11 @@ impl CargoHotlapCommand {
             && args.unit_test.is_none()
             && args.unit_bench.is_none()
             && args.trailing_arguments.is_empty();
+        if let Some(path) = &args.wasm_debug
+            && !path.exists()
+        {
+            return Err(format!("--wasm-debug sidecar '{}' does not exist", path.display()).into());
+        }
         let (artifacts, command) = if attach_only {
             (Vec::new(), Vec::new())
         } else {
@@ -246,6 +252,10 @@ pub struct CargoRunArgs {
     #[arg(long)]
     pub target: Option<String>,
 
+    /// Optional `.wasm` sidecar that carries the name and debug sections.
+    #[arg(long, value_name = "PATH")]
+    pub wasm_debug: Option<PathBuf>,
+
     #[arg(long)]
     pub out: Option<PathBuf>,
 
@@ -368,6 +378,7 @@ fn leading_cargo_build_arg_len(args: &[OsString], index: usize) -> Option<usize>
             "--manifest-path",
             "--features",
             "--target",
+            "--wasm-debug",
             "--unit-test-kind",
         ],
     ) {
@@ -395,6 +406,7 @@ fn leading_cargo_build_arg_len(args: &[OsString], index: usize) -> Option<usize>
             | "--features"
             | "-F"
             | "--target"
+            | "--wasm-debug"
             | "--unit-test-kind"
     ) {
         return Some(if index + 1 < args.len() { 2 } else { 1 });
@@ -705,10 +717,46 @@ fn workload(args: &CargoRunArgs, artifacts: &[Artifact]) -> BackendResult<Vec<St
         );
     }
 
+    if let Some(command) = wasm_command(args, binary_path.as_str(), &trailing_arguments)? {
+        return Ok(command);
+    }
     let mut command = Vec::with_capacity(1 + trailing_arguments.len());
     command.push(binary_path.to_string());
     command.extend(trailing_arguments);
     Ok(command)
+}
+
+fn wasm_command(
+    args: &CargoRunArgs,
+    binary_path: &str,
+    trailing_arguments: &[String],
+) -> BackendResult<Option<Vec<String>>> {
+    let crate_root = find_crate_root(args.manifest_path.as_deref()).ok();
+    let cargo_config = crate_root
+        .as_deref()
+        .map(load_cargo_config)
+        .unwrap_or_default();
+    let Some(triple) = wasm_target_triple(args.target.as_deref(), cargo_config.build_target())
+    else {
+        return Ok(None);
+    };
+    let runner = resolve_wasm_runner(
+        &triple,
+        |key| std::env::var(key).ok(),
+        cargo_config.runner(&triple),
+        find_executable_in_path,
+    )?;
+    eprintln!(
+        "note: profiling WASM target {triple} with runner `{}` ({})",
+        runner.tokens.join(" "),
+        runner.source.label()
+    );
+    inspect_wasm_sections(args, binary_path);
+    Ok(Some(wasm_workload(
+        &runner.tokens,
+        binary_path,
+        trailing_arguments,
+    )))
 }
 
 /// Finds the crate root used for cargo target discovery.
@@ -766,6 +814,550 @@ fn format_debuginfo_warning(profile: &str) -> String {
     format!(
         "\nWARNING: profiling without debuginfo. Enable symbol information by adding the following lines to Cargo.toml:\n\n[profile.{profile}]\ndebug = true\n\nOr set this environment variable:\n\nCARGO_PROFILE_{env_profile}_DEBUG=true\n\n"
     )
+}
+
+/// Returns whether a Cargo target triple builds a WebAssembly module.
+#[must_use]
+pub fn is_wasm_target(triple: &str) -> bool {
+    triple.starts_with("wasm32-") || triple.starts_with("wasm64-")
+}
+
+/// Returns whether a WebAssembly target uses a WASI system interface.
+#[must_use]
+pub fn is_wasi_target(triple: &str) -> bool {
+    is_wasm_target(triple) && triple.split('-').any(|part| part.starts_with("wasi"))
+}
+
+/// Resolves the effective WebAssembly target, preferring an explicit CLI
+/// `--target` over `[build] target` from Cargo configuration.
+#[must_use]
+pub fn wasm_target_triple(cli_target: Option<&str>, config_target: Option<&str>) -> Option<String> {
+    let target = cli_target.or(config_target)?;
+    is_wasm_target(target).then(|| target.to_string())
+}
+
+/// Relevant `[build]` and `[target.<triple>]` settings from Cargo configuration.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct CargoConfig {
+    build_target: Option<String>,
+    runners: BTreeMap<String, String>,
+}
+
+impl CargoConfig {
+    /// The `[build] target` triple, when configured.
+    #[must_use]
+    pub fn build_target(&self) -> Option<&str> {
+        self.build_target.as_deref()
+    }
+
+    /// The `[target.<triple>] runner` command, when configured.
+    #[must_use]
+    pub fn runner(&self, triple: &str) -> Option<&str> {
+        self.runners.get(triple).map(String::as_str)
+    }
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+enum ConfigSection {
+    Root,
+    Build,
+    Target(String),
+    Other,
+}
+
+/// Reads the nearest `.cargo/config.toml` or `.cargo/config` files from a
+/// crate root upward, merging them the way Cargo does (nearest wins).
+#[must_use]
+pub fn load_cargo_config(crate_root: &Path) -> CargoConfig {
+    let mut merged = CargoConfig::default();
+    let ancestors: Vec<_> = crate_root.ancestors().collect();
+    for directory in ancestors.into_iter().rev() {
+        let cargo_dir = directory.join(".cargo");
+        for name in ["config.toml", "config"] {
+            let path = cargo_dir.join(name);
+            let Ok(contents) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let config = parse_cargo_config(&contents);
+            if config.build_target.is_some() {
+                merged.build_target = config.build_target;
+            }
+            merged.runners.extend(config.runners);
+            break;
+        }
+    }
+    merged
+}
+
+/// Parses the Cargo configuration keys that affect WebAssembly target and
+/// runner selection. Unrelated keys are ignored.
+#[must_use]
+pub fn parse_cargo_config(contents: &str) -> CargoConfig {
+    let mut config = CargoConfig::default();
+    let mut section = ConfigSection::Root;
+    for raw_line in contents.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line
+            .strip_prefix('[')
+            .and_then(|line| line.strip_suffix(']'))
+        {
+            section = parse_config_section(header.trim());
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match &section {
+            ConfigSection::Build if key.trim() == "target" => {
+                config.build_target = parse_toml_strings(value);
+            }
+            ConfigSection::Target(triple) if key.trim() == "runner" => {
+                if let Some(runner) = parse_toml_strings(value) {
+                    config.runners.insert(triple.clone(), runner);
+                }
+            }
+            _ => {}
+        }
+    }
+    config
+}
+
+fn parse_config_section(header: &str) -> ConfigSection {
+    if header == "build" {
+        return ConfigSection::Build;
+    }
+    let Some(triple) = header.strip_prefix("target.") else {
+        return ConfigSection::Other;
+    };
+    let triple = triple.trim();
+    let triple = triple
+        .strip_prefix('"')
+        .and_then(|triple| triple.strip_suffix('"'))
+        .or_else(|| {
+            triple
+                .strip_prefix('\'')
+                .and_then(|triple| triple.strip_suffix('\''))
+        })
+        .unwrap_or(triple);
+    if triple.starts_with("cfg(") {
+        return ConfigSection::Other;
+    }
+    ConfigSection::Target(triple.to_string())
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, character) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') if character == '\\' => escaped = true,
+            Some(active) if character == active => quote = None,
+            None if character == '"' || character == '\'' => quote = Some(character),
+            None if character == '#' => return &line[..index],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_toml_strings(value: &str) -> Option<String> {
+    let mut rest = value.trim();
+    let array = rest.starts_with('[');
+    if array {
+        rest = rest[1..].trim_start();
+    }
+    let mut parts = Vec::new();
+    loop {
+        if rest.is_empty() {
+            break;
+        }
+        if array && rest.starts_with(']') {
+            rest = rest[1..].trim_start();
+            break;
+        }
+        let (part, remainder) = parse_toml_string(rest)?;
+        parts.push(part);
+        rest = remainder.trim_start();
+        if let Some(next) = rest.strip_prefix(',') {
+            rest = next.trim_start();
+        } else if !array {
+            break;
+        }
+    }
+    if !rest.trim().is_empty() || parts.is_empty() {
+        return None;
+    }
+    Some(parts.join(" "))
+}
+
+fn parse_toml_string(value: &str) -> Option<(String, &str)> {
+    let value = value.trim_start();
+    let quote = value.chars().next()?;
+    match quote {
+        '\'' => {
+            let end = value[1..].find('\'')?;
+            Some((value[1..=end].to_string(), &value[end + 2..]))
+        }
+        '"' => {
+            let mut result = String::new();
+            let mut escaped = false;
+            for (index, character) in value[1..].char_indices() {
+                if escaped {
+                    result.push(match character {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        other => other,
+                    });
+                    escaped = false;
+                } else if character == '\\' {
+                    escaped = true;
+                } else if character == '"' {
+                    return Some((result, &value[index + 2..]));
+                } else {
+                    result.push(character);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The Cargo environment variable that overrides the runner for a target.
+#[must_use]
+pub fn wasm_runner_env_key(triple: &str) -> String {
+    let triple: String = triple
+        .chars()
+        .map(|character| match character {
+            '-' | '.' => '_',
+            other => other,
+        })
+        .collect();
+    format!("CARGO_TARGET_{}_RUNNER", triple.to_ascii_uppercase())
+}
+
+/// Where a WebAssembly runner command came from.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum WasmRunnerSource {
+    Environment,
+    CargoConfig,
+    AutoDetected,
+}
+
+impl WasmRunnerSource {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Environment => "from the Cargo target runner environment variable",
+            Self::CargoConfig => "from .cargo/config.toml",
+            Self::AutoDetected => "auto-detected on PATH",
+        }
+    }
+}
+
+/// A runner command used to execute a WebAssembly module.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct WasmRunner {
+    pub tokens: Vec<String>,
+    pub source: WasmRunnerSource,
+}
+
+/// Resolves how to execute a WebAssembly artifact.
+///
+/// Precedence is the Cargo target runner environment variable, then the
+/// `[target.<triple>] runner` Cargo configuration value, then an installed WASI
+/// runtime (`wasmtime`, then `wasmer`) for WASI targets.
+///
+/// # Errors
+///
+/// Returns an actionable message when no runner is configured, including for
+/// `wasm32-unknown-unknown` and WASI targets that need a runtime.
+pub fn resolve_wasm_runner<Env, Find>(
+    triple: &str,
+    env_lookup: Env,
+    config_runner: Option<&str>,
+    find_in_path: Find,
+) -> Result<WasmRunner, String>
+where
+    Env: Fn(&str) -> Option<String>,
+    Find: Fn(&str) -> Option<PathBuf>,
+{
+    let env_key = wasm_runner_env_key(triple);
+    if let Some(value) = env_lookup(&env_key).filter(|value| !value.trim().is_empty()) {
+        return Ok(WasmRunner {
+            tokens: split_runner_command(&value),
+            source: WasmRunnerSource::Environment,
+        });
+    }
+    if let Some(value) = config_runner.filter(|value| !value.trim().is_empty()) {
+        return Ok(WasmRunner {
+            tokens: split_runner_command(value),
+            source: WasmRunnerSource::CargoConfig,
+        });
+    }
+    if is_wasi_target(triple) {
+        for runtime in ["wasmtime", "wasmer"] {
+            if find_in_path(runtime).is_some() {
+                return Ok(WasmRunner {
+                    tokens: vec![runtime.to_string()],
+                    source: WasmRunnerSource::AutoDetected,
+                });
+            }
+        }
+        return Err(missing_wasi_runner_message(triple, &env_key));
+    }
+    if triple.contains("unknown-unknown") {
+        return Err(unknown_unknown_runner_message(triple, &env_key));
+    }
+    Err(missing_runner_message(triple, &env_key))
+}
+
+fn missing_wasi_runner_message(triple: &str, env_key: &str) -> String {
+    format!(
+        "no WASI runtime configured for target `{triple}`: checked {env_key}, `[target.{triple}] runner` in .cargo/config.toml, and `wasmtime`/`wasmer` on PATH. Install wasmtime or wasmer, or set {env_key}=wasmtime."
+    )
+}
+
+fn unknown_unknown_runner_message(triple: &str, env_key: &str) -> String {
+    format!(
+        "no runner configured for target `{triple}`: set {env_key} (or `[target.{triple}] runner` in .cargo/config.toml) to a browser or Node runner such as `wasm-bindgen-test-runner`, `wasm-server-runner`, or `node`. You can also import a saved `.cpuprofile` or attach to the browser through CDP instead of executing the module."
+    )
+}
+
+fn missing_runner_message(triple: &str, env_key: &str) -> String {
+    format!(
+        "no runner configured for target `{triple}`: checked {env_key} and `[target.{triple}] runner` in .cargo/config.toml. Configure a runner that can execute WebAssembly."
+    )
+}
+
+/// Splits a runner command string into tokens, honoring single and double
+/// quotes and backslash escapes inside double quotes.
+#[must_use]
+pub fn split_runner_command(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    for character in command.chars() {
+        if escaped {
+            current.push(character);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(active) if character == active => quote = None,
+            _ if character == '\\' && quote != Some('\'') => escaped = true,
+            None if character == '"' || character == '\'' => quote = Some(character),
+            None if character.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(character),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Builds the workload command for a WebAssembly artifact by prefixing the
+/// runner, adding `run` for `wasmtime` when absent, and forwarding user
+/// arguments.
+#[must_use]
+pub fn wasm_workload(
+    runner: &[String],
+    wasm_path: &str,
+    trailing_arguments: &[String],
+) -> Vec<String> {
+    let mut command = runner.to_vec();
+    if command.is_empty() {
+        command.push("wasmtime".to_string());
+    }
+    if is_wasmtime_runner(&command) && !command.iter().skip(1).any(|token| token == "run") {
+        command.insert(1, "run".to_string());
+    }
+    if !command.iter().any(|token| token == wasm_path) {
+        command.push(wasm_path.to_string());
+    }
+    command.extend(trailing_arguments.iter().cloned());
+    command
+}
+
+fn is_wasmtime_runner(tokens: &[String]) -> bool {
+    tokens.first().is_some_and(|program| {
+        Path::new(program)
+            .file_name()
+            .is_some_and(|name| name == "wasmtime")
+    })
+}
+
+fn find_executable_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for directory in std::env::split_paths(&path) {
+        let candidate = directory.join(name);
+        if is_executable(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Custom sections found in a WebAssembly module.
+#[derive(Debug, Clone, Default, Eq, PartialEq)]
+pub struct WasmSections {
+    pub has_name: bool,
+    pub debug_sections: Vec<String>,
+}
+
+/// Scans a WebAssembly module for its `name` and `.debug_*` custom sections
+/// with a bounds-checked byte reader.
+///
+/// # Errors
+///
+/// Returns an error when the bytes are not a WebAssembly module, a section is
+/// truncated, or a section name is not valid UTF-8.
+pub fn scan_wasm_sections(bytes: &[u8]) -> Result<WasmSections, String> {
+    if bytes.len() < 8 {
+        return Err("not a WebAssembly module: shorter than the 8-byte header".to_string());
+    }
+    if &bytes[..4] != b"\0asm" {
+        return Err("not a WebAssembly module: missing \\0asm magic".to_string());
+    }
+    let mut offset = 8;
+    let mut sections = WasmSections::default();
+    while offset < bytes.len() {
+        let id = bytes[offset];
+        offset += 1;
+        let size = usize::try_from(read_uleb128(bytes, &mut offset)?)
+            .map_err(|_| "WebAssembly section size does not fit in usize".to_string())?;
+        let end = offset
+            .checked_add(size)
+            .filter(|end| *end <= bytes.len())
+            .ok_or_else(|| "truncated WebAssembly section".to_string())?;
+        if id == 0 {
+            let mut cursor = offset;
+            let name_len = usize::try_from(read_uleb128(bytes, &mut cursor)?)
+                .map_err(|_| "WebAssembly section name length does not fit in usize".to_string())?;
+            let name_end = cursor
+                .checked_add(name_len)
+                .filter(|name_end| *name_end <= end)
+                .ok_or_else(|| "truncated WebAssembly custom section name".to_string())?;
+            let name = std::str::from_utf8(&bytes[cursor..name_end])
+                .map_err(|error| format!("invalid WebAssembly custom section name: {error}"))?;
+            if name == "name" {
+                sections.has_name = true;
+            } else if name.starts_with(".debug_") {
+                sections.debug_sections.push(name.to_string());
+            }
+        }
+        offset = end;
+    }
+    Ok(sections)
+}
+
+fn read_uleb128(bytes: &[u8], offset: &mut usize) -> Result<u32, String> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let byte = *bytes
+            .get(*offset)
+            .ok_or_else(|| "truncated WebAssembly LEB128 value".to_string())?;
+        *offset += 1;
+        if shift >= 64 {
+            return Err("WebAssembly LEB128 value overflows".to_string());
+        }
+        result |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return u32::try_from(result)
+                .map_err(|_| "WebAssembly LEB128 value overflows u32".to_string());
+        }
+        shift += 7;
+    }
+}
+
+/// Formats warnings for missing name or debug sections. Development builds are
+/// exempt because they are not expected to be stripped or optimized.
+#[must_use]
+pub fn wasm_section_warnings(sections: &WasmSections, dev: bool) -> Vec<String> {
+    if dev {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    if !sections.has_name {
+        warnings.push(
+            "WARNING: the built WASM module has no `name` custom section, so function names will be missing. Rebuild with debug information or avoid stripping with `wasm-opt --strip-debug`.".to_string(),
+        );
+    }
+    if sections.debug_sections.is_empty() {
+        warnings.push(
+            "WARNING: the built WASM module has no `.debug_*` custom sections, so source locations will be missing. Rebuild with `[profile.release] debug = true` or avoid stripping with `wasm-opt --strip-debug`.".to_string(),
+        );
+    }
+    warnings
+}
+
+fn inspect_wasm_sections(args: &CargoRunArgs, wasm_path: &str) {
+    let path = args
+        .wasm_debug
+        .as_deref()
+        .unwrap_or_else(|| Path::new(wasm_path));
+    if let Some(sidecar) = &args.wasm_debug {
+        eprintln!(
+            "note: reading WASM name/debug sections from sidecar {}",
+            sidecar.display()
+        );
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!(
+                "note: could not read WASM artifact '{}': {error}",
+                path.display()
+            );
+            return;
+        }
+    };
+    let sections = match scan_wasm_sections(&bytes) {
+        Ok(sections) => sections,
+        Err(error) => {
+            eprintln!(
+                "note: could not inspect WASM artifact '{}': {error}",
+                path.display()
+            );
+            return;
+        }
+    };
+    for warning in wasm_section_warnings(&sections, args.dev) {
+        eprintln!("{warning}");
+    }
 }
 
 fn find_unique_target(
