@@ -141,6 +141,7 @@ fn analyze_cpu_folded_stacks_directly_skips_svg_and_pruning() {
         path: "cpu.folded".to_owned(),
         lane: None,
         scope: None,
+        quantity: "cpu_time".to_owned(),
         unit: "samples".to_owned(),
         count_basis: "samples".to_owned(),
         event_kind: "cpu".to_owned(),

@@ -27,6 +27,7 @@ app;work 15
         path: "sample.folded".to_owned(),
         lane: None,
         scope: None,
+        quantity: "cpu_time".to_owned(),
         unit: "cycles".to_owned(),
         count_basis: "weight".to_owned(),
         event_kind: "cycles".to_owned(),
@@ -37,9 +38,10 @@ app;work 15
     assert_eq!(a, b);
     assert_eq!(a.schema_version, PROFILE_REPORT_SCHEMA_VERSION);
     assert_eq!(a.total_samples, 100);
-    assert_eq!(a.recursion.recursive_entries, 1);
-    assert_eq!(a.recursion.recursive_symbols, 1);
-    assert_eq!(a.recursion.max_depth, Some(4));
+    let recursion = a.recursion.as_ref().unwrap();
+    assert_eq!(recursion.recursive_entries, 1);
+    assert_eq!(recursion.recursive_symbols, 1);
+    assert_eq!(recursion.max_depth, 4);
 
     let work_inclusive = a.inclusive.iter().find(|e| e.name == "work").unwrap();
     assert_eq!(work_inclusive.samples, 80);
@@ -244,7 +246,7 @@ fn run_dir_metadata_sets_explicit_units_and_capabilities_across_backends() {
     assert_eq!(perf.source.count_basis, "period_weight");
     assert_eq!(perf.source.event_kind, "default");
     assert!(perf.capabilities.has_loss_metadata);
-    assert!(!perf.capabilities.has_symbols);
+    assert_eq!(perf.capabilities.has_symbols, Some(false));
 
     // Dual async directory: requires `--lane`, exposes explicit scopes and rejects incompatible diffs.
     let dual_dir = tempfile::tempdir().unwrap();
@@ -381,6 +383,7 @@ fn busy_source(json: &Value) -> AnalysisSource {
         path: json["source"]["path"].as_str().unwrap().to_owned(),
         lane: json["source"]["lane"].as_str().map(str::to_owned),
         scope: json["source"]["scope"].as_str().map(str::to_owned),
+        quantity: json["source"]["quantity"].as_str().unwrap().to_owned(),
         unit: json["source"]["unit"].as_str().unwrap().to_owned(),
         count_basis: json["source"]["count_basis"].as_str().unwrap().to_owned(),
         event_kind: json["source"]["event_kind"].as_str().unwrap().to_owned(),
@@ -431,4 +434,355 @@ fn write_svg(path: &Path, stacks: &[&str]) {
     options.min_width = 0.0;
     inferno::flamegraph::from_lines(&mut options, stacks.iter().copied(), &mut svg).unwrap();
     std::fs::write(path, svg).unwrap();
+}
+
+#[test]
+fn empty_frame_segments_are_rejected_with_line_number() {
+    for bad in ["app; 12\n", "app;;worker 8\n", ";worker 4\n", "; 10\n"] {
+        let err = analyze_folded_stacks(
+            bad,
+            AnalysisSource::standalone_folded(Path::new("empty_frame.folded")),
+            AnalysisCapabilities::standalone_folded(),
+        )
+        .expect_err(&format!("should reject {bad:?}"));
+        assert!(err.to_string().contains("line 1"), "{err}");
+        assert!(err.to_string().contains("empty frame"), "{err}");
+    }
+}
+
+#[test]
+fn diff_rejects_same_unit_incompatible_quantities_and_scopes() {
+    let cpu_perf = tempfile::tempdir().unwrap();
+    std::fs::write(cpu_perf.path().join("stacks.folded"), "main;work 100\n").unwrap();
+    std::fs::write(
+        cpu_perf.path().join("run.json"),
+        serde_json::json!({
+            "actual_backend": "linux_perf",
+            "profile_kind": "cpu",
+            "measurement": { "event": "cpu-clock" },
+            "artifacts": ["stacks.folded"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let cpu_xctrace = tempfile::tempdir().unwrap();
+    std::fs::write(cpu_xctrace.path().join("stacks.folded"), "main;work 100\n").unwrap();
+    std::fs::write(
+        cpu_xctrace.path().join("run.json"),
+        serde_json::json!({
+            "actual_backend": "macos_xctrace",
+            "profile_kind": "cpu",
+            "measurement": { "weight_unit": "nanoseconds" },
+            "artifacts": ["stacks.folded"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        cpu_xctrace.path().join("summary.json"),
+        serde_json::json!({ "profile": { "weight_unit": "nanoseconds" } }).to_string(),
+    )
+    .unwrap();
+
+    let offcpu = tempfile::tempdir().unwrap();
+    std::fs::write(offcpu.path().join("stacks.folded"), "main;work 100\n").unwrap();
+    std::fs::write(
+        offcpu.path().join("run.json"),
+        serde_json::json!({
+            "actual_backend": "offcpu",
+            "profile_kind": "offcpu",
+            "artifacts": ["stacks.folded"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        offcpu.path().join("summary.json"),
+        serde_json::json!({
+            "weight_unit": "nanoseconds",
+            "scope": "workload_process_and_threads"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Compatible cross-backend CPU time in nanoseconds succeeds.
+    hotlap::run_cli([
+        "hotlap",
+        "analyze",
+        cpu_perf.path().to_str().unwrap(),
+        "diff",
+        cpu_xctrace.path().to_str().unwrap(),
+    ])
+    .unwrap();
+
+    // Incompatible CPU time vs off-CPU time in nanoseconds fails.
+    let err = hotlap::run_cli([
+        "hotlap",
+        "analyze",
+        cpu_perf.path().to_str().unwrap(),
+        "diff",
+        offcpu.path().to_str().unwrap(),
+    ])
+    .expect_err("cpu-clock vs offcpu must fail even when both use nanoseconds");
+    assert!(err.to_string().contains("incompatible quantities"), "{err}");
+}
+
+#[test]
+fn malformed_manifest_and_non_file_sources_never_fall_back_to_svg() {
+    let dir = tempfile::tempdir().unwrap();
+    write_svg(&dir.path().join("flamegraph.svg"), &["app;work 100"]);
+
+    // Non-array artifacts declaration.
+    std::fs::write(
+        dir.path().join("run.json"),
+        r#"{"actual_backend":"linux_perf","artifacts":"stacks.folded"}"#,
+    )
+    .unwrap();
+    assert!(analyze_input(dir.path(), None).is_err());
+
+    // Non-string entry in artifacts array.
+    std::fs::write(
+        dir.path().join("run.json"),
+        r#"{"actual_backend":"linux_perf","artifacts":[{"path":"stacks.folded"}]}"#,
+    )
+    .unwrap();
+    assert!(analyze_input(dir.path(), None).is_err());
+
+    // Unrecognized folded filename declared in artifacts.
+    std::fs::write(
+        dir.path().join("run.json"),
+        r#"{"actual_backend":"linux_perf","artifacts":["custom.folded"]}"#,
+    )
+    .unwrap();
+    assert!(analyze_input(dir.path(), None).is_err());
+
+    // Missing declared sibling with --lane must not fall back to SVG.
+    std::fs::write(
+        dir.path().join("run.json"),
+        r#"{"actual_backend":"tokio_console","artifacts":["stacks.tasks.busy.folded","flamegraph.svg"]}"#,
+    )
+    .unwrap();
+    assert!(analyze_input(dir.path(), Some("tasks_scheduled")).is_err());
+
+    // Directory named stacks.folded without run.json must not fall back to SVG.
+    std::fs::remove_file(dir.path().join("run.json")).unwrap();
+    std::fs::create_dir(dir.path().join("stacks.folded")).unwrap();
+    assert!(analyze_input(dir.path(), None).is_err());
+    std::fs::remove_dir(dir.path().join("stacks.folded")).unwrap();
+
+    // Dangling symlink named stacks.folded must not fall back to SVG.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            dir.path().join("does-not-exist.folded"),
+            dir.path().join("stacks.folded"),
+        )
+        .unwrap();
+        assert!(analyze_input(dir.path(), None).is_err());
+    }
+}
+
+#[test]
+fn task_and_native_frame_normalization_matches_unpruned_svg() {
+    use hotlap::flamegraph::{
+        BuiltinFlamegraphRenderer, MultiLaneFlamegraphRequest, render::FlamegraphLane,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let folded_tasks = "fetch%3Ba 42;load%25done 100\n";
+    std::fs::write(dir.path().join("stacks.tasks.busy.folded"), folded_tasks).unwrap();
+    BuiltinFlamegraphRenderer
+        .render_lanes(&MultiLaneFlamegraphRequest {
+            title: "tasks".into(),
+            subtitle: None,
+            lanes: vec![FlamegraphLane {
+                id: "tasks_busy".into(),
+                title: "tasks_busy".into(),
+                scope: "tasks_busy".into(),
+                unit: "nanoseconds".into(),
+                count_name: "ns".into(),
+                folded_stacks: folded_tasks.to_owned(),
+            }],
+            output: dir.path().join("flamegraph.svg"),
+        })
+        .unwrap();
+
+    let from_folded = analyze_input(dir.path(), Some("tasks_busy")).unwrap();
+    let from_svg = analyze_input(&dir.path().join("flamegraph.svg"), Some("tasks_busy")).unwrap();
+    assert_eq!(from_folded.inclusive, from_svg.inclusive);
+    assert!(
+        from_folded
+            .inclusive
+            .iter()
+            .any(|e| e.name == "fetch;a 42" && e.samples == 100)
+    );
+    assert!(
+        from_folded
+            .self_samples
+            .iter()
+            .any(|e| e.name == "load%done" && e.samples == 100)
+    );
+
+    let native_dir = tempfile::tempdir().unwrap();
+    let native_folded = "outer;inner_[i];__x64_sys_read_[k] 75\n";
+    std::fs::write(native_dir.path().join("stacks.folded"), native_folded).unwrap();
+    let native = analyze_input(native_dir.path(), None).unwrap();
+    assert!(native.inclusive.iter().any(|e| e.name == "inner"));
+    assert_eq!(native.syscalls.len(), 1);
+    assert_eq!(native.syscalls[0].name, "read");
+    assert_eq!(native.syscalls[0].samples, 75);
+}
+
+#[test]
+fn missing_xctrace_summary_reports_unknown_unit_and_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("stacks.folded"), "main;work 42\n").unwrap();
+    std::fs::write(
+        dir.path().join("run.json"),
+        serde_json::json!({
+            "actual_backend": "macos_xctrace",
+            "profile_kind": "cpu",
+            "measurement": { "weight_unit": "nanoseconds" },
+            "artifacts": ["stacks.folded"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let report = analyze_input(dir.path(), None).unwrap();
+    assert_eq!(report.source.unit, "unknown");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("xctrace summary.json is missing")),
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn capability_flags_validate_loss_counters_and_dual_os_manifest() {
+    // Malformed Linux perf loss counters do not enable has_loss_metadata.
+    let perf_dir = tempfile::tempdir().unwrap();
+    std::fs::write(perf_dir.path().join("stacks.folded"), "main;work 10\n").unwrap();
+    std::fs::write(
+        perf_dir.path().join("run.json"),
+        r#"{"actual_backend":"linux_perf","profile_kind":"cpu","measurement":{"event":"cycles"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        perf_dir.path().join("summary.json"),
+        r#"{"profile":{"lost_records":null,"lost_samples":"0","dropped_samples":0}}"#,
+    )
+    .unwrap();
+    let perf = analyze_input(perf_dir.path(), None).unwrap();
+    assert!(!perf.capabilities.has_loss_metadata);
+    assert_eq!(perf.capabilities.has_symbols, None);
+
+    // Tokio task lane recognizes dropped_events: 0; stitched enables has_sched_waits.
+    let dual_dir = tempfile::tempdir().unwrap();
+    write_dual_async_fixture(dual_dir.path());
+    std::fs::write(
+        dual_dir.path().join("summary.json"),
+        r#"{"dropped_events":0}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dual_dir.path().join("os_threads/run.json"),
+        serde_json::json!({
+            "actual_backend": "macos_xctrace",
+            "profile_kind": "async",
+            "measurement": { "weight_unit": "nanoseconds" },
+            "requested_controls": { "symbols": false },
+            "artifacts": ["stacks.folded"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dual_dir.path().join("stacks.stitched.folded"),
+        "worker;[task] a;poll 25\n",
+    )
+    .unwrap();
+
+    let busy = analyze_input(dual_dir.path(), Some("tasks_busy")).unwrap();
+    assert!(busy.capabilities.has_loss_metadata);
+    let stitched = analyze_input(dual_dir.path(), Some("stitched_os_threads")).unwrap();
+    assert!(stitched.capabilities.has_sched_waits);
+    let os_threads = analyze_input(dual_dir.path(), Some("os_threads")).unwrap();
+    assert_eq!(os_threads.capabilities.has_symbols, Some(false));
+    assert!(os_threads.capabilities.has_sched_waits);
+}
+
+#[test]
+fn exact_u64_ranking_beats_f64_rounding_above_2_pow_53() {
+    let dir = tempfile::tempdir().unwrap();
+    let folded_path = dir.path().join("big_rank.folded");
+    std::fs::write(&folded_path, "a 9007199254740992\nz 9007199254740993\n").unwrap();
+
+    let full = hotlap::run_cli([
+        "hotlap",
+        "analyze",
+        folded_path.to_str().unwrap(),
+        "--limit",
+        "1",
+        "--json",
+    ])
+    .unwrap();
+    let full_json: Value = serde_json::from_str(&full.stdout).unwrap();
+    assert_eq!(full_json["self_samples"][0]["name"], "z");
+    assert_eq!(full_json["inclusive"][0]["name"], "z");
+
+    let top = hotlap::run_cli([
+        "hotlap",
+        "analyze",
+        folded_path.to_str().unwrap(),
+        "top",
+        "--limit",
+        "1",
+        "--json",
+    ])
+    .unwrap();
+    let top_json: Value = serde_json::from_str(&top.stdout).unwrap();
+    assert_eq!(top_json[0]["name"], "z");
+}
+
+#[test]
+fn text_output_sanitizes_control_and_bidi_chars_and_shows_raw_depth() {
+    let raw_name = "bad\x1b[31m\u{202e}x";
+    let folded = format!("app;{raw_name};{raw_name} 100\n");
+    let mut source = AnalysisSource::standalone_folded(Path::new("rec\nline.folded"));
+    source.event_kind = "cpu\rinjected".to_owned();
+    let analysis =
+        analyze_folded_stacks(&folded, source, AnalysisCapabilities::standalone_folded()).unwrap();
+    let json: Value =
+        serde_json::from_str(&render_analysis_report(&analysis, true).unwrap()).unwrap();
+    assert_eq!(json["self_samples"][0]["name"], raw_name);
+    assert_eq!(json["source"]["path"], "rec\nline.folded");
+    let text = render_analysis_report(&analysis, false).unwrap();
+    assert!(!text.contains('\x1b'), "{text:?}");
+    assert!(!text.contains('\u{202e}'), "{text:?}");
+    assert!(!text.contains('\r'), "{text:?}");
+    assert!(text.contains("rec line.folded"), "{text:?}");
+    assert!(text.contains("event=cpu injected"), "{text:?}");
+    assert!(text.contains("Raw-depth inclusive coverage"), "{text}");
+    assert!(text.contains("200.00%"), "{text}");
+    assert!(text.contains("Capabilities: symbols=unknown"), "{text}");
+
+    // Legacy SVG leaves recursion unset and avoids claiming folded stacks were absent.
+    let dir = tempfile::tempdir().unwrap();
+    let svg_path = dir.path().join("legacy.svg");
+    write_svg(&svg_path, &["app;work;work 100"]);
+    let svg_report = analyze_input(&svg_path, None).unwrap();
+    assert!(svg_report.recursion.is_none());
+    assert!(
+        svg_report
+            .warnings
+            .iter()
+            .all(|w| !w.contains("were unavailable")),
+        "{:?}",
+        svg_report.warnings
+    );
 }

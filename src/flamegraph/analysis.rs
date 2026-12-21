@@ -158,8 +158,26 @@ pub fn categorize_profile(
     limit: usize,
     min_percent: f64,
 ) {
+    profile.categories = build_categories(
+        &profile.self_samples,
+        &profile.inclusive,
+        profile.total_samples,
+        rules,
+        limit,
+        min_percent,
+    );
+}
+
+pub(crate) fn build_categories(
+    self_samples: &[FlamegraphEntry],
+    inclusive: &[FlamegraphEntry],
+    total_samples: u64,
+    rules: &[CategoryRule],
+    limit: usize,
+    min_percent: f64,
+) -> Vec<FlamegraphCategory> {
     let mut categories = BTreeMap::<&str, FlamegraphCategory>::new();
-    for entry in &profile.self_samples {
+    for entry in self_samples {
         let name = category_name(&entry.name, rules);
         let category = categories
             .entry(name)
@@ -171,7 +189,7 @@ pub fn categorize_profile(
             });
         category.samples += entry.samples;
     }
-    for entry in &profile.inclusive {
+    for entry in inclusive {
         if entry.percent >= min_percent
             && let Some(category) = categories.get_mut(category_name(&entry.name, rules))
             && category.inclusive_functions.len() < limit
@@ -179,19 +197,20 @@ pub fn categorize_profile(
             category.inclusive_functions.push(entry.clone());
         }
     }
-    profile.categories = categories
+    let mut result = categories
         .into_values()
         .map(|mut category| {
-            category.percent = percentage(category.samples, profile.total_samples);
+            category.percent = percentage(category.samples, total_samples);
             category
         })
-        .collect();
-    profile.categories.sort_by(|left, right| {
+        .collect::<Vec<_>>();
+    result.sort_by(|left, right| {
         right
             .samples
             .cmp(&left.samples)
             .then_with(|| left.name.cmp(&right.name))
     });
+    result
 }
 
 pub(crate) fn category_name<'a>(name: &str, rules: &'a [CategoryRule]) -> &'a str {
@@ -220,8 +239,8 @@ pub fn top_entries(
         .collect::<Vec<_>>();
     top.sort_by(|left, right| {
         right
-            .percent
-            .total_cmp(&left.percent)
+            .samples
+            .cmp(&left.samples)
             .then_with(|| left.name.cmp(&right.name))
     });
     top.truncate(limit);
@@ -655,6 +674,7 @@ fn deepest_samples(frames: &[Frame], total: u64, inverted: bool) -> BTreeMap<&st
 }
 
 pub(crate) fn syscall_name(name: &str) -> Option<&str> {
+    let name = crate::folded::deannotate(name);
     if let Some(stripped) = ["__x64_sys_", "__x86_sys_", "__ia32_sys_", "__arm64_sys_"]
         .iter()
         .find_map(|prefix| name.strip_prefix(prefix))

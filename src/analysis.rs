@@ -1,17 +1,19 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashSet;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::artifacts::{self, ArtifactLayout};
 use crate::flamegraph::analysis::{
     CategoryRule, FlamegraphCategory, FlamegraphDelta, FlamegraphEntry, FlamegraphProfile,
-    ParsedSvgLane, category_name, count_as_f64, count_entries, parse_report_lane_with_metadata,
-    percentage, syscall_name, top_entries,
+    ParsedSvgLane, build_categories, count_as_f64, count_entries, parse_report_lane_with_metadata,
+    syscall_name, top_entries,
 };
+use crate::folded::{deannotate, printable_field, task_frame_text};
 
 pub const PROFILE_REPORT_SCHEMA_VERSION: u32 = 1;
 pub const UNKNOWN_VALUE: &str = "unknown";
@@ -40,6 +42,46 @@ impl AnalysisSourceKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FrameNormalization {
+    Standalone,
+    NativeLane,
+    TaskLane,
+    StitchedLane,
+}
+
+impl FrameNormalization {
+    fn from_source(source: &AnalysisSource) -> Self {
+        match source.lane.as_deref() {
+            Some("tasks_busy" | "tasks_scheduled") => Self::TaskLane,
+            Some("stitched_os_threads") => Self::StitchedLane,
+            Some("os_threads") => Self::NativeLane,
+            _ if source.scope.as_deref() == Some("tasks_busy")
+                || source.scope.as_deref() == Some("tasks_scheduled") =>
+            {
+                Self::TaskLane
+            }
+            _ if source.scope.as_deref() == Some("stitched_os_threads") => Self::StitchedLane,
+            _ => Self::Standalone,
+        }
+    }
+
+    fn normalize(self, raw_frame: &str) -> Cow<'_, str> {
+        match self {
+            Self::Standalone => Cow::Borrowed(raw_frame),
+            Self::NativeLane => Cow::Borrowed(deannotate(raw_frame)),
+            Self::TaskLane => Cow::Owned(task_frame_text(raw_frame)),
+            Self::StitchedLane => {
+                if raw_frame.starts_with("[task] ") {
+                    Cow::Owned(task_frame_text(raw_frame))
+                } else {
+                    Cow::Borrowed(deannotate(raw_frame))
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct AnalysisSource {
     pub kind: AnalysisSourceKind,
@@ -48,6 +90,10 @@ pub struct AnalysisSource {
     pub lane: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// Physical measurement quantity (for example `"cpu_time"`, `"offcpu_time"`,
+    /// `"task_busy_time"`, `"task_scheduled_time"`, `"stitched_blocked_time"`),
+    /// or `"unknown"` when unspecified.
+    pub quantity: String,
     /// Explicit measurement unit (for example `"nanoseconds"`, `"cycles"`,
     /// `"samples"`), or `"unknown"` when the source does not declare one.
     pub unit: String,
@@ -66,6 +112,7 @@ impl AnalysisSource {
             path: path.display().to_string(),
             lane: None,
             scope: None,
+            quantity: UNKNOWN_VALUE.to_owned(),
             unit: UNKNOWN_VALUE.to_owned(),
             count_basis: "weight".to_owned(),
             event_kind: UNKNOWN_VALUE.to_owned(),
@@ -80,7 +127,9 @@ pub struct AnalysisCapabilities {
     pub has_alloc_lifetimes: bool,
     pub has_sched_waits: bool,
     pub has_async_tasks: bool,
-    pub has_symbols: bool,
+    /// `Some(true)` when symbolization is declared enabled, `Some(false)` when
+    /// explicitly disabled, and `None` when the source provides no evidence.
+    pub has_symbols: Option<bool>,
     pub has_loss_metadata: bool,
     pub is_legacy_svg_import: bool,
 }
@@ -93,7 +142,7 @@ impl AnalysisCapabilities {
             has_alloc_lifetimes: false,
             has_sched_waits: false,
             has_async_tasks: false,
-            has_symbols: true,
+            has_symbols: None,
             has_loss_metadata: false,
             is_legacy_svg_import: false,
         }
@@ -106,7 +155,7 @@ impl AnalysisCapabilities {
             has_alloc_lifetimes: false,
             has_sched_waits: false,
             has_async_tasks: false,
-            has_symbols: true,
+            has_symbols: None,
             has_loss_metadata: false,
             is_legacy_svg_import: true,
         }
@@ -128,9 +177,8 @@ pub struct ProfileRecursionSummary {
     pub recursive_entries: usize,
     /// Distinct symbol names that appeared more than once in at least one row.
     pub recursive_symbols: usize,
-    /// Maximum call-stack depth observed (unavailable from legacy SVGs).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_depth: Option<usize>,
+    /// Maximum call-stack depth observed.
+    pub max_depth: usize,
 }
 
 /// Structured, source-agnostic analysis profile built directly from recorded
@@ -141,7 +189,10 @@ pub struct ProfileAnalysis {
     pub source: AnalysisSource,
     pub capabilities: AnalysisCapabilities,
     pub warnings: Vec<String>,
-    pub recursion: ProfileRecursionSummary,
+    /// Exact recursion metrics from folded stacks; `None` for legacy SVG imports
+    /// because pruned SVGs cannot prove recursion was absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recursion: Option<ProfileRecursionSummary>,
     /// Exact total weight in `source.unit`.
     pub total_samples: u64,
     /// Collapsed inclusive accounting (each distinct symbol counted once per
@@ -167,11 +218,11 @@ impl ProfileAnalysis {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| UNKNOWN_VALUE.to_owned());
         let mut warnings = vec![
-            "legacy SVG fallback: source folded stacks were unavailable; analysis ran on rendered SVG"
+            "legacy SVG fallback: analysis ran on rendered SVG instead of recorded folded stacks"
                 .to_owned(),
             "SVG min_width pruning may omit narrow frames and reassign their self weight to visible ancestors"
                 .to_owned(),
-            "SVG import lacks sample order, timestamps, allocation lifetimes, scheduling waits, and recorder loss metadata"
+            "SVG import lacks exact recursion counts, sample order, timestamps, allocation lifetimes, scheduling waits, and recorder loss metadata"
                 .to_owned(),
         ];
         if unit == UNKNOWN_VALUE {
@@ -186,17 +237,14 @@ impl ProfileAnalysis {
                 path: path.display().to_string(),
                 lane: parsed.lane,
                 scope: parsed.scope,
+                quantity: UNKNOWN_VALUE.to_owned(),
                 unit,
                 count_basis: "legacy_svg_ranges".to_owned(),
                 event_kind: UNKNOWN_VALUE.to_owned(),
             },
             capabilities: AnalysisCapabilities::legacy_svg(),
             warnings,
-            recursion: ProfileRecursionSummary {
-                recursive_entries: 0,
-                recursive_symbols: 0,
-                max_depth: None,
-            },
+            recursion: None,
             total_samples: profile.total_samples,
             inclusive: profile.inclusive,
             raw_depth_inclusive: None,
@@ -208,40 +256,14 @@ impl ProfileAnalysis {
     }
 
     pub fn recategorize(&mut self, rules: &[CategoryRule], limit: usize, min_percent: f64) {
-        let mut categories = BTreeMap::<&str, FlamegraphCategory>::new();
-        for entry in &self.self_samples {
-            let name = category_name(&entry.name, rules);
-            let category = categories
-                .entry(name)
-                .or_insert_with(|| FlamegraphCategory {
-                    name: name.to_owned(),
-                    samples: 0,
-                    percent: 0.0,
-                    inclusive_functions: Vec::new(),
-                });
-            category.samples += entry.samples;
-        }
-        for entry in &self.inclusive {
-            if entry.percent >= min_percent
-                && let Some(category) = categories.get_mut(category_name(&entry.name, rules))
-                && category.inclusive_functions.len() < limit
-            {
-                category.inclusive_functions.push(entry.clone());
-            }
-        }
-        self.categories = categories
-            .into_values()
-            .map(|mut category| {
-                category.percent = percentage(category.samples, self.total_samples);
-                category
-            })
-            .collect();
-        self.categories.sort_by(|left, right| {
-            right
-                .samples
-                .cmp(&left.samples)
-                .then_with(|| left.name.cmp(&right.name))
-        });
+        self.categories = build_categories(
+            &self.self_samples,
+            &self.inclusive,
+            self.total_samples,
+            rules,
+            limit,
+            min_percent,
+        );
     }
 
     pub fn truncate_for_report(&mut self, limit: usize, min_percent: f64) {
@@ -274,22 +296,24 @@ impl ProfileAnalysis {
 }
 
 struct FoldedAccumulator<'a> {
+    normalization: FrameNormalization,
     total_samples: u64,
     any_syscall_samples: u64,
     max_depth: usize,
     recursive_entries: usize,
-    recursive_symbols: BTreeSet<&'a str>,
-    inclusive_counts: BTreeMap<&'a str, u64>,
-    raw_depth_counts: BTreeMap<&'a str, u128>,
-    self_counts: BTreeMap<&'a str, u64>,
-    syscall_counts: BTreeMap<&'a str, u64>,
-    seen_frames: FxHashSet<&'a str>,
-    seen_syscalls: FxHashSet<&'a str>,
+    recursive_symbols: BTreeSet<Cow<'a, str>>,
+    inclusive_counts: BTreeMap<Cow<'a, str>, u64>,
+    raw_depth_counts: BTreeMap<Cow<'a, str>, u128>,
+    self_counts: BTreeMap<Cow<'a, str>, u64>,
+    syscall_counts: BTreeMap<String, u64>,
+    seen_frames: FxHashSet<Cow<'a, str>>,
+    seen_syscalls: FxHashSet<String>,
 }
 
 impl<'a> FoldedAccumulator<'a> {
-    fn new() -> Self {
+    fn new(normalization: FrameNormalization) -> Self {
         Self {
+            normalization,
             total_samples: 0,
             any_syscall_samples: 0,
             max_depth: 0,
@@ -317,28 +341,34 @@ impl<'a> FoldedAccumulator<'a> {
         let mut line_recursive = false;
         let mut line_has_syscall = false;
 
-        for frame in stack.split(';') {
+        for raw_frame in stack.split(';') {
+            if raw_frame.is_empty() {
+                return Err(invalid_data(format!(
+                    "line {line_number}: empty frame in stack"
+                )));
+            }
+            let frame = self.normalization.normalize(raw_frame);
             depth += 1;
-            leaf = Some(frame);
-            let raw_entry = self.raw_depth_counts.entry(frame).or_insert(0);
+            leaf = Some(frame.clone());
+            let raw_entry = self.raw_depth_counts.entry(frame.clone()).or_insert(0);
             *raw_entry = raw_entry
                 .checked_add(u128::from(weight))
                 .ok_or_else(|| invalid_data("raw-depth inclusive weight overflow"))?;
 
-            if self.seen_frames.insert(frame) {
-                let entry = self.inclusive_counts.entry(frame).or_insert(0);
+            if self.seen_frames.insert(frame.clone()) {
+                let entry = self.inclusive_counts.entry(frame.clone()).or_insert(0);
                 *entry = entry
                     .checked_add(weight)
                     .ok_or_else(|| invalid_data("inclusive weight overflow"))?;
             } else {
                 line_recursive = true;
-                self.recursive_symbols.insert(frame);
+                self.recursive_symbols.insert(frame.clone());
             }
 
-            if let Some(syscall) = syscall_name(frame) {
+            if let Some(syscall) = syscall_name(&frame) {
                 line_has_syscall = true;
-                if self.seen_syscalls.insert(syscall) {
-                    let entry = self.syscall_counts.entry(syscall).or_insert(0);
+                if self.seen_syscalls.insert(syscall.to_owned()) {
+                    let entry = self.syscall_counts.entry(syscall.to_owned()).or_insert(0);
                     *entry = entry
                         .checked_add(weight)
                         .ok_or_else(|| invalid_data("syscall weight overflow"))?;
@@ -378,14 +408,25 @@ impl<'a> FoldedAccumulator<'a> {
 ///
 /// # Errors
 ///
-/// Rejects malformed lines, non-integer or overflowing weights, empty input,
-/// and zero total weight.
+/// Rejects malformed lines, empty frame segments, non-integer or overflowing
+/// weights, empty input, and zero total weight.
 pub fn analyze_folded_stacks(
     folded: &str,
     source: AnalysisSource,
     capabilities: AnalysisCapabilities,
 ) -> io::Result<ProfileAnalysis> {
-    let mut acc = FoldedAccumulator::new();
+    let normalization = FrameNormalization::from_source(&source);
+    analyze_folded_stacks_inner(folded, source, capabilities, normalization, Vec::new())
+}
+
+fn analyze_folded_stacks_inner(
+    folded: &str,
+    source: AnalysisSource,
+    capabilities: AnalysisCapabilities,
+    normalization: FrameNormalization,
+    mut warnings: Vec<String>,
+) -> io::Result<ProfileAnalysis> {
+    let mut acc = FoldedAccumulator::new(normalization);
     for (line_number, raw_line) in folded.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with("# ") {
@@ -401,15 +442,33 @@ pub fn analyze_folded_stacks(
         return Err(invalid_data("folded stacks contain no non-zero weights"));
     }
 
-    let inclusive = count_entries(acc.inclusive_counts, acc.total_samples);
-    let self_samples = count_entries(acc.self_counts, acc.total_samples);
-    let syscalls = count_entries(acc.syscall_counts, acc.total_samples);
+    let inclusive = count_entries(
+        acc.inclusive_counts
+            .iter()
+            .map(|(k, &v)| (k.as_ref(), v))
+            .collect(),
+        acc.total_samples,
+    );
+    let self_samples = count_entries(
+        acc.self_counts
+            .iter()
+            .map(|(k, &v)| (k.as_ref(), v))
+            .collect(),
+        acc.total_samples,
+    );
+    let syscalls = count_entries(
+        acc.syscall_counts
+            .iter()
+            .map(|(k, &v)| (k.as_str(), v))
+            .collect(),
+        acc.total_samples,
+    );
     let mut raw_depth_inclusive = acc
         .raw_depth_counts
         .into_iter()
         .filter(|(_, samples)| *samples > 0)
         .map(|(name, samples)| RawDepthEntry {
-            name: name.to_owned(),
+            name: name.into_owned(),
             samples,
             percent: u128_as_f64(samples) / count_as_f64(acc.total_samples) * 100.0,
         })
@@ -421,8 +480,7 @@ pub fn analyze_folded_stacks(
             .then_with(|| left.name.cmp(&right.name))
     });
 
-    let mut warnings = Vec::new();
-    if source.unit == UNKNOWN_VALUE {
+    if source.unit == UNKNOWN_VALUE && warnings.is_empty() {
         warnings.push(
             "unit is unspecified; folded stacks do not declare a measurement unit".to_owned(),
         );
@@ -433,11 +491,11 @@ pub fn analyze_folded_stacks(
         source,
         capabilities,
         warnings,
-        recursion: ProfileRecursionSummary {
+        recursion: Some(ProfileRecursionSummary {
             recursive_entries: acc.recursive_entries,
             recursive_symbols: acc.recursive_symbols.len(),
-            max_depth: Some(acc.max_depth),
-        },
+            max_depth: acc.max_depth,
+        }),
         total_samples: acc.total_samples,
         inclusive,
         raw_depth_inclusive: Some(raw_depth_inclusive),
@@ -456,6 +514,8 @@ pub enum ResolvedAnalysisInput {
         path: PathBuf,
         source: AnalysisSource,
         capabilities: AnalysisCapabilities,
+        warnings: Vec<String>,
+        apply_native_deannotate: bool,
     },
     LegacySvg {
         path: PathBuf,
@@ -464,22 +524,41 @@ pub enum ResolvedAnalysisInput {
 }
 
 /// Resolves an analysis target, preferring recorded folded source stacks over
-/// rendered SVGs and refusing to silently substitute an SVG for missing or
-/// mismatched source input.
+/// rendered SVGs and refusing to silently substitute an SVG for missing,
+/// invalid, or malformed source input.
 ///
 /// # Errors
 ///
-/// Returns an error when the path does not exist, metadata declared in
-/// `run.json` is malformed or references missing folded stack artifacts,
-/// multiple lanes require `--lane`, or the requested lane does not exist.
+/// Returns an error when the path does not exist or is invalid, metadata
+/// declared in `run.json` is malformed or references missing or non-file folded
+/// stack artifacts, multiple lanes require `--lane`, or the requested lane does
+/// not exist.
 pub fn resolve_analysis_input(
     input: &Path,
     lane: Option<&str>,
 ) -> io::Result<ResolvedAnalysisInput> {
-    if input.is_dir() {
-        return resolve_directory_input(input, lane);
+    match std::fs::symlink_metadata(input) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let target = std::fs::metadata(input).map_err(|error| {
+                invalid_data(format!(
+                    "symlink '{}' cannot be read: {error}",
+                    input.display()
+                ))
+            })?;
+            if target.is_dir() {
+                resolve_directory_input(input, lane)
+            } else {
+                resolve_file_input(input, lane)
+            }
+        }
+        Ok(meta) if meta.is_dir() => resolve_directory_input(input, lane),
+        Ok(_) => resolve_file_input(input, lane),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("input '{}' does not exist", input.display()),
+        )),
+        Err(error) => Err(error),
     }
-    resolve_file_input(input, lane)
 }
 
 /// Loads and analyzes a resolved input path directly into a [`ProfileAnalysis`].
@@ -493,9 +572,17 @@ pub fn analyze_input(input: &Path, lane: Option<&str>) -> io::Result<ProfileAnal
             path,
             source,
             capabilities,
+            warnings,
+            apply_native_deannotate,
         } => {
             let folded = std::fs::read_to_string(&path)?;
-            analyze_folded_stacks(&folded, source, capabilities)
+            let normalization = match FrameNormalization::from_source(&source) {
+                FrameNormalization::Standalone if apply_native_deannotate => {
+                    FrameNormalization::NativeLane
+                }
+                other => other,
+            };
+            analyze_folded_stacks_inner(&folded, source, capabilities, normalization, warnings)
         }
         ResolvedAnalysisInput::LegacySvg { path, lane } => {
             let svg = std::fs::read_to_string(&path)?;
@@ -505,12 +592,17 @@ pub fn analyze_input(input: &Path, lane: Option<&str>) -> io::Result<ProfileAnal
     }
 }
 
-/// Rejects diffs across explicitly incompatible units or lane scopes.
+/// Rejects diffs across explicitly incompatible units, measurement quantities,
+/// or scopes.
+///
+/// Comparisons where one or both sides report `"unknown"` unit/quantity or
+/// `None` scope are permitted so standalone folded files and legacy SVGs can
+/// still be compared without fabricating metadata.
 ///
 /// # Errors
 ///
-/// Returns `InvalidData` when both sides declare known units or scopes that do
-/// not match.
+/// Returns `InvalidData` when both sides declare known units, quantities, or
+/// scopes that do not match.
 pub fn validate_diff_compatibility(
     before: &AnalysisSource,
     after: &AnalysisSource,
@@ -519,6 +611,15 @@ pub fn validate_diff_compatibility(
         return Err(invalid_data(format!(
             "cannot diff incompatible units: '{}' vs '{}'",
             before.unit, after.unit
+        )));
+    }
+    if before.quantity != UNKNOWN_VALUE
+        && after.quantity != UNKNOWN_VALUE
+        && before.quantity != after.quantity
+    {
+        return Err(invalid_data(format!(
+            "cannot diff incompatible quantities: '{}' vs '{}'",
+            before.quantity, after.quantity
         )));
     }
     if let (Some(left), Some(right)) = (before.scope.as_deref(), after.scope.as_deref())
@@ -533,6 +634,9 @@ pub fn validate_diff_compatibility(
 
 /// Renders a full [`ProfileAnalysis`] report in JSON or human-readable text
 /// derived from the exact same structured values.
+///
+/// External metadata and symbol names are sanitized to single printable lines
+/// in text output; JSON output preserves exact raw values.
 ///
 /// # Errors
 ///
@@ -549,40 +653,15 @@ pub fn render_analysis_report(
     }
     let unit_label = if analysis.source.unit == UNKNOWN_VALUE {
         if analysis.capabilities.is_legacy_svg_import {
-            "sample units"
+            "sample units".to_owned()
         } else {
-            "units (unit: unknown)"
+            "units (unit: unknown)".to_owned()
         }
     } else {
-        analysis.source.unit.as_str()
+        printable_field(&analysis.source.unit)
     };
     let mut output = format!("{} {unit_label}\n", analysis.total_samples);
-    let _ = write!(
-        output,
-        "Source: {} ({}) [unit={}, basis={}, event={}",
-        analysis.source.kind.as_str(),
-        analysis.source.path,
-        analysis.source.unit,
-        analysis.source.count_basis,
-        analysis.source.event_kind,
-    );
-    if let Some(lane) = &analysis.source.lane {
-        let _ = write!(output, ", lane={lane}");
-    }
-    if let Some(scope) = &analysis.source.scope {
-        let _ = write!(output, ", scope={scope}");
-    }
-    output.push_str("]\n");
-    for warning in &analysis.warnings {
-        let _ = writeln!(output, "Warning: {warning}");
-    }
-    if let Some(max_depth) = analysis.recursion.max_depth {
-        let _ = writeln!(
-            output,
-            "Recursion: {} recursive rows, {} recursive symbols, max depth {max_depth}",
-            analysis.recursion.recursive_entries, analysis.recursion.recursive_symbols
-        );
-    }
+    write_report_header(&mut output, analysis);
     let self_heading = if analysis.capabilities.is_legacy_svg_import {
         "Self coverage (deepest visible frame)"
     } else {
@@ -601,6 +680,17 @@ pub fn render_analysis_report(
         let _ = writeln!(output, "\n{heading}");
         render_entries_text(&mut output, entries);
     }
+    if analysis
+        .recursion
+        .as_ref()
+        .is_some_and(|r| r.recursive_entries > 0)
+        && let Some(raw_depth) = &analysis.raw_depth_inclusive
+    {
+        output.push_str(
+            "\nRaw-depth inclusive coverage (recursive occurrences counted separately)\n",
+        );
+        render_raw_depth_text(&mut output, raw_depth);
+    }
     let _ = writeln!(output, "\n{category_heading}");
     render_categories_text(&mut output, &analysis.categories);
     if analysis.any_syscall_samples > 0 {
@@ -613,6 +703,53 @@ pub fn render_analysis_report(
         );
     }
     Ok(output)
+}
+
+fn write_report_header(output: &mut String, analysis: &ProfileAnalysis) {
+    let _ = write!(
+        output,
+        "Source: {} ({}) [quantity={}, unit={}, basis={}, event={}",
+        analysis.source.kind.as_str(),
+        printable_field(&analysis.source.path),
+        printable_field(&analysis.source.quantity),
+        printable_field(&analysis.source.unit),
+        printable_field(&analysis.source.count_basis),
+        printable_field(&analysis.source.event_kind),
+    );
+    if let Some(lane) = &analysis.source.lane {
+        let _ = write!(output, ", lane={}", printable_field(lane));
+    }
+    if let Some(scope) = &analysis.source.scope {
+        let _ = write!(output, ", scope={}", printable_field(scope));
+    }
+    output.push_str("]\n");
+    let _ = writeln!(
+        output,
+        "Capabilities: symbols={}, loss_metadata={}, sched_waits={}, async_tasks={}, timestamps={}, alloc_lifetimes={}, legacy_svg_import={}",
+        match analysis.capabilities.has_symbols {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => UNKNOWN_VALUE,
+        },
+        analysis.capabilities.has_loss_metadata,
+        analysis.capabilities.has_sched_waits,
+        analysis.capabilities.has_async_tasks,
+        analysis.capabilities.has_timestamps,
+        analysis.capabilities.has_alloc_lifetimes,
+        analysis.capabilities.is_legacy_svg_import,
+    );
+    for warning in &analysis.warnings {
+        let _ = writeln!(output, "Warning: {}", printable_field(warning));
+    }
+    if let Some(recursion) = &analysis.recursion {
+        let _ = writeln!(
+            output,
+            "Recursion: {} recursive rows, {} recursive symbols, max depth {}",
+            recursion.recursive_entries, recursion.recursive_symbols, recursion.max_depth
+        );
+    } else {
+        output.push_str("Recursion: unavailable (legacy SVG import)\n");
+    }
 }
 
 #[must_use]
@@ -641,7 +778,7 @@ pub fn render_deltas_string(deltas: &[FlamegraphDelta]) -> String {
             delta.delta_percent,
             delta.before_samples,
             delta.after_samples,
-            delta.name
+            printable_field(&delta.name)
         );
     }
     output
@@ -652,64 +789,154 @@ fn render_entries_text(output: &mut String, entries: &[FlamegraphEntry]) {
         let _ = writeln!(
             output,
             "{:>6.2}% {:>10}  {}",
-            entry.percent, entry.samples, entry.name
+            entry.percent,
+            entry.samples,
+            printable_field(&entry.name)
+        );
+    }
+}
+
+fn render_raw_depth_text(output: &mut String, entries: &[RawDepthEntry]) {
+    for entry in entries {
+        let _ = writeln!(
+            output,
+            "{:>6.2}% {:>10}  {}",
+            entry.percent,
+            entry.samples,
+            printable_field(&entry.name)
         );
     }
 }
 
 fn render_categories_text(output: &mut String, categories: &[FlamegraphCategory]) {
     for category in categories {
-        let _ = writeln!(output, "{:>6.2}%  {}", category.percent, category.name);
+        let _ = writeln!(
+            output,
+            "{:>6.2}%  {}",
+            category.percent,
+            printable_field(&category.name)
+        );
         for entry in &category.inclusive_functions {
             let _ = writeln!(
                 output,
                 "    {:>6.2}% inclusive {:>10}  {}",
-                entry.percent, entry.samples, entry.name
+                entry.percent,
+                entry.samples,
+                printable_field(&entry.name)
             );
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RunManifestHeader {
+    #[serde(default)]
+    artifacts: Option<Vec<String>>,
+    #[serde(default)]
+    record_target: Option<String>,
+    #[serde(default, rename = "actual_backend")]
+    _actual_backend: Option<String>,
+    #[serde(default, rename = "profile_kind")]
+    _profile_kind: Option<String>,
+}
+
+enum PathKind {
+    Missing,
+    File,
+}
+
+fn inspect_source_path(path: &Path) -> io::Result<PathKind> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(PathKind::Missing),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() {
+        let target = std::fs::metadata(path).map_err(|error| {
+            invalid_data(format!(
+                "source symlink '{}' cannot be read: {error}",
+                path.display()
+            ))
+        })?;
+        if !target.is_file() {
+            return Err(invalid_data(format!(
+                "source symlink '{}' does not point to a regular file",
+                path.display()
+            )));
+        }
+        return Ok(PathKind::File);
+    }
+    if meta.is_file() {
+        Ok(PathKind::File)
+    } else {
+        Err(invalid_data(format!(
+            "source path '{}' is not a regular file",
+            path.display()
+        )))
     }
 }
 
 fn resolve_directory_input(dir: &Path, lane: Option<&str>) -> io::Result<ResolvedAnalysisInput> {
     let layout = ArtifactLayout::new(dir.to_path_buf());
     let run_json = read_optional_json(&layout.run_json())?;
+    let manifest_header = match run_json.as_ref() {
+        Some(value) => Some(validate_manifest_header(&layout.run_json(), value)?),
+        None => None,
+    };
     let summary_json = read_optional_json(&layout.summary_json())?;
-    check_missing_declared_folded(dir, &layout, run_json.as_ref(), lane)?;
+    let missing_declared = collect_missing_declared_folded(dir, manifest_header.as_ref())?;
 
-    let available = FOLDED_LANE_FILES
-        .iter()
-        .filter_map(|&(lane_id, file_name)| {
-            let path = dir.join(file_name);
-            path.is_file().then_some((lane_id, file_name, path))
-        })
-        .collect::<Vec<_>>();
+    let mut available = Vec::new();
+    for &(lane_id, file_name) in FOLDED_LANE_FILES {
+        let path = dir.join(file_name);
+        if matches!(inspect_source_path(&path)?, PathKind::File) {
+            available.push((lane_id, file_name, path));
+        }
+    }
 
-    if !available.is_empty() {
-        let is_multi_lane = available.len() > 1
-            || run_json
-                .as_ref()
-                .and_then(|v| v.get("record_target"))
-                .and_then(serde_json::Value::as_str)
-                == Some("command_dual");
-        let &(lane_id, _, ref path) = select_folded_lane(dir, &available, lane)?;
-        let expose_lane = is_multi_lane || lane_id != "os_threads" || lane.is_some();
-        let (source, capabilities) = build_dir_metadata(
-            dir,
-            path,
-            expose_lane.then_some(lane_id),
-            lane_id,
-            run_json.as_ref(),
-            summary_json.as_ref(),
-        )?;
-        return Ok(ResolvedAnalysisInput::FoldedStacks {
-            path: path.clone(),
-            source,
-            capabilities,
-        });
+    if let Some(requested) = lane {
+        if let Some(&(lane_id, _, ref path)) = available.iter().find(|&&(id, _, _)| id == requested)
+        {
+            return build_folded_resolution(
+                dir,
+                path,
+                Some(lane_id),
+                lane_id,
+                run_json.as_ref(),
+                summary_json.as_ref(),
+            );
+        }
+        if !missing_declared.is_empty() {
+            return Err(missing_declared_error(dir, &layout, &missing_declared));
+        }
+        if !available.is_empty() {
+            return Err(unknown_lane_error(dir, &available, requested));
+        }
+    } else {
+        if !missing_declared.is_empty() {
+            return Err(missing_declared_error(dir, &layout, &missing_declared));
+        }
+        if !available.is_empty() {
+            let is_multi_lane = available.len() > 1
+                || manifest_header
+                    .as_ref()
+                    .and_then(|h| h.record_target.as_deref())
+                    == Some("command_dual");
+            let &(lane_id, _, ref path) = select_folded_lane(dir, &available, None)?;
+            let expose_lane = is_multi_lane || lane_id != "os_threads";
+            return build_folded_resolution(
+                dir,
+                path,
+                expose_lane.then_some(lane_id),
+                lane_id,
+                run_json.as_ref(),
+                summary_json.as_ref(),
+            );
+        }
     }
 
     let svg_path = layout.flamegraph_svg();
-    if svg_path.is_file() {
+    if matches!(inspect_source_path(&svg_path)?, PathKind::File) {
         return Ok(ResolvedAnalysisInput::LegacySvg {
             path: svg_path,
             lane: lane.map(str::to_owned),
@@ -727,47 +954,68 @@ fn resolve_directory_input(dir: &Path, lane: Option<&str>) -> io::Result<Resolve
     ))
 }
 
-fn check_missing_declared_folded(
+fn build_folded_resolution(
     dir: &Path,
-    layout: &ArtifactLayout,
+    path: &Path,
+    reported_lane: Option<&str>,
+    lane_id: &str,
     run_json: Option<&serde_json::Value>,
-    lane: Option<&str>,
-) -> io::Result<()> {
-    let Some(entries) = run_json
-        .and_then(|manifest| manifest.get("artifacts"))
-        .and_then(serde_json::Value::as_array)
-    else {
-        return Ok(());
+    summary_json: Option<&serde_json::Value>,
+) -> io::Result<ResolvedAnalysisInput> {
+    let (source, capabilities, warnings) =
+        build_dir_metadata(dir, path, reported_lane, lane_id, run_json, summary_json)?;
+    Ok(ResolvedAnalysisInput::FoldedStacks {
+        path: path.to_path_buf(),
+        source,
+        capabilities,
+        warnings,
+        apply_native_deannotate: true,
+    })
+}
+
+fn validate_manifest_header(
+    path: &Path,
+    value: &serde_json::Value,
+) -> io::Result<RunManifestHeader> {
+    serde_json::from_value::<RunManifestHeader>(value.clone()).map_err(|error| {
+        invalid_data(format!(
+            "invalid manifest metadata in '{}': {error}",
+            path.display()
+        ))
+    })
+}
+
+fn collect_missing_declared_folded(
+    dir: &Path,
+    header: Option<&RunManifestHeader>,
+) -> io::Result<Vec<String>> {
+    let Some(entries) = header.and_then(|h| h.artifacts.as_deref()) else {
+        return Ok(Vec::new());
     };
-    let mut missing = entries
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .filter_map(|raw| Path::new(raw).file_name().and_then(|n| n.to_str()))
-        .filter(|name| is_known_folded_file_name(name) && !dir.join(name).is_file())
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    if missing.is_empty() {
-        return Ok(());
+    let mut missing = Vec::new();
+    for raw in entries {
+        let Some(file_name) = Path::new(raw).file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_folded = Path::new(file_name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("folded"));
+        if !is_folded {
+            continue;
+        }
+        let candidate = dir.join(file_name);
+        if matches!(inspect_source_path(&candidate)?, PathKind::Missing) {
+            missing.push(file_name.to_owned());
+        }
     }
     missing.sort();
     missing.dedup();
-    if let Some(requested) = lane {
-        if let Some((_, file_name)) = FOLDED_LANE_FILES
-            .iter()
-            .find(|&&(id, name)| id == requested && missing.iter().any(|m| m == name))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!(
-                    "source stacks '{file_name}' declared in run.json are missing from '{}'; pass '{}' explicitly to use legacy SVG fallback",
-                    dir.display(),
-                    layout.flamegraph_svg().display()
-                ),
-            ));
-        }
-        return Ok(());
-    }
-    Err(io::Error::new(
+    Ok(missing)
+}
+
+fn missing_declared_error(dir: &Path, layout: &ArtifactLayout, missing: &[String]) -> io::Error {
+    io::Error::new(
         io::ErrorKind::NotFound,
         format!(
             "source stacks ({}) declared in run.json are missing from '{}'; pass '{}' explicitly to use legacy SVG fallback",
@@ -775,6 +1023,22 @@ fn check_missing_declared_folded(
             dir.display(),
             layout.flamegraph_svg().display()
         ),
+    )
+}
+
+fn unknown_lane_error(
+    dir: &Path,
+    available: &[(&'static str, &'static str, PathBuf)],
+    requested: &str,
+) -> io::Error {
+    let ids = available
+        .iter()
+        .map(|&(id, _, _)| id)
+        .collect::<Vec<_>>()
+        .join(", ");
+    invalid_data(format!(
+        "unknown lane '{requested}' in '{}' (available lanes: {ids})",
+        dir.display()
     ))
 }
 
@@ -787,17 +1051,7 @@ fn select_folded_lane<'a>(
         Some(requested) => available
             .iter()
             .find(|&&(id, _, _)| id == requested)
-            .ok_or_else(|| {
-                let ids = available
-                    .iter()
-                    .map(|&(id, _, _)| id)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                invalid_data(format!(
-                    "unknown lane '{requested}' in '{}' (available lanes: {ids})",
-                    dir.display()
-                ))
-            }),
+            .ok_or_else(|| unknown_lane_error(dir, available, requested)),
         None if available.len() == 1 => Ok(&available[0]),
         None => {
             let ids = available
@@ -813,10 +1067,10 @@ fn select_folded_lane<'a>(
 }
 
 fn resolve_file_input(path: &Path, lane: Option<&str>) -> io::Result<ResolvedAnalysisInput> {
-    if !path.is_file() {
+    if matches!(inspect_source_path(path)?, PathKind::Missing) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("input '{}' does not exist or is not a file", path.display()),
+            format!("input '{}' does not exist", path.display()),
         ));
     }
     let ext = path
@@ -842,6 +1096,8 @@ fn resolve_file_input(path: &Path, lane: Option<&str>) -> io::Result<ResolvedAna
             path: path.to_path_buf(),
             source: AnalysisSource::standalone_folded(path),
             capabilities: AnalysisCapabilities::standalone_folded(),
+            warnings: Vec::new(),
+            apply_native_deannotate: false,
         })
     }
 }
@@ -858,12 +1114,6 @@ fn looks_like_svg(path: &Path) -> io::Result<bool> {
         || trimmed.starts_with("<!DOCTYPE svg"))
 }
 
-fn is_known_folded_file_name(file_name: &str) -> bool {
-    FOLDED_LANE_FILES
-        .iter()
-        .any(|&(_, known)| known == file_name)
-}
-
 fn build_dir_metadata(
     dir: &Path,
     path: &Path,
@@ -871,26 +1121,25 @@ fn build_dir_metadata(
     lane_id: &str,
     run_json: Option<&serde_json::Value>,
     summary_json: Option<&serde_json::Value>,
-) -> io::Result<(AnalysisSource, AnalysisCapabilities)> {
+) -> io::Result<(AnalysisSource, AnalysisCapabilities, Vec<String>)> {
     let mut capabilities = AnalysisCapabilities::standalone_folded();
-    if let Some(has_symbols) = run_json
-        .and_then(|v| v.get("requested_controls"))
-        .and_then(|v| v.get("symbols"))
-        .and_then(serde_json::Value::as_bool)
-    {
-        capabilities.has_symbols = has_symbols;
-    }
+    let mut warnings = Vec::new();
 
     if matches!(
         lane_id,
         "tasks_busy" | "tasks_scheduled" | "stitched_os_threads"
     ) {
+        if let Some(has_symbols) = read_requested_symbols(run_json) {
+            capabilities.has_symbols = Some(has_symbols);
+        }
         capabilities.has_async_tasks = true;
-        capabilities.has_sched_waits = lane_id == "tasks_scheduled";
-        let event_kind = match lane_id {
-            "tasks_busy" => "task_busy",
-            "tasks_scheduled" => "task_scheduled",
-            _ => "stitched_os_threads",
+        capabilities.has_sched_waits = matches!(lane_id, "tasks_scheduled" | "stitched_os_threads");
+        capabilities.has_loss_metadata =
+            summary_json.is_some_and(|summary| has_valid_u64_field(summary, "dropped_events"));
+        let (quantity, event_kind) = match lane_id {
+            "tasks_busy" => ("task_busy_time", "task_busy"),
+            "tasks_scheduled" => ("task_scheduled_time", "task_scheduled"),
+            _ => ("stitched_blocked_time", "stitched_os_threads"),
         };
         return Ok((
             AnalysisSource {
@@ -898,11 +1147,13 @@ fn build_dir_metadata(
                 path: path.display().to_string(),
                 lane: reported_lane.map(str::to_owned),
                 scope: Some(lane_id.to_owned()),
+                quantity: quantity.to_owned(),
                 unit: "nanoseconds".to_owned(),
                 count_basis: "duration".to_owned(),
                 event_kind: event_kind.to_owned(),
             },
             capabilities,
+            warnings,
         ));
     }
 
@@ -924,34 +1175,77 @@ fn build_dir_metadata(
         (run_json, summary_json)
     };
 
+    if let Some(has_symbols) = read_requested_symbols(eff_run) {
+        capabilities.has_symbols = Some(has_symbols);
+    }
+
     if let Some(profile) = eff_summary.and_then(|v| v.get("profile"))
-        && profile.get("lost_records").is_some()
-        && profile.get("lost_samples").is_some()
-        && profile.get("dropped_samples").is_some()
+        && has_valid_u64_field(profile, "lost_records")
+        && has_valid_u64_field(profile, "lost_samples")
+        && has_valid_u64_field(profile, "dropped_samples")
     {
         capabilities.has_loss_metadata = true;
     }
 
-    let (unit, count_basis, event_kind) = extract_backend_unit_basis_event(eff_run, eff_summary);
-    let scope = reported_lane.map(str::to_owned);
+    let profile_kind = eff_run
+        .and_then(|v| v.get("profile_kind"))
+        .and_then(serde_json::Value::as_str);
+    let backend = eff_run
+        .and_then(|v| v.get("actual_backend"))
+        .and_then(serde_json::Value::as_str);
+    if backend == Some("offcpu")
+        || profile_kind == Some("offcpu")
+        || (backend == Some("macos_xctrace") && profile_kind == Some("async"))
+    {
+        capabilities.has_sched_waits = true;
+    }
+
+    let (quantity, unit, count_basis, event_kind) =
+        extract_backend_metadata(eff_run, eff_summary, &mut warnings);
+    let scope = eff_summary
+        .and_then(|v| v.get("scope"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            if (is_dual || profile_kind == Some("async")) && lane_id == "os_threads" {
+                Some("os_threads".to_owned())
+            } else {
+                reported_lane.map(str::to_owned)
+            }
+        });
     Ok((
         AnalysisSource {
             kind: AnalysisSourceKind::FoldedStacks,
             path: path.display().to_string(),
             lane: reported_lane.map(str::to_owned),
             scope,
+            quantity: quantity.to_owned(),
             unit: unit.to_owned(),
             count_basis: count_basis.to_owned(),
             event_kind: event_kind.to_owned(),
         },
         capabilities,
+        warnings,
     ))
 }
 
-fn extract_backend_unit_basis_event<'a>(
+fn read_requested_symbols(run_json: Option<&serde_json::Value>) -> Option<bool> {
+    run_json
+        .and_then(|v| v.get("requested_controls"))
+        .and_then(|v| v.get("symbols"))
+        .and_then(serde_json::Value::as_bool)
+}
+
+fn has_valid_u64_field(obj: &serde_json::Value, key: &str) -> bool {
+    obj.get(key).and_then(serde_json::Value::as_u64).is_some()
+}
+
+fn extract_backend_metadata<'a>(
     eff_run: Option<&'a serde_json::Value>,
     eff_summary: Option<&'a serde_json::Value>,
-) -> (&'a str, &'a str, &'a str) {
+    warnings: &mut Vec<String>,
+) -> (&'a str, &'a str, &'a str, &'a str) {
     let backend = eff_run
         .and_then(|v| v.get("actual_backend"))
         .and_then(serde_json::Value::as_str);
@@ -972,24 +1266,37 @@ fn extract_backend_unit_basis_event<'a>(
                 "cpu-clock" | "task-clock" => "nanoseconds",
                 _ => summary_unit.unwrap_or(UNKNOWN_VALUE),
             };
-            (unit, "period_weight", event)
+            ("cpu_time", unit, "period_weight", event)
         }
         Some("macos_xctrace") => {
-            let unit = summary_unit
-                .or_else(|| {
-                    measurement
-                        .and_then(|m| m.get("weight_unit"))
-                        .and_then(serde_json::Value::as_str)
-                })
-                .unwrap_or(UNKNOWN_VALUE);
+            let quantity = match profile_kind {
+                Some("offcpu" | "async") => "offcpu_time",
+                Some("cpu") => "cpu_time",
+                _ => UNKNOWN_VALUE,
+            };
+            let unit = if let Some(unit) = summary_unit {
+                unit
+            } else if profile_kind == Some("cpu") {
+                warnings.push(
+                    "xctrace summary.json is missing; cannot verify whether folded weights stayed in the native unit or fell back to sample counts"
+                        .to_owned(),
+                );
+                UNKNOWN_VALUE
+            } else {
+                measurement
+                    .and_then(|m| m.get("weight_unit"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(UNKNOWN_VALUE)
+            };
             let basis = if unit == "samples" {
                 "samples"
             } else {
                 "weight"
             };
-            (unit, basis, profile_kind.unwrap_or(UNKNOWN_VALUE))
+            (quantity, unit, basis, profile_kind.unwrap_or(UNKNOWN_VALUE))
         }
         Some("offcpu") => (
+            "offcpu_time",
             summary_unit.unwrap_or(UNKNOWN_VALUE),
             "weight",
             profile_kind.unwrap_or("offcpu"),
@@ -1002,7 +1309,17 @@ fn extract_backend_unit_basis_event<'a>(
                         .and_then(serde_json::Value::as_str)
                 })
                 .unwrap_or(UNKNOWN_VALUE);
-            (unit, "weight", profile_kind.unwrap_or(UNKNOWN_VALUE))
+            let quantity = match profile_kind {
+                Some("cpu") => "cpu_time",
+                Some("offcpu") => "offcpu_time",
+                _ => UNKNOWN_VALUE,
+            };
+            (
+                quantity,
+                unit,
+                "weight",
+                profile_kind.unwrap_or(UNKNOWN_VALUE),
+            )
         }
     }
 }
@@ -1045,6 +1362,11 @@ fn parse_folded_line_exact(line: &str, line_number: usize) -> io::Result<(&str, 
     if stack.is_empty() {
         return Err(invalid_data(format!(
             "line {line_number}: empty stack before weight"
+        )));
+    }
+    if stack.split(';').any(str::is_empty) {
+        return Err(invalid_data(format!(
+            "line {line_number}: empty frame in stack"
         )));
     }
     if raw_weight.is_empty() || !raw_weight.bytes().all(|byte| byte.is_ascii_digit()) {

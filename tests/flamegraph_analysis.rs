@@ -673,8 +673,8 @@ proptest! {
             .collect::<Vec<_>>();
         expected.sort_by(|left, right| {
             right
-                .percent
-                .total_cmp(&left.percent)
+                .samples
+                .cmp(&left.samples)
                 .then_with(|| left.name.cmp(&right.name))
         });
         expected.truncate(limit);

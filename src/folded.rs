@@ -22,6 +22,15 @@ pub(crate) fn task_frame_text(frame: &str) -> String {
     frame.replace("%3B", ";").replace("%25", "%")
 }
 
+pub(crate) fn deannotate(function: &str) -> &str {
+    for suffix in ["_[k]", "_[w]", "_[i]", "_[j]"] {
+        if let Some(stripped) = function.strip_suffix(suffix) {
+            return stripped;
+        }
+    }
+    function
+}
+
 #[must_use]
 pub fn escape_frame(frame: &str) -> String {
     let mut escaped = String::with_capacity(frame.len());
