@@ -1,0 +1,21 @@
+[package]
+name = "wasm-control-workload"
+version = "0.1.0"
+# Edition 2021 keeps the host-callable exports free of `unsafe(no_mangle)`
+# syntax. This control crate contains no unsafe code.
+edition = "2021"
+rust-version = "1.91"
+publish = false
+license = "Apache-2.0 OR MIT"
+description = "Reproducible WebAssembly control workload for Hot Lap WASM profiling tests."
+
+[lib]
+name = "wasm_control_workload"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wasm-control-workload"
+path = "src/main.rs"
+
+# Standalone crate: it is deliberately not a member of the Hot Lap workspace.
+[workspace]

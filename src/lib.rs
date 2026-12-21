@@ -14,6 +14,7 @@ pub mod process;
 pub mod summary;
 pub mod symbols;
 pub mod tools;
+pub mod wasm;
 
 use artifacts::ArtifactLayout;
 use backends::heaptrack::HeaptrackBackend;

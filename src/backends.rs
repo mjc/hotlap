@@ -9,6 +9,8 @@ pub mod strace;
 pub mod task_stitch;
 #[cfg(feature = "tokio-console")]
 pub mod tokio_console;
+pub mod v8_cdp;
+pub mod wasm_runtime;
 
 use std::path::PathBuf;
 

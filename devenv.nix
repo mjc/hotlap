@@ -21,6 +21,11 @@ in
       "rustc"
       "rustfmt"
     ];
+    targets = [
+      "wasm32-unknown-unknown"
+      "wasm32-wasip1"
+      "wasm32-wasip2"
+    ];
     # Darwin rustup components ship lib as a symlink. lndir keeps that
     # symlink, so rust-overlay's librustc_driver copy hits the same file
     # and rust-std is never merged in. Rebuild lib from every component.
@@ -28,6 +33,11 @@ in
       lib.mkForce (
         ((pkgs.extend (import inputs.rust-overlay)).rust-bin.stable.latest.default.override {
           extensions = [ "rust-analyzer" ];
+          targets = [
+            "wasm32-unknown-unknown"
+            "wasm32-wasip1"
+            "wasm32-wasip2"
+          ];
         }).overrideAttrs
           (old: {
             buildCommand =
@@ -78,14 +88,21 @@ in
     with pkgs;
     [
       cargo-nextest
+      deno
       hyperfine
       inferno
       jq
       libxslt
       nixfmt
+      nodejs
       shellcheck
       time
       tokio-console
+      wabt
+      wasm-tools
+      wasmedge
+      wasmer
+      wasmtime
     ]
     ++ lib.optionals pkgs.stdenv.isLinux (
       with pkgs;

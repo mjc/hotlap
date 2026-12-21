@@ -4,6 +4,7 @@ pub mod build_id;
 pub mod endian;
 pub mod fold;
 pub mod header;
+pub mod jit;
 pub mod mappings;
 mod memory;
 pub mod records;
