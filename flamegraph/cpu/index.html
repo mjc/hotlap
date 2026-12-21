@@ -80,6 +80,18 @@ summary { cursor: pointer; width: fit-content }
 #periods button[aria-pressed=true] small {color:inherit}
 #periods span {padding:6px 8px 3px}
 .line {gap:8px;margin-bottom:5px}
+#labelMode {display:inline-flex; border:1px solid var(--rule); border-radius:6px; gap:0}
+#labelMode button {border:0; border-radius:5px; font-size:12px; padding:5px 9px}
+#labelMode button:hover {text-decoration:underline}
+#symbolTip {
+  position:fixed; z-index:2; pointer-events:none;
+  width:max-content; max-width:min(535px,calc(100% - 20px)); padding:9px 12px;
+  border:1px solid var(--rule); border-radius:7px; background:var(--paper);
+  color:var(--ink); box-shadow:0 5px 20px #0003; font-size:13px; overflow-wrap:anywhere;
+}
+#symbolTip code {display:block; margin:3px 0; line-height:1.4}
+#symbolTip strong {font-weight:650}
+#symbolTip small {display:block}
 #viewport {max-height: 496px; overflow:auto; overscroll-behavior:contain}
 #plot {overflow:hidden}
 #plot g:focus-visible rect:first-of-type,#plot g:hover rect:first-of-type {stroke:#14677c;stroke-width:2}
@@ -116,7 +128,14 @@ summary { cursor: pointer; width: fit-content }
     <span id="matches" aria-live="polite"></span><button id="next" hidden>Next</button>
   </nav>
 </div>
-<div class="line" id="scope">Read upward from the bottom. Wider frames contain more samples.</div>
+<div class="line">
+  <span id="scope">Read upward from the bottom. Wider frames contain more samples.</span>
+  <div id="labelMode" role="group" aria-label="Frame labels">
+    <button id="plainLabels" aria-pressed="true">Plain English</button>
+    <button id="functionLabels" aria-pressed="false">Function names</button>
+  </div>
+</div>
+<div id="symbolTip" role="tooltip" hidden><strong></strong><code></code><small></small></div>
 <div id="viewport"><svg id="plot" xmlns="http://www.w3.org/2000/svg" role="group" aria-label="Bottom-up flame graph"></svg></div>
 <div class="legend">
   <span><i style="background:#54c6b5"></i>nntp-proxy</span>
@@ -145,7 +164,7 @@ summary { cursor: pointer; width: fit-content }
 <details>
   <summary>How to read this profile</summary>
   <p>Start with nntp-proxy at the bottom. Follow a branch up to see what the proxy called. A wider block means more CPU samples followed that path. Each parent includes its children, so adding their percentages would count samples twice.</p>
-  <p>The overview keeps selected calls from this recording and folds intermediate frames, including repeated wrappers. Its labels describe what those calls do. Select a frame for its exact function name and recorded paths. Show all calls restores the original stack depth. Narrow branches may be too small to see. Search includes every recorded function.</p>
+  <p>The overview keeps selected calls from this recording and folds intermediate frames, including repeated wrappers. Switch between Plain English and Function names without changing the selected branch. Hover over a frame or focus it with Tab to read the full recorded symbol. Select it for the recorded paths. Show all calls restores the original stack depth. Narrow branches may be too small to see. Search includes every recorded function.</p>
   <p>The four groups above the graph separate samples by the work on their stack. Each bar represents one worker in numerical order. The recording contains no timestamps for individual samples, so the order of activities in time is unknown.</p>
   <p>Self samples ended in the selected function itself. In the overview, calls hidden above a frame still count toward its width. Only samples that ended on that exact frame count as self.</p>
 </details>
@@ -6257,7 +6276,37 @@ function reveal(n){
   if(!paths.length)return;
   focus(paths[0]);
 }
+let functionLabels=false;
+const tip=$("symbolTip");
+function hideTip(){tip.hidden=true}
+function showTip(g,n,clientX){
+  const rect=g.getBoundingClientRect();
+  tip.querySelector("strong").textContent=pretty(n);
+  tip.querySelector("code").textContent=symbols[n.id]||"";
+  tip.querySelector("small").textContent=fmt(n.count)+" samples · "+pct(n.count,total)+" of selection · "+fmt(n.own)+" self";
+  tip.hidden=false;
+  const x=clientX??rect.left+rect.width/2;
+  const spaceAbove=rect.top-8;
+  const below=rect.bottom+8;
+  const y=spaceAbove>=tip.offsetHeight || spaceAbove>innerHeight-below ? spaceAbove-tip.offsetHeight : below;
+  tip.style.left=Math.max(8,Math.min(innerWidth-tip.offsetWidth-8,x-tip.offsetWidth/2))+"px";
+  tip.style.top=Math.max(8,Math.min(innerHeight-tip.offsetHeight-8,y))+"px";
+}
+function setLabels(useFunctions){
+  if(functionLabels===useFunctions)return;
+  functionLabels=useFunctions;
+  $("plainLabels").setAttribute("aria-pressed",!useFunctions);
+  $("functionLabels").setAttribute("aria-pressed",useFunctions);
+  const scroll=$("viewport").scrollTop;
+  draw();
+  $("viewport").scrollTop=scroll;
+}
+$("plainLabels").onclick=()=>setLabels(false);
+$("functionLabels").onclick=()=>setLabels(true);
+window.addEventListener("scroll",hideTip,true);
+window.addEventListener("blur",hideTip);
 function draw(){
+  hideTip();
   const svg=$("plot"),width=svg.clientWidth;
   if(!width)return;
   const step=width<520?27:31,font=width<520?10.5:12;
@@ -6284,21 +6333,25 @@ function draw(){
   for(const {n,x,w,d} of visible){
     const y=height-(d+1)*step, key=group[n.id]||"w";
     const color=palette[key][Math.min(palette[key].length-1,Math.max(0,d-(key==="w"?0:3)))];
-    const name=allCalls?title(n):pretty(n);
+    const name=functionLabels?title(n):pretty(n);
     const folded=!allCalls && n.id>=0 && !ordered(n).some(c=>c.count/root.count*width>=Math.min(14,width*.02)) && n.own<n.count;
     const prefix=folded?"+ ":"";
     const cap=Math.floor((w-11)/(font*.615));
     const count=pct(n.count,total);
     const candidates=[name+"  "+count,name];
-    if(!allCalls && short[n.id]==="_copy_to_iter") candidates.push("Pipe copy","Copy");
-    if(!allCalls && anchors.includes(short[n.id])) candidates.push( ["Send","Scan","Read"][anchors.indexOf(short[n.id])]);
-    if(!allCalls && short[n.id]==="find_folded_avx2") candidates.push("AVX2");
+    if(!functionLabels && short[n.id]==="_copy_to_iter") candidates.push("Pipe copy","Copy");
+    if(!functionLabels && anchors.includes(short[n.id])) candidates.push( ["Send","Scan","Read"][anchors.indexOf(short[n.id])]);
+    if(!functionLabels && short[n.id]==="find_folded_avx2") candidates.push("AVX2");
     const label=candidates.find(v=>(prefix+v).length<=cap);
     const text=label?prefix+label:cap>prefix.length+3?prefix+name.slice(0,cap-prefix.length-1)+"…":cap>=1?prefix.trim():"";
     const description=name+" · "+fmt(n.count)+" samples · "+count+" of selection · "+fmt(n.own)+" self";
     const g=element(svg,"g",{role:"button",tabindex:w>12?"0":"-1","aria-label":description});
     if(finding && !path(selected).includes(n) && n!==root)g.setAttribute("opacity",".35");
-    element(g,"title",{}).textContent=description+(n.id>=0?"\n"+symbols[n.id]:"");
+    if(n.id>=0)g.setAttribute("aria-label",description+" · "+symbols[n.id]);
+    g.onpointerenter=e=>{if(e.pointerType!=="touch")showTip(g,n,e.clientX)};
+    g.onpointerleave=hideTip;
+    g.onfocus=()=>showTip(g,n);
+    g.onblur=hideTip;
     const barWidth=Math.max(.6,w-1.8);
     element(g,"rect",{x:x+.9,y:y+1,width:barWidth,height:step-2,rx:3,fill:color,opacity:self && !n.own ? .51 : 1});
     if(self&&n.own)element(g,"rect",{x:x+w-barWidth*n.own/n.count-.9,y:y+step-5,width:barWidth*n.own/n.count,height:4,fill:"#d32469"});
@@ -6417,12 +6470,19 @@ function visibleCopy(){
 $("finding").onclick=()=>{finding=!finding;selected=finding?visibleCopy():null;render()};
 document.addEventListener("keydown",e=>{
   if(e.ctrlKey||e.altKey||e.metaKey)return;
+  if(e.key==="Escape" && !tip.hidden){e.preventDefault();hideTip();return}
   if(e.key==="Escape"){e.preventDefault();$("reset").click();$("query").blur()}
   if(e.target.matches("input,select"))return;
   if(e.key==="/"){e.preventDefault();$("query").focus()}
   if(e.key.toLowerCase()==="s")$("self").click();
 });
 build();
-window.addEventListener("resize",draw);
+let plotWidth=$("plot").clientWidth;
+window.addEventListener("resize",()=>{
+  if(plotWidth!==$("plot").clientWidth){
+    plotWidth=$("plot").clientWidth;
+    draw();
+  }
+});
 </script>
 </body></html>
