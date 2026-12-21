@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use crate::backends::BackendResult;
 use crate::process::{CommandRunner, CommandSpec};
@@ -54,6 +55,30 @@ pub trait FlamegraphRenderer {
     fn render(&self, request: &FlamegraphRequest) -> BackendResult<FlamegraphRenderResult>;
 }
 
+/// Writes a minimal companion HTML wrapper alongside `svg_path` that loads
+/// the SVG file directly via `<object type="image/svg+xml">`.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if `svg_path` has no valid file name or writing fails.
+pub fn write_flamegraph_html(svg_path: &Path, title: &str) -> io::Result<PathBuf> {
+    let file_name = svg_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid SVG file name"))?;
+    let html_path = if svg_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html"))
+    {
+        svg_path.with_file_name(format!("{file_name}.html"))
+    } else {
+        svg_path.with_extension("html")
+    };
+    let html = render::render_flamegraph_html(file_name, title);
+    std::fs::write(&html_path, html)?;
+    Ok(html_path)
+}
+
 /// Renders folded stacks to SVG in process using Hot Lap's native renderer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuiltinFlamegraphRenderer;
@@ -77,6 +102,7 @@ impl BuiltinFlamegraphRenderer {
         let mut svg = Vec::new();
         render::render_multi_lane_flamegraph(&options, &request.lanes, &mut svg)?;
         std::fs::write(&request.output, svg)?;
+        write_flamegraph_html(&request.output, &request.title)?;
         Ok(FlamegraphRenderResult { stderr: Vec::new() })
     }
 }
@@ -90,6 +116,7 @@ impl FlamegraphRenderer for BuiltinFlamegraphRenderer {
         let mut svg = Vec::new();
         render::render_flamegraph_from_str(&options, &request.folded_stacks, &mut svg)?;
         std::fs::write(&request.output, svg)?;
+        write_flamegraph_html(&request.output, &request.title)?;
         Ok(FlamegraphRenderResult { stderr: Vec::new() })
     }
 }
@@ -126,6 +153,7 @@ where
             .into());
         }
         std::fs::write(&request.output, &output.stdout)?;
+        write_flamegraph_html(&request.output, &request.title)?;
         Ok(FlamegraphRenderResult {
             stderr: output.stderr,
         })

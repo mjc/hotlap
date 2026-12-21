@@ -294,6 +294,9 @@ fn collect_manifest_artifacts(
         artifacts.push(layout.stacks_folded());
         if wrote_flamegraph {
             artifacts.push(layout.flamegraph_svg());
+            if layout.flamegraph_html().is_file() {
+                artifacts.push(layout.flamegraph_html());
+            }
         }
     }
     artifacts
@@ -576,6 +579,7 @@ fn write_flamegraph_svg(
     let mut svg = Vec::new();
     crate::flamegraph::render::render_flamegraph_from_str(&options, folded, &mut svg)?;
     std::fs::write(output, svg)?;
+    crate::flamegraph::write_flamegraph_html(output, title)?;
     Ok(())
 }
 

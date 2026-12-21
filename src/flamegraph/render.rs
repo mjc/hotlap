@@ -642,6 +642,52 @@ fn validate_render_options(options: &RenderOptions) -> io::Result<()> {
     Ok(())
 }
 
+/// Renders a minimal HTML wrapper that loads the sibling SVG file directly
+/// via `<object type="image/svg+xml">` while preserving interactivity and
+/// matching the Wave 1 light/dark page background.
+#[must_use]
+pub fn render_flamegraph_html(svg_filename: &str, title: &str) -> String {
+    let escaped_title = escape_xml(title);
+    let escaped_label = escape_xml(svg_filename);
+    let mut href = String::with_capacity(svg_filename.len());
+    for byte in svg_filename.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            href.push(char::from(byte));
+        } else {
+            let _ = write!(href, "%{byte:02X}");
+        }
+    }
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{escaped_title}</title>
+<style>
+:root {{ color-scheme: light dark; }}
+body {{ margin: 0; padding: 16px; background: #fff; font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; }}
+main {{ max-width: 1248px; margin: 0 auto; }}
+object {{ display: block; width: 100%; border: 0; }}
+a {{ color: #085ac4; }}
+@media (prefers-color-scheme: dark) {{
+  body {{ background: #141c28; }}
+  a {{ color: #8acaff; }}
+}}
+</style>
+</head>
+<body>
+<main>
+<object data="{href}" type="image/svg+xml" aria-label="{escaped_title}">
+<a href="{href}">Open {escaped_label}</a>
+</object>
+</main>
+</body>
+</html>
+"#
+    )
+}
+
 /// Renders an iterator of folded stack lines into an SVG flamegraph.
 ///
 /// # Errors

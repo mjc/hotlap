@@ -26,6 +26,27 @@ fn builtin_renderer_writes_analyzable_interactive_svg() {
     let profile = parse_flamegraph(&svg).expect("parse rendered svg");
     assert_eq!(profile.total_samples, 100);
     assert_eq!(profile.any_syscall_samples, 30);
+
+    let html = std::fs::read_to_string(root.path().join("flamegraph.html")).expect("read html");
+    assert!(html.contains(r#"<object data="flamegraph.svg" type="image/svg+xml""#));
+    assert!(html.contains("<title>CPU profile</title>"));
+    assert!(html.contains("prefers-color-scheme: dark"));
+}
+
+#[test]
+fn companion_html_escapes_title_and_percent_encodes_svg_filename() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let output = root.path().join("cpu #1 profile.svg");
+    BuiltinFlamegraphRenderer
+        .render(&FlamegraphRequest {
+            title: "CPU <main> & io".to_string(),
+            folded_stacks: "app;work 10\n".to_string(),
+            output: output.clone(),
+        })
+        .expect("render");
+    let html = std::fs::read_to_string(root.path().join("cpu #1 profile.html")).expect("html");
+    assert!(html.contains(r#"data="cpu%20%231%20profile.svg""#));
+    assert!(html.contains("<title>CPU &lt;main&gt; &amp; io</title>"));
 }
 
 #[test]
@@ -41,6 +62,7 @@ fn builtin_renderer_rejects_empty_folded_input_without_writing_output() {
         .expect_err("empty folded stacks should fail");
     assert!(error.to_string().contains("No stack counts found"));
     assert!(!output.exists());
+    assert!(!root.path().join("flamegraph.html").exists());
 }
 
 #[test]
