@@ -45,7 +45,6 @@ impl AnalysisSourceKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FrameNormalization {
     Standalone,
-    NativeLane,
     TaskLane,
     StitchedLane,
 }
@@ -55,9 +54,10 @@ impl FrameNormalization {
         match source.lane.as_deref() {
             Some("tasks_busy" | "tasks_scheduled") => Self::TaskLane,
             Some("stitched_os_threads") => Self::StitchedLane,
-            Some("os_threads") => Self::NativeLane,
-            _ if source.scope.as_deref() == Some("tasks_busy")
-                || source.scope.as_deref() == Some("tasks_scheduled") =>
+            _ if matches!(
+                source.scope.as_deref(),
+                Some("tasks_busy" | "tasks_scheduled")
+            ) =>
             {
                 Self::TaskLane
             }
@@ -68,8 +68,9 @@ impl FrameNormalization {
 
     fn normalize(self, raw_frame: &str) -> Cow<'_, str> {
         match self {
-            Self::Standalone => Cow::Borrowed(raw_frame),
-            Self::NativeLane => Cow::Borrowed(deannotate(raw_frame)),
+            // Apply annotation stripping consistently with render_flamegraph_from_str
+            // while keeping %3B/%25 escaping literal for unknown standalone sources.
+            Self::Standalone => Cow::Borrowed(deannotate(raw_frame)),
             Self::TaskLane => Cow::Owned(task_frame_text(raw_frame)),
             Self::StitchedLane => {
                 if raw_frame.starts_with("[task] ") {
@@ -229,6 +230,12 @@ impl ProfileAnalysis {
             warnings
                 .push("unit is unspecified; SVG title labels may be scaled or rounded".to_owned());
         }
+        let quantity = match parsed.lane.as_deref().or(parsed.scope.as_deref()) {
+            Some("tasks_busy") => "task_busy_time",
+            Some("tasks_scheduled") => "task_scheduled_wait",
+            Some("stitched_os_threads") => "stitched_blocked_time",
+            _ => UNKNOWN_VALUE,
+        };
         let profile = parsed.profile;
         Self {
             schema_version: PROFILE_REPORT_SCHEMA_VERSION,
@@ -237,7 +244,7 @@ impl ProfileAnalysis {
                 path: path.display().to_string(),
                 lane: parsed.lane,
                 scope: parsed.scope,
-                quantity: UNKNOWN_VALUE.to_owned(),
+                quantity: quantity.to_owned(),
                 unit,
                 count_basis: "legacy_svg_ranges".to_owned(),
                 event_kind: UNKNOWN_VALUE.to_owned(),
@@ -348,6 +355,11 @@ impl<'a> FoldedAccumulator<'a> {
                 )));
             }
             let frame = self.normalization.normalize(raw_frame);
+            if frame.is_empty() {
+                return Err(invalid_data(format!(
+                    "line {line_number}: empty frame in stack after normalization"
+                )));
+            }
             depth += 1;
             leaf = Some(frame.clone());
             let raw_entry = self.raw_depth_counts.entry(frame.clone()).or_insert(0);
@@ -515,7 +527,6 @@ pub enum ResolvedAnalysisInput {
         source: AnalysisSource,
         capabilities: AnalysisCapabilities,
         warnings: Vec<String>,
-        apply_native_deannotate: bool,
     },
     LegacySvg {
         path: PathBuf,
@@ -573,15 +584,9 @@ pub fn analyze_input(input: &Path, lane: Option<&str>) -> io::Result<ProfileAnal
             source,
             capabilities,
             warnings,
-            apply_native_deannotate,
         } => {
             let folded = std::fs::read_to_string(&path)?;
-            let normalization = match FrameNormalization::from_source(&source) {
-                FrameNormalization::Standalone if apply_native_deannotate => {
-                    FrameNormalization::NativeLane
-                }
-                other => other,
-            };
+            let normalization = FrameNormalization::from_source(&source);
             analyze_folded_stacks_inner(&folded, source, capabilities, normalization, warnings)
         }
         ResolvedAnalysisInput::LegacySvg { path, lane } => {
@@ -610,7 +615,8 @@ pub fn validate_diff_compatibility(
     if before.unit != UNKNOWN_VALUE && after.unit != UNKNOWN_VALUE && before.unit != after.unit {
         return Err(invalid_data(format!(
             "cannot diff incompatible units: '{}' vs '{}'",
-            before.unit, after.unit
+            printable_field(&before.unit),
+            printable_field(&after.unit)
         )));
     }
     if before.quantity != UNKNOWN_VALUE
@@ -619,14 +625,17 @@ pub fn validate_diff_compatibility(
     {
         return Err(invalid_data(format!(
             "cannot diff incompatible quantities: '{}' vs '{}'",
-            before.quantity, after.quantity
+            printable_field(&before.quantity),
+            printable_field(&after.quantity)
         )));
     }
     if let (Some(left), Some(right)) = (before.scope.as_deref(), after.scope.as_deref())
         && left != right
     {
         return Err(invalid_data(format!(
-            "cannot diff incompatible scopes: '{left}' vs '{right}'"
+            "cannot diff incompatible scopes: '{}' vs '{}'",
+            printable_field(left),
+            printable_field(right)
         )));
     }
     Ok(())
@@ -884,7 +893,8 @@ fn resolve_directory_input(dir: &Path, lane: Option<&str>) -> io::Result<Resolve
         None => None,
     };
     let summary_json = read_optional_json(&layout.summary_json())?;
-    let missing_declared = collect_missing_declared_folded(dir, manifest_header.as_ref())?;
+    let (missing_declared, unrecognized_declared) =
+        collect_declared_folded(dir, manifest_header.as_ref())?;
 
     let mut available = Vec::new();
     for &(lane_id, file_name) in FOLDED_LANE_FILES {
@@ -909,12 +919,26 @@ fn resolve_directory_input(dir: &Path, lane: Option<&str>) -> io::Result<Resolve
         if !missing_declared.is_empty() {
             return Err(missing_declared_error(dir, &layout, &missing_declared));
         }
+        if !unrecognized_declared.is_empty() {
+            return Err(unrecognized_declared_error(
+                dir,
+                &layout,
+                &unrecognized_declared,
+            ));
+        }
         if !available.is_empty() {
             return Err(unknown_lane_error(dir, &available, requested));
         }
     } else {
         if !missing_declared.is_empty() {
             return Err(missing_declared_error(dir, &layout, &missing_declared));
+        }
+        if !unrecognized_declared.is_empty() {
+            return Err(unrecognized_declared_error(
+                dir,
+                &layout,
+                &unrecognized_declared,
+            ));
         }
         if !available.is_empty() {
             let is_multi_lane = available.len() > 1
@@ -969,7 +993,6 @@ fn build_folded_resolution(
         source,
         capabilities,
         warnings,
-        apply_native_deannotate: true,
     })
 }
 
@@ -977,22 +1000,45 @@ fn validate_manifest_header(
     path: &Path,
     value: &serde_json::Value,
 ) -> io::Result<RunManifestHeader> {
-    serde_json::from_value::<RunManifestHeader>(value.clone()).map_err(|error| {
+    if value
+        .get("artifacts")
+        .is_some_and(serde_json::Value::is_null)
+    {
+        return Err(invalid_data(format!(
+            "invalid manifest metadata in '{}': 'artifacts' must be an array of paths, not null",
+            printable_field(&path.display().to_string())
+        )));
+    }
+    let header = serde_json::from_value::<RunManifestHeader>(value.clone()).map_err(|error| {
         invalid_data(format!(
-            "invalid manifest metadata in '{}': {error}",
-            path.display()
+            "invalid manifest metadata in '{}': {}",
+            printable_field(&path.display().to_string()),
+            printable_field(&error.to_string())
         ))
-    })
+    })?;
+    if let Some(entries) = &header.artifacts {
+        for raw in entries {
+            if raw.trim().is_empty() || Path::new(raw).file_name().is_none() {
+                return Err(invalid_data(format!(
+                    "invalid manifest metadata in '{}': invalid artifact path '{}'",
+                    printable_field(&path.display().to_string()),
+                    printable_field(raw)
+                )));
+            }
+        }
+    }
+    Ok(header)
 }
 
-fn collect_missing_declared_folded(
+fn collect_declared_folded(
     dir: &Path,
     header: Option<&RunManifestHeader>,
-) -> io::Result<Vec<String>> {
+) -> io::Result<(Vec<String>, Vec<String>)> {
     let Some(entries) = header.and_then(|h| h.artifacts.as_deref()) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     let mut missing = Vec::new();
+    let mut unrecognized = Vec::new();
     for raw in entries {
         let Some(file_name) = Path::new(raw).file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -1005,25 +1051,56 @@ fn collect_missing_declared_folded(
             continue;
         }
         let candidate = dir.join(file_name);
-        if matches!(inspect_source_path(&candidate)?, PathKind::Missing) {
-            missing.push(file_name.to_owned());
+        match inspect_source_path(&candidate)? {
+            PathKind::Missing => missing.push(file_name.to_owned()),
+            PathKind::File => {
+                if !FOLDED_LANE_FILES
+                    .iter()
+                    .any(|&(_, known)| known == file_name)
+                {
+                    unrecognized.push(file_name.to_owned());
+                }
+            }
         }
     }
     missing.sort();
     missing.dedup();
-    Ok(missing)
+    unrecognized.sort();
+    unrecognized.dedup();
+    Ok((missing, unrecognized))
 }
 
 fn missing_declared_error(dir: &Path, layout: &ArtifactLayout, missing: &[String]) -> io::Error {
+    let names = missing
+        .iter()
+        .map(|name| printable_field(name))
+        .collect::<Vec<_>>()
+        .join(", ");
     io::Error::new(
         io::ErrorKind::NotFound,
         format!(
-            "source stacks ({}) declared in run.json are missing from '{}'; pass '{}' explicitly to use legacy SVG fallback",
-            missing.join(", "),
-            dir.display(),
-            layout.flamegraph_svg().display()
+            "source stacks ({names}) declared in run.json are missing from '{}'; pass '{}' explicitly to use legacy SVG fallback",
+            printable_field(&dir.display().to_string()),
+            printable_field(&layout.flamegraph_svg().display().to_string())
         ),
     )
+}
+
+fn unrecognized_declared_error(
+    dir: &Path,
+    layout: &ArtifactLayout,
+    unrecognized: &[String],
+) -> io::Error {
+    let names = unrecognized
+        .iter()
+        .map(|name| printable_field(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    invalid_data(format!(
+        "source stacks ({names}) declared in run.json in '{}' use an unrecognized lane filename; pass the .folded file directly or '{}' explicitly for legacy SVG fallback",
+        printable_field(&dir.display().to_string()),
+        printable_field(&layout.flamegraph_svg().display().to_string())
+    ))
 }
 
 fn unknown_lane_error(
@@ -1037,8 +1114,9 @@ fn unknown_lane_error(
         .collect::<Vec<_>>()
         .join(", ");
     invalid_data(format!(
-        "unknown lane '{requested}' in '{}' (available lanes: {ids})",
-        dir.display()
+        "unknown lane '{}' in '{}' (available lanes: {ids})",
+        printable_field(requested),
+        printable_field(&dir.display().to_string())
     ))
 }
 
@@ -1097,7 +1175,6 @@ fn resolve_file_input(path: &Path, lane: Option<&str>) -> io::Result<ResolvedAna
             source: AnalysisSource::standalone_folded(path),
             capabilities: AnalysisCapabilities::standalone_folded(),
             warnings: Vec::new(),
-            apply_native_deannotate: false,
         })
     }
 }
@@ -1125,52 +1202,36 @@ fn build_dir_metadata(
     let mut capabilities = AnalysisCapabilities::standalone_folded();
     let mut warnings = Vec::new();
 
-    if matches!(
-        lane_id,
-        "tasks_busy" | "tasks_scheduled" | "stitched_os_threads"
-    ) {
-        if let Some(has_symbols) = read_requested_symbols(run_json) {
-            capabilities.has_symbols = Some(has_symbols);
-        }
-        capabilities.has_async_tasks = true;
-        capabilities.has_sched_waits = matches!(lane_id, "tasks_scheduled" | "stitched_os_threads");
-        capabilities.has_loss_metadata =
-            summary_json.is_some_and(|summary| has_valid_u64_field(summary, "dropped_events"));
-        let (quantity, event_kind) = match lane_id {
-            "tasks_busy" => ("task_busy_time", "task_busy"),
-            "tasks_scheduled" => ("task_scheduled_time", "task_scheduled"),
-            _ => ("stitched_blocked_time", "stitched_os_threads"),
-        };
-        return Ok((
-            AnalysisSource {
-                kind: AnalysisSourceKind::FoldedStacks,
-                path: path.display().to_string(),
-                lane: reported_lane.map(str::to_owned),
-                scope: Some(lane_id.to_owned()),
-                quantity: quantity.to_owned(),
-                unit: "nanoseconds".to_owned(),
-                count_basis: "duration".to_owned(),
-                event_kind: event_kind.to_owned(),
-            },
-            capabilities,
-            warnings,
-        ));
-    }
-
-    let os_run_owned;
-    let os_summary_owned;
     let is_dual = run_json
         .and_then(|v| v.get("record_target"))
         .and_then(serde_json::Value::as_str)
         == Some("command_dual");
+
+    if matches!(
+        lane_id,
+        "tasks_busy" | "tasks_scheduled" | "stitched_os_threads"
+    ) {
+        return build_async_lane_metadata(
+            dir,
+            path,
+            reported_lane,
+            lane_id,
+            is_dual,
+            run_json,
+            summary_json,
+            capabilities,
+            warnings,
+        );
+    }
+
+    let os_run_owned;
+    let os_summary_owned;
+    // Never fall back to root Tokio run.json/summary.json for dual os_threads stacks.
     let (eff_run, eff_summary) = if is_dual && lane_id == "os_threads" {
         let os_dir = dir.join("os_threads");
         os_run_owned = read_optional_json(&os_dir.join(artifacts::RUN_JSON))?;
         os_summary_owned = read_optional_json(&os_dir.join(artifacts::SUMMARY_JSON))?;
-        (
-            os_run_owned.as_ref().or(run_json),
-            os_summary_owned.as_ref().or(summary_json),
-        )
+        (os_run_owned.as_ref(), os_summary_owned.as_ref())
     } else {
         (run_json, summary_json)
     };
@@ -1210,6 +1271,12 @@ fn build_dir_metadata(
         .or_else(|| {
             if (is_dual || profile_kind == Some("async")) && lane_id == "os_threads" {
                 Some("os_threads".to_owned())
+            } else if backend == Some("offcpu") || profile_kind == Some("offcpu") {
+                Some("workload_process_and_threads".to_owned())
+            } else if backend == Some("linux_perf")
+                || (backend == Some("macos_xctrace") && profile_kind == Some("cpu"))
+            {
+                Some("cpu".to_owned())
             } else {
                 reported_lane.map(str::to_owned)
             }
@@ -1223,6 +1290,56 @@ fn build_dir_metadata(
             quantity: quantity.to_owned(),
             unit: unit.to_owned(),
             count_basis: count_basis.to_owned(),
+            event_kind: event_kind.to_owned(),
+        },
+        capabilities,
+        warnings,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_async_lane_metadata(
+    dir: &Path,
+    path: &Path,
+    reported_lane: Option<&str>,
+    lane_id: &str,
+    is_dual: bool,
+    run_json: Option<&serde_json::Value>,
+    summary_json: Option<&serde_json::Value>,
+    mut capabilities: AnalysisCapabilities,
+    warnings: Vec<String>,
+) -> io::Result<(AnalysisSource, AnalysisCapabilities, Vec<String>)> {
+    let os_run_owned;
+    let symbol_manifest = if is_dual && lane_id == "stitched_os_threads" {
+        let os_dir = dir.join("os_threads");
+        os_run_owned = read_optional_json(&os_dir.join(artifacts::RUN_JSON))?;
+        os_run_owned.as_ref()
+    } else {
+        run_json
+    };
+    if let Some(has_symbols) = read_requested_symbols(symbol_manifest) {
+        capabilities.has_symbols = Some(has_symbols);
+    }
+    capabilities.has_async_tasks = true;
+    capabilities.has_sched_waits = matches!(lane_id, "tasks_scheduled" | "stitched_os_threads");
+    // Console dropped_events covers only the two console-derived task lanes,
+    // never scheduler/stitch inputs for stitched_os_threads.
+    capabilities.has_loss_metadata = matches!(lane_id, "tasks_busy" | "tasks_scheduled")
+        && summary_json.is_some_and(|summary| has_valid_u64_field(summary, "dropped_events"));
+    let (quantity, event_kind) = match lane_id {
+        "tasks_busy" => ("task_busy_time", "task_busy"),
+        "tasks_scheduled" => ("task_scheduled_wait", "task_scheduled"),
+        _ => ("stitched_blocked_time", "stitched_os_threads"),
+    };
+    Ok((
+        AnalysisSource {
+            kind: AnalysisSourceKind::FoldedStacks,
+            path: path.display().to_string(),
+            lane: reported_lane.map(str::to_owned),
+            scope: Some(lane_id.to_owned()),
+            quantity: quantity.to_owned(),
+            unit: "nanoseconds".to_owned(),
+            count_basis: "duration".to_owned(),
             event_kind: event_kind.to_owned(),
         },
         capabilities,
@@ -1261,19 +1378,14 @@ fn extract_backend_metadata<'a>(
                 .and_then(|m| m.get("event"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(UNKNOWN_VALUE);
-            let unit = match event {
-                "cycles" => "cycles",
-                "cpu-clock" | "task-clock" => "nanoseconds",
-                _ => summary_unit.unwrap_or(UNKNOWN_VALUE),
+            let (quantity, unit) = match event {
+                "cycles" => ("cpu_cycles", "cycles"),
+                "cpu-clock" | "task-clock" => ("cpu_time", "nanoseconds"),
+                _ => (UNKNOWN_VALUE, summary_unit.unwrap_or(UNKNOWN_VALUE)),
             };
-            ("cpu_time", unit, "period_weight", event)
+            (quantity, unit, "period_weight", event)
         }
         Some("macos_xctrace") => {
-            let quantity = match profile_kind {
-                Some("offcpu" | "async") => "offcpu_time",
-                Some("cpu") => "cpu_time",
-                _ => UNKNOWN_VALUE,
-            };
             let unit = if let Some(unit) = summary_unit {
                 unit
             } else if profile_kind == Some("cpu") {
@@ -1288,6 +1400,16 @@ fn extract_backend_metadata<'a>(
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(UNKNOWN_VALUE)
             };
+            let quantity = match profile_kind {
+                Some("offcpu" | "async") => "off_cpu_wait",
+                Some("cpu") => match unit {
+                    "nanoseconds" => "cpu_time",
+                    "cycles" => "cpu_cycles",
+                    "samples" => "sample_count",
+                    _ => UNKNOWN_VALUE,
+                },
+                _ => UNKNOWN_VALUE,
+            };
             let basis = if unit == "samples" {
                 "samples"
             } else {
@@ -1296,7 +1418,7 @@ fn extract_backend_metadata<'a>(
             (quantity, unit, basis, profile_kind.unwrap_or(UNKNOWN_VALUE))
         }
         Some("offcpu") => (
-            "offcpu_time",
+            "off_cpu_wait",
             summary_unit.unwrap_or(UNKNOWN_VALUE),
             "weight",
             profile_kind.unwrap_or("offcpu"),
@@ -1310,8 +1432,13 @@ fn extract_backend_metadata<'a>(
                 })
                 .unwrap_or(UNKNOWN_VALUE);
             let quantity = match profile_kind {
-                Some("cpu") => "cpu_time",
-                Some("offcpu") => "offcpu_time",
+                Some("cpu") => match unit {
+                    "nanoseconds" => "cpu_time",
+                    "cycles" => "cpu_cycles",
+                    "samples" => "sample_count",
+                    _ => UNKNOWN_VALUE,
+                },
+                Some("offcpu") => "off_cpu_wait",
                 _ => UNKNOWN_VALUE,
             };
             (
@@ -1371,12 +1498,14 @@ fn parse_folded_line_exact(line: &str, line_number: usize) -> io::Result<(&str, 
     }
     if raw_weight.is_empty() || !raw_weight.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(invalid_data(format!(
-            "line {line_number}: invalid integer weight '{raw_weight}'"
+            "line {line_number}: invalid integer weight '{}'",
+            printable_field(raw_weight)
         )));
     }
     let weight = raw_weight.parse::<u64>().map_err(|error| {
         invalid_data(format!(
-            "line {line_number}: invalid weight '{raw_weight}': {error}"
+            "line {line_number}: invalid weight '{}': {error}",
+            printable_field(raw_weight)
         ))
     })?;
     Ok((stack, weight))

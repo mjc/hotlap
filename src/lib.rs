@@ -1668,7 +1668,6 @@ fn dispatch_report_mode(
         FlamegraphReportCommand::Summary => render_flamegraph_categories(&report.categories, json),
         FlamegraphReportCommand::Diff { other, .. } => {
             let other_report = analysis::analyze_input(other, lane)?;
-            analysis::validate_diff_compatibility(&report.source, &other_report.source)?;
             if !json {
                 for warning in &other_report.warnings {
                     if !report.warnings.contains(warning) {
@@ -1677,14 +1676,14 @@ fn dispatch_report_mode(
                     }
                 }
             }
-            let other_entries = if mode.uses_self_samples() {
-                &other_report.self_samples
-            } else {
-                &other_report.inclusive
-            };
-            let mut deltas = diff_flamegraphs(entries, other_entries, min_percent);
-            deltas.truncate(limit);
-            render_flamegraph_deltas(&deltas, json)
+            diff_reports(
+                report,
+                &other_report,
+                mode.uses_self_samples(),
+                limit,
+                min_percent,
+                json,
+            )
         }
     }
 }
@@ -1753,15 +1752,40 @@ fn analyze_flamegraph_for_cli(command: &AnalyzeFlamegraphArgs) -> backends::Back
                 parse_report_lane_with_metadata(&other_svg, None)?,
                 &other_path,
             );
-            let mut deltas = diff_flamegraphs(
-                &report.inclusive,
-                &other_report.inclusive,
+            diff_reports(
+                &report,
+                &other_report,
+                false,
+                command.limit,
                 command.min_percent,
-            );
-            deltas.truncate(command.limit);
-            render_flamegraph_deltas(&deltas, command.json)
+                command.json,
+            )
         }
     }
+}
+
+fn diff_reports(
+    before: &analysis::ProfileAnalysis,
+    after: &analysis::ProfileAnalysis,
+    use_self: bool,
+    limit: usize,
+    min_percent: f64,
+    json: bool,
+) -> backends::BackendResult<String> {
+    analysis::validate_diff_compatibility(&before.source, &after.source)?;
+    let before_entries = if use_self {
+        &before.self_samples
+    } else {
+        &before.inclusive
+    };
+    let after_entries = if use_self {
+        &after.self_samples
+    } else {
+        &after.inclusive
+    };
+    let mut deltas = diff_flamegraphs(before_entries, after_entries, min_percent);
+    deltas.truncate(limit);
+    render_flamegraph_deltas(&deltas, json)
 }
 
 fn render_flamegraph_entries(

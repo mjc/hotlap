@@ -24,7 +24,9 @@ pub(crate) fn task_frame_text(frame: &str) -> String {
 
 pub(crate) fn deannotate(function: &str) -> &str {
     for suffix in ["_[k]", "_[w]", "_[i]", "_[j]"] {
-        if let Some(stripped) = function.strip_suffix(suffix) {
+        if let Some(stripped) = function.strip_suffix(suffix)
+            && !stripped.is_empty()
+        {
             return stripped;
         }
     }

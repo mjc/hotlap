@@ -550,10 +550,23 @@ fn malformed_manifest_and_non_file_sources_never_fall_back_to_svg() {
     .unwrap();
     assert!(analyze_input(dir.path(), None).is_err());
 
-    // Unrecognized folded filename declared in artifacts.
+    // Unrecognized folded filename declared in artifacts (missing AND present valid/malformed).
     std::fs::write(
         dir.path().join("run.json"),
-        r#"{"actual_backend":"linux_perf","artifacts":["custom.folded"]}"#,
+        r#"{"actual_backend":"linux_perf","artifacts":["custom.folded","flamegraph.svg"]}"#,
+    )
+    .unwrap();
+    assert!(analyze_input(dir.path(), None).is_err());
+    std::fs::write(dir.path().join("custom.folded"), "main;work 100\n").unwrap();
+    assert!(analyze_input(dir.path(), None).is_err());
+    std::fs::write(dir.path().join("custom.folded"), "not valid folded\n").unwrap();
+    assert!(analyze_input(dir.path(), None).is_err());
+    std::fs::remove_file(dir.path().join("custom.folded")).unwrap();
+
+    // Explicit null artifacts list is malformed.
+    std::fs::write(
+        dir.path().join("run.json"),
+        r#"{"actual_backend":"linux_perf","artifacts":null}"#,
     )
     .unwrap();
     assert!(analyze_input(dir.path(), None).is_err());
@@ -651,6 +664,7 @@ fn missing_xctrace_summary_reports_unknown_unit_and_warning() {
     )
     .unwrap();
     let report = analyze_input(dir.path(), None).unwrap();
+    assert_eq!(report.source.quantity, "unknown");
     assert_eq!(report.source.unit, "unknown");
     assert!(
         report
@@ -785,4 +799,83 @@ fn text_output_sanitizes_control_and_bidi_chars_and_shows_raw_depth() {
         "{:?}",
         svg_report.warnings
     );
+}
+
+#[test]
+fn round_two_quantity_dual_isolation_and_standalone_deannotate() {
+    // 1. Dual os_threads never inherits root Tokio summary scope or manifest,
+    //    and stitched_os_threads reads symbols from os_threads/run.json without Tokio loss flag.
+    let dual_dir = tempfile::tempdir().unwrap();
+    write_dual_async_fixture(dual_dir.path());
+    std::fs::write(
+        dual_dir.path().join("summary.json"),
+        r#"{"scope":"tasks","dropped_events":0}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dual_dir.path().join("os_threads/run.json"),
+        serde_json::json!({
+            "actual_backend": "macos_xctrace",
+            "profile_kind": "async",
+            "measurement": { "weight_unit": "nanoseconds" },
+            "requested_controls": { "symbols": false },
+            "artifacts": ["stacks.folded"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dual_dir.path().join("stacks.stitched.folded"),
+        "worker;[task] a;poll 25\n",
+    )
+    .unwrap();
+    let os_threads = analyze_input(dual_dir.path(), Some("os_threads")).unwrap();
+    assert_eq!(os_threads.source.scope.as_deref(), Some("os_threads"));
+    assert_eq!(os_threads.source.quantity, "off_cpu_wait");
+    let stitched = analyze_input(dual_dir.path(), Some("stitched_os_threads")).unwrap();
+    assert!(!stitched.capabilities.has_loss_metadata);
+    assert_eq!(stitched.capabilities.has_symbols, Some(false));
+    let sched = analyze_input(dual_dir.path(), Some("tasks_scheduled")).unwrap();
+    assert_eq!(sched.source.quantity, "task_scheduled_wait");
+
+    // When os_threads/run.json is absent too, do not borrow Tokio root metadata.
+    std::fs::remove_file(dual_dir.path().join("os_threads/run.json")).unwrap();
+    let os_missing = analyze_input(dual_dir.path(), Some("os_threads")).unwrap();
+    assert_eq!(os_missing.source.scope.as_deref(), Some("os_threads"));
+    assert_eq!(os_missing.source.unit, "unknown");
+    assert!(!os_missing.capabilities.has_loss_metadata);
+
+    // 2. Quantity alignment with capture schema: cycles -> cpu_cycles, default -> unknown,
+    //    missing-summary xctrace cpu -> unknown.
+    let perf_cycles = tempfile::tempdir().unwrap();
+    std::fs::write(perf_cycles.path().join("stacks.folded"), "main;work 10\n").unwrap();
+    std::fs::write(
+        perf_cycles.path().join("run.json"),
+        r#"{"actual_backend":"linux_perf","profile_kind":"cpu","measurement":{"event":"cycles"}}"#,
+    )
+    .unwrap();
+    let pc = analyze_input(perf_cycles.path(), None).unwrap();
+    assert_eq!(pc.source.quantity, "cpu_cycles");
+    assert_eq!(pc.source.scope.as_deref(), Some("cpu"));
+
+    // 3. Standalone .folded deannotates consistently with directory analysis,
+    //    and bare annotation suffixes never normalize to "".
+    let native_dir = tempfile::tempdir().unwrap();
+    let folded_path = native_dir.path().join("stacks.folded");
+    std::fs::write(&folded_path, "outer;inner_[i];_[i] 10\n").unwrap();
+    let from_dir = analyze_input(native_dir.path(), None).unwrap();
+    let from_file = analyze_input(&folded_path, None).unwrap();
+    assert_eq!(from_dir.inclusive, from_file.inclusive);
+    assert!(from_file.inclusive.iter().any(|e| e.name == "inner"));
+    assert!(from_file.self_samples.iter().any(|e| e.name == "_[i]"));
+    assert!(!from_file.inclusive.iter().any(|e| e.name.is_empty()));
+
+    // 4. Error diagnostics sanitize control/bidi characters.
+    let mut bad_a = AnalysisSource::standalone_folded(Path::new("a.folded"));
+    let mut bad_b = AnalysisSource::standalone_folded(Path::new("b.folded"));
+    bad_a.unit = "ns\x1b[31m".to_owned();
+    bad_b.unit = "cycles\u{202e}".to_owned();
+    let err = hotlap::analysis::validate_diff_compatibility(&bad_a, &bad_b).unwrap_err();
+    assert!(!err.to_string().contains('\x1b'), "{err:?}");
+    assert!(!err.to_string().contains('\u{202e}'), "{err:?}");
 }
