@@ -911,7 +911,7 @@ fn collect_stitched_lane(
         return Ok(None);
     }
     let layout = &task_result.layout;
-    let dst = layout.raw_profile("task-stitch.jsonl");
+    let dst = layout.raw_profile("task-stitch.hstl");
     if std::fs::rename(os_stitch_log, &dst).is_err() {
         std::fs::copy(os_stitch_log, &dst)?;
     }
@@ -925,7 +925,7 @@ fn collect_stitched_lane(
         Ok((stitched_folded, stats)) => {
             if stats.truncated_tail_dropped {
                 task_result.manifest.diagnostics.push(
-                    "task stitch warning: ignored truncated trailing JSONL line (call TaskStitchRecorder::flush() on shutdown)"
+                    "task stitch warning: ignored truncated trailing stitch record (call TaskStitchRecorder::flush() on shutdown)"
                         .to_owned(),
                 );
             }
