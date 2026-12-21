@@ -1929,6 +1929,269 @@ fn summarize_command_computes_json_from_raw_perfdata_when_summaries_are_missing(
     assert_eq!(summary["total_count"], 1);
 }
 
+fn tiny_hstl_v2_chunk16() -> Vec<u8> {
+    let base_ns = 1_700_000_000_000_000_000_u128;
+    let mut out = vec![0_u8; 32];
+    out[0..4].copy_from_slice(b"HSTL");
+    out[4] = 2;
+    out[8..24].copy_from_slice(&base_ns.to_le_bytes());
+    out[24..28].copy_from_slice(&1_u32.to_le_bytes());
+    out[28..32].copy_from_slice(&1_u32.to_le_bytes());
+
+    for (id, label) in [(0_u32, "fast_task"), (1_u32, "slow_task")] {
+        out.push(1); // TAG_LABEL_DEF
+        out.extend_from_slice(&id.to_le_bytes());
+        out.extend_from_slice(&u16::try_from(label.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.push(5); // TAG_TID_DEF
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&42_u64.to_le_bytes());
+
+    out.push(7); // TAG_POLL_CHUNK_16
+    out.push(0);
+    out.extend_from_slice(&0_u16.to_le_bytes());
+    out.extend_from_slice(&3_u32.to_le_bytes());
+    out.extend_from_slice(&1_000_u64.to_le_bytes());
+    for &(start_off, dur_ns, task_id, label_id) in &[
+        (0_u32, 200_000_u32, 1_u32, 0_u32),
+        (500_000, 600_000, 1, 0),
+        (2_000_000, 6_000_000, 2, 1),
+    ] {
+        out.extend_from_slice(&start_off.to_le_bytes());
+        out.extend_from_slice(&dur_ns.to_le_bytes());
+        out.extend_from_slice(&task_id.to_le_bytes());
+        out.extend_from_slice(&label_id.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn summarize_and_parse_hstl_commands_summarize_binary_and_jsonl_stitch_logs() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let hstl_path = root.path().join("profile.raw.task-stitch.hstl");
+    std::fs::write(&hstl_path, tiny_hstl_v2_chunk16()).expect("write hstl");
+
+    // 1. `hotlap plumbing summarize <file.hstl>` (text & JSON)
+    let text_out = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        hstl_path.to_str().unwrap(),
+    ])
+    .expect("summarize hstl file");
+    assert!(text_out.stdout.contains("polls=3"), "{}", text_out.stdout);
+    assert!(text_out.stdout.contains("slow_task"), "{}", text_out.stdout);
+    assert!(text_out.stdout.contains("fast_task"), "{}", text_out.stdout);
+
+    let json_out = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        "--json",
+        hstl_path.to_str().unwrap(),
+    ])
+    .expect("summarize hstl json");
+    let parsed: serde_json::Value = serde_json::from_str(&json_out.stdout).expect("valid json");
+    assert_eq!(parsed["overall"]["count"], 3);
+    assert_eq!(parsed["overall"]["max_ns"], 6_000_000);
+    assert_eq!(parsed["overall"]["long_polls"]["1000000"], 1);
+    assert_eq!(parsed["overall"]["long_polls"]["5000000"], 1);
+    assert_eq!(parsed["overall"]["long_polls"]["10000000"], 0);
+    assert_eq!(parsed["by_task"].as_array().unwrap().len(), 2);
+
+    // 2. `hotlap plumbing summarize <stitch-artifact-dir>` fallback
+    let dir_out = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        "--json",
+        root.path().to_str().unwrap(),
+    ])
+    .expect("summarize stitch artifact dir");
+    assert_eq!(dir_out.stdout, json_out.stdout);
+
+    // 3. `hotlap plumbing parse hstl summary` with custom --limit and --threshold-ns
+    let custom_out = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "hstl",
+        "summary",
+        "--json",
+        "--limit",
+        "1",
+        "--threshold-ns",
+        "500000,2000000",
+        hstl_path.to_str().unwrap(),
+    ])
+    .expect("parse hstl summary");
+    let custom: serde_json::Value = serde_json::from_str(&custom_out.stdout).expect("valid json");
+    assert_eq!(custom["overall"]["long_polls"]["500000"], 2);
+    assert_eq!(custom["overall"]["long_polls"]["2000000"], 1);
+    assert_eq!(custom["by_task"].as_array().unwrap().len(), 1);
+    assert_eq!(custom["by_task"][0]["label"], "slow_task");
+
+    // 4. `hotlap plumbing parse stitch summary` alias on truncated legacy JSONL
+    let jsonl_path = root.path().join("legacy.jsonl");
+    std::fs::write(
+        &jsonl_path,
+        concat!(
+            "{\"tid\":7,\"start_ns\":100,\"end_ns\":250,\"task_id\":9,\"label\":\"worker\"}\n",
+            "{\"tid\":7,\"start_ns\":300"
+        ),
+    )
+    .expect("write jsonl");
+    let legacy_out = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "stitch",
+        "summary",
+        "--json",
+        jsonl_path.to_str().unwrap(),
+    ])
+    .expect("parse stitch alias");
+    let legacy: serde_json::Value = serde_json::from_str(&legacy_out.stdout).expect("valid json");
+    assert_eq!(legacy["overall"]["count"], 1);
+    assert_eq!(legacy["truncated_tail_dropped"], true);
+    assert_eq!(legacy["warnings"].as_array().unwrap().len(), 1);
+}
+
+fn tiny_hstl_v2_histogram_snapshot(
+    min_ns: u64,
+    max_ns: u64,
+    bucket_val_ns: u64,
+    count: u32,
+) -> Vec<u8> {
+    let base_ns = 1_700_000_000_000_000_000_u128;
+    let mut out = vec![0_u8; 32];
+    out[0..4].copy_from_slice(b"HSTL");
+    out[4] = 2;
+    out[8..24].copy_from_slice(&base_ns.to_le_bytes());
+    out[24..28].copy_from_slice(&1_u32.to_le_bytes());
+    out[28..32].copy_from_slice(&1_u32.to_le_bytes());
+
+    let label = "snap_task";
+    out.push(1); // TAG_LABEL_DEF
+    out.extend_from_slice(&0_u32.to_le_bytes());
+    out.extend_from_slice(&u16::try_from(label.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(label.as_bytes());
+
+    let exp = bucket_val_ns.ilog2();
+    let shift = exp - 5;
+    let sub = ((bucket_val_ns >> shift) & 31) as usize;
+    let bucket_idx = u16::try_from(32 + ((exp - 5) as usize) * 32 + sub).unwrap();
+
+    let total_busy = u128::from(bucket_val_ns) * u128::from(count);
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&0_u64.to_le_bytes()); // spawns
+    payload.extend_from_slice(&0_u64.to_le_bytes()); // terminates
+    payload.extend_from_slice(&1_u32.to_le_bytes()); // 1 worker
+    payload.extend_from_slice(&42_u64.to_le_bytes());
+    payload.extend_from_slice(&u64::from(count).to_le_bytes());
+    payload.extend_from_slice(&total_busy.to_le_bytes());
+    payload.extend_from_slice(&1_u32.to_le_bytes()); // 1 task
+    payload.extend_from_slice(&1_u64.to_le_bytes()); // task_id
+    payload.extend_from_slice(&0_u32.to_le_bytes()); // label_id
+    payload.extend_from_slice(&u64::from(count).to_le_bytes());
+    payload.extend_from_slice(&total_busy.to_le_bytes());
+    payload.extend_from_slice(&min_ns.to_le_bytes());
+    payload.extend_from_slice(&max_ns.to_le_bytes());
+    payload.extend_from_slice(&u64::from(count).to_le_bytes()); // >=1ms
+    payload.extend_from_slice(&u64::from(count).to_le_bytes()); // >=5ms
+    payload.extend_from_slice(&0_u64.to_le_bytes()); // >=10ms
+    payload.push(1); // SparseHist
+    payload.extend_from_slice(&1_u16.to_le_bytes());
+    payload.extend_from_slice(&bucket_idx.to_le_bytes());
+    payload.extend_from_slice(&count.to_le_bytes());
+
+    out.push(8); // TAG_SUMMARY_SNAPSHOT
+    out.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+    out.extend_from_slice(&payload);
+    out
+}
+
+#[test]
+fn parse_hstl_summary_handles_exact_and_estimated_custom_thresholds_on_snapshots() {
+    let root = tempfile::tempdir().expect("tempdir");
+
+    // 513 polls all at 6_000_000 ns: threshold 6_000_001 exceeds max_ns -> exact 0, not estimated.
+    let exact_snap = root.path().join("exact_max.hstl");
+    std::fs::write(
+        &exact_snap,
+        tiny_hstl_v2_histogram_snapshot(6_000_000, 6_000_000, 6_000_000, 513),
+    )
+    .expect("write exact snap");
+    let exact_out = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "hstl",
+        "summary",
+        "--json",
+        "--threshold-ns",
+        "6000001",
+        exact_snap.to_str().unwrap(),
+    ])
+    .expect("exact custom threshold");
+    let exact_json: serde_json::Value = serde_json::from_str(&exact_out.stdout).expect("json");
+    assert_eq!(exact_json["overall"]["long_polls"]["6000001"], 0);
+    assert!(exact_json.get("long_polls_estimated").is_none());
+    assert!(exact_json.get("warnings").is_none());
+
+    // Snapshot spanning 5_000_000..=7_000_000 ns with 513 polls in the 6_000_000 ns bucket:
+    // custom threshold 6_000_001 straddles that non-zero bucket -> explicitly marked estimated.
+    let est_snap = root.path().join("estimated.hstl");
+    std::fs::write(
+        &est_snap,
+        tiny_hstl_v2_histogram_snapshot(5_000_000, 7_000_000, 6_000_000, 513),
+    )
+    .expect("write estimated snap");
+    let est_json_out = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "hstl",
+        "summary",
+        "--json",
+        "--threshold-ns",
+        "6000001",
+        est_snap.to_str().unwrap(),
+    ])
+    .expect("estimated custom threshold json");
+    let est_json: serde_json::Value = serde_json::from_str(&est_json_out.stdout).expect("json");
+    assert_eq!(est_json["long_polls_estimated"], true);
+    assert!(
+        est_json["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("estimated from summary-snapshot histogram buckets")
+    );
+
+    let est_text_out = hotlap::run_cli([
+        "hotlap",
+        "plumbing",
+        "parse",
+        "hstl",
+        "summary",
+        "--threshold-ns",
+        "6000001",
+        est_snap.to_str().unwrap(),
+    ])
+    .expect("estimated custom threshold text");
+    assert!(
+        est_text_out.stdout.contains("long_polls (estimated):"),
+        "{}",
+        est_text_out.stdout
+    );
+    assert!(
+        est_text_out.stdout.contains("Warnings"),
+        "{}",
+        est_text_out.stdout
+    );
+}
+
 #[test]
 fn top_level_cpu_command_uses_injected_perf_runner() {
     let root = tempfile::tempdir().expect("tempdir");

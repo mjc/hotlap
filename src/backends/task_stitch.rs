@@ -141,6 +141,8 @@ pub struct StitchLogSummary {
     pub terminate_events: usize,
     pub skipped_reversed_intervals: usize,
     pub truncated_tail_dropped: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub long_polls_estimated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -149,6 +151,12 @@ impl StitchLogSummary {
     /// Renders a concise human-readable report of poll latency tails and worker balance.
     #[must_use]
     pub fn text(&self) -> String {
+        self.text_with_limit(25)
+    }
+
+    /// Renders a concise human-readable report showing up to `task_limit` top tasks.
+    #[must_use]
+    pub fn text_with_limit(&self, task_limit: usize) -> String {
         let mut out = String::new();
         let _ = writeln!(
             out,
@@ -169,7 +177,12 @@ impl StitchLogSummary {
                 .map(|(threshold, count)| format!(">={threshold}ns={count}"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let _ = writeln!(out, "long_polls: {parts}");
+            let label = if self.long_polls_estimated {
+                "long_polls (estimated)"
+            } else {
+                "long_polls"
+            };
+            let _ = writeln!(out, "{label}: {parts}");
         }
         if self.spawn_events > 0 || self.terminate_events > 0 {
             let _ = writeln!(
@@ -188,9 +201,9 @@ impl StitchLogSummary {
                 );
             }
         }
-        if !self.by_task.is_empty() {
+        if !self.by_task.is_empty() && task_limit > 0 {
             out.push_str("\nTop tasks by busy duration\n");
-            for task in self.by_task.iter().take(25) {
+            for task in self.by_task.iter().take(task_limit) {
                 let _ = writeln!(
                     out,
                     "task {:>6} polls={:>6} busy_ns={} p50_ns={} p95_ns={} p99_ns={} max_ns={}  {}",
@@ -1767,6 +1780,22 @@ fn hist_bucket_index(val: u64) -> usize {
 
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
+fn hist_bucket_lo(idx: usize) -> Option<u64> {
+    if idx < LOG_HIST_LINEAR {
+        return Some(idx as u64);
+    }
+    if idx >= LOG_HIST_BUCKETS - 1 {
+        return None;
+    }
+    let rel = idx - LOG_HIST_LINEAR;
+    let exp = LOG_HIST_MIN_EXP + (rel / LOG_HIST_SUB_BUCKETS) as u32;
+    let sub = (rel % LOG_HIST_SUB_BUCKETS) as u64;
+    let shift = exp - LOG_HIST_MIN_EXP;
+    Some((1_u64 << exp) | (sub << shift))
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
 fn hist_bucket_value(idx: usize, exact_min: u64, exact_max: u64) -> u64 {
     if idx < LOG_HIST_LINEAR {
         return (idx as u64).clamp(exact_min, exact_max);
@@ -1879,9 +1908,9 @@ impl DurationSketch {
         }
     }
 
-    fn merge_snapshot(&mut self, snap: SnapshotTask, thresholds_ns: &[u64]) {
+    fn merge_snapshot(&mut self, snap: SnapshotTask, thresholds_ns: &[u64]) -> bool {
         if snap.count == 0 {
-            return;
+            return false;
         }
         match snap.storage {
             SnapshotTaskStorage::Exact { small, large } => {
@@ -1892,6 +1921,7 @@ impl DurationSketch {
                 for v in large {
                     self.record(v, thresholds_ns, min_t);
                 }
+                false
             }
             SnapshotTaskStorage::SparseHist(pairs) => {
                 self.count += snap.count;
@@ -1902,19 +1932,34 @@ impl DurationSketch {
                 if snap.max_ns > self.max_ns {
                     self.max_ns = snap.max_ns;
                 }
+                let mut estimated = false;
                 for (dst, &threshold) in self.long_counts.iter_mut().zip(thresholds_ns) {
                     if let Some(pos) = DEFAULT_LONG_POLL_THRESHOLDS_NS
                         .iter()
                         .position(|&t| t == threshold)
                     {
                         *dst += snap.default_long_counts[pos];
+                    } else if threshold > snap.max_ns {
+                        // Exact: no sample in this snapshot reaches `threshold`.
+                    } else if threshold <= snap.min_ns {
+                        *dst += snap.count;
                     } else {
                         let min_bucket = hist_bucket_index(threshold);
-                        let est: usize = pairs
-                            .iter()
-                            .filter(|&&(idx, _)| usize::from(idx) >= min_bucket)
-                            .map(|&(_, c)| c as usize)
-                            .sum();
+                        let boundary_is_exact = hist_bucket_lo(min_bucket) == Some(threshold);
+                        let mut est = 0_usize;
+                        let mut straddles_nonzero = false;
+                        for &(idx, cnt) in &pairs {
+                            let idx_u = usize::from(idx);
+                            if idx_u >= min_bucket {
+                                est += cnt as usize;
+                                if idx_u == min_bucket && cnt > 0 && !boundary_is_exact {
+                                    straddles_nonzero = true;
+                                }
+                            }
+                        }
+                        if straddles_nonzero {
+                            estimated = true;
+                        }
                         *dst += est;
                     }
                 }
@@ -1923,6 +1968,7 @@ impl DurationSketch {
                     let slot = &mut hist[usize::from(idx)];
                     *slot = slot.saturating_add(cnt);
                 }
+                estimated
             }
         }
     }
@@ -2089,6 +2135,7 @@ struct SummaryAccumulator<'t> {
     spawn_events: usize,
     terminate_events: usize,
     skipped_reversed_intervals: usize,
+    long_polls_estimated: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2096,6 +2143,7 @@ struct SummaryCounts {
     spawn_events: usize,
     terminate_events: usize,
     skipped_reversed_intervals: usize,
+    long_polls_estimated: bool,
 }
 
 fn finalize_stitch_summary<I>(
@@ -2175,6 +2223,7 @@ where
         terminate_events: counts.terminate_events,
         skipped_reversed_intervals: counts.skipped_reversed_intervals,
         truncated_tail_dropped: meta.truncated_tail_dropped,
+        long_polls_estimated: counts.long_polls_estimated,
         warnings: meta.warnings,
     }
 }
@@ -2192,6 +2241,7 @@ impl<'t> SummaryAccumulator<'t> {
             spawn_events: 0,
             terminate_events: 0,
             skipped_reversed_intervals: 0,
+            long_polls_estimated: false,
         }
     }
 
@@ -2244,6 +2294,7 @@ impl<'t> SummaryAccumulator<'t> {
                 spawn_events: self.spawn_events,
                 terminate_events: self.terminate_events,
                 skipped_reversed_intervals: self.skipped_reversed_intervals,
+                long_polls_estimated: self.long_polls_estimated,
             },
             self.thresholds_ns,
             meta,
@@ -2315,7 +2366,7 @@ impl StitchSink for SummaryAccumulator<'_> {
         Ok(())
     }
 
-    fn on_summary_snapshot(&mut self, snapshot: DecodedSnapshot, _meta: &mut StreamMeta) {
+    fn on_summary_snapshot(&mut self, snapshot: DecodedSnapshot, meta: &mut StreamMeta) {
         self.spawn_events += snapshot.spawn_events;
         self.terminate_events += snapshot.terminate_events;
         for (tid, polls, busy_ns) in snapshot.workers {
@@ -2323,6 +2374,7 @@ impl StitchSink for SummaryAccumulator<'_> {
             worker.0 += polls;
             worker.1 = worker.1.saturating_add(busy_ns);
         }
+        let mut newly_estimated = false;
         for task_snap in snapshot.tasks {
             let label_id = task_snap.label_id;
             let is_default = self.bin_labels[label_id].1;
@@ -2338,7 +2390,16 @@ impl StitchSink for SummaryAccumulator<'_> {
                 entry.label = TaskLabel::Binary(label_id);
                 entry.is_default_label = false;
             }
-            entry.sketch.merge_snapshot(task_snap, self.thresholds_ns);
+            if entry.sketch.merge_snapshot(task_snap, self.thresholds_ns) {
+                newly_estimated = true;
+            }
+        }
+        if newly_estimated && !self.long_polls_estimated {
+            self.long_polls_estimated = true;
+            meta.warnings.push(
+                "custom long-poll threshold counts were estimated from summary-snapshot histogram buckets (use default 1ms/5ms/10ms thresholds or raw poll chunks for exact counts)"
+                    .to_owned(),
+            );
         }
     }
 
@@ -2942,6 +3003,7 @@ impl TaskStitchIndex {
                 spawn_events: self.spawn_events,
                 terminate_events: self.terminate_events,
                 skipped_reversed_intervals: self.skipped_reversed_intervals,
+                long_polls_estimated: false,
             },
             long_poll_thresholds_ns,
             StreamMeta {

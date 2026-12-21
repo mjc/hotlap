@@ -67,11 +67,23 @@ pub enum ParseCommand {
         #[command(subcommand)]
         command: ParseFlamegraphCommand,
     },
+    /// Parse `hotlap-tokio` HSTL v1/v2 binary or legacy JSONL task stitch logs.
+    #[command(alias = "stitch")]
+    Hstl {
+        #[command(subcommand)]
+        command: ParseHstlCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ParsePerfCommand {
     Summary(ParsePerfSummaryArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ParseHstlCommand {
+    /// Summarize poll latency percentiles, long polls, lifecycle counts, and worker balance.
+    Summary(ParseHstlSummaryArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -274,6 +286,9 @@ impl CliCommand {
                     ParseCommand::Perf {
                         command: ParsePerfCommand::Summary(args),
                     } => args.json,
+                    ParseCommand::Hstl {
+                        command: ParseHstlCommand::Summary(args),
+                    } => args.json,
                     ParseCommand::Flamegraph { command } => match command {
                         ParseFlamegraphCommand::Top(args) => args.json,
                         ParseFlamegraphCommand::Search(args) => args.json,
@@ -464,6 +479,7 @@ pub struct SummarizeArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Artifact directory or `.hstl`/`.jsonl` task stitch log file.
     pub artifact_dir: PathBuf,
 }
 
@@ -604,6 +620,23 @@ pub struct ParsePerfSummaryArgs {
 
     #[arg(long, default_value_t = 30)]
     pub limit: usize,
+
+    pub input: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ParseHstlSummaryArgs {
+    #[arg(long)]
+    pub json: bool,
+
+    /// Maximum number of top tasks to include by busy duration.
+    #[arg(long, default_value_t = 25)]
+    pub limit: usize,
+
+    /// Long-poll duration thresholds in nanoseconds (repeatable or comma-separated;
+    /// defaults to 1ms, 5ms, and 10ms).
+    #[arg(long = "threshold-ns", value_delimiter = ',')]
+    pub thresholds_ns: Vec<u64>,
 
     pub input: PathBuf,
 }
