@@ -911,7 +911,7 @@ fn collect_stitched_lane(
         return Ok(None);
     }
     let layout = &task_result.layout;
-    let dst = layout.raw_profile("task-stitch.jsonl");
+    let dst = layout.raw_profile("task-stitch.hstl");
     if std::fs::rename(os_stitch_log, &dst).is_err() {
         std::fs::copy(os_stitch_log, &dst)?;
     }
@@ -923,6 +923,12 @@ fn collect_stitched_lane(
     }
     match try_stitch_macos_xctrace(os_layout, layout, &dst, runner) {
         Ok((stitched_folded, stats)) => {
+            if stats.truncated_tail_dropped {
+                task_result.manifest.diagnostics.push(
+                    "task stitch warning: ignored truncated trailing stitch record (call TaskStitchRecorder::flush() on shutdown)"
+                        .to_owned(),
+                );
+            }
             task_result.manifest.diagnostics.push(format!(
                 "task stitch: intervals={} matched_samples={} stitched_ns={} total_blocked_ns={}",
                 stats.intervals_loaded,

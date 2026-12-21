@@ -283,7 +283,7 @@ By default, tasks spawned at the same source location share a label. Call
 `recorder.register_label(task_id, "read_orders")` with the live task's numeric
 ID to label subsequent polls. Run with `--with-os-threads` so Hot Lap sets
 `HOTLAP_STITCH_LOG`. Hot Lap uses the recorded poll intervals in
-`profile.raw.task-stitch.jsonl` to write `stacks.stitched.folded` and add the
+`profile.raw.task-stitch.hstl` to write `stacks.stitched.folded` and add the
 `stitched_os_threads` lane to `flamegraph.svg`.
 
 Attaching reports lifetime cumulative counters for
