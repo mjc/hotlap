@@ -268,14 +268,13 @@ where
             },
             diagnostics: offcpu_diagnostics(method, request.kind, run.completion.workload),
         };
-        crate::capture::CaptureRecord::record_artifact(&mut manifest, &layout);
-        std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
         crate::capture::CaptureRecord::from_offcpu(
             &manifest,
             method.summary_label(),
             &run.summary_json,
+            run.completion,
         )
-        .write_to_path(&layout.capture_json())?;
+        .publish_manifest_and_capture(&layout, &mut manifest)?;
 
         Ok(ProfileResult {
             completion: run.completion,

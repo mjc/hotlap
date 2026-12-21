@@ -219,21 +219,23 @@ where
             artifacts: perf_artifacts(&layout, perf_data),
             diagnostics: perf_diagnostics(output.status_code, recorder_failed),
         };
+        let completion = super::ProfileCompletion::from_recorder(
+            output.status_code,
+            self.runner.cancellation_signal(),
+        );
         write_perf_manifest_and_capture(
             &layout,
             &mut manifest,
             &profile_summary,
             request.pid,
+            completion,
             recorder_failed,
         )?;
 
         Ok(ProfileResult {
-            completion: super::ProfileCompletion::from_recorder(
-                output.status_code,
-                self.runner.cancellation_signal(),
-            ),
             layout,
             manifest,
+            completion,
         })
     }
 }
@@ -254,17 +256,17 @@ fn write_perf_manifest_and_capture(
     manifest: &mut RunManifest,
     profile_summary: &PerfProfileSummary,
     target_pid: Option<u32>,
+    completion: super::ProfileCompletion,
     recorder_failed: bool,
 ) -> BackendResult<()> {
-    crate::capture::CaptureRecord::record_artifact(manifest, layout);
-    std::fs::write(layout.run_json(), serde_json::to_string_pretty(manifest)?)?;
     crate::capture::CaptureRecord::from_linux_perf(
         manifest,
         profile_summary,
         target_pid,
+        completion,
         recorder_failed,
     )
-    .write_to_path(&layout.capture_json())?;
+    .publish_manifest_and_capture(layout, manifest)?;
     Ok(())
 }
 

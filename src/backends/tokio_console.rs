@@ -967,10 +967,8 @@ fn write_capture_result(
         artifacts,
         diagnostics,
     };
-    crate::capture::CaptureRecord::record_artifact(&mut manifest, &layout);
-    std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
-    crate::capture::CaptureRecord::from_tokio_console(&manifest, &summary)
-        .write_to_path(&layout.capture_json())?;
+    crate::capture::CaptureRecord::from_tokio_console(&manifest, &summary, completion)
+        .publish_manifest_and_capture(&layout, &mut manifest)?;
     Ok(ProfileResult {
         layout,
         manifest,

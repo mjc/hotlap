@@ -140,22 +140,17 @@ where
             },
             diagnostics: heaptrack_diagnostics(output.status_code, recorder_failed),
         };
-        crate::capture::CaptureRecord::record_artifact(&mut manifest, &layout);
-        std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
-        crate::capture::CaptureRecord::from_heaptrack(
-            &manifest,
-            heap_summary.total_allocations,
-            heap_summary.peak_heap_bytes,
-        )
-        .write_to_path(&layout.capture_json())?;
+        let completion = super::ProfileCompletion::from_recorder(
+            output.status_code,
+            self.runner.cancellation_signal(),
+        );
+        crate::capture::CaptureRecord::from_heaptrack(&manifest, &heap_summary, completion)
+            .publish_manifest_and_capture(&layout, &mut manifest)?;
 
         Ok(ProfileResult {
-            completion: super::ProfileCompletion::from_recorder(
-                output.status_code,
-                self.runner.cancellation_signal(),
-            ),
             layout,
             manifest,
+            completion,
         })
     }
 }

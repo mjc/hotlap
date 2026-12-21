@@ -37,7 +37,8 @@ pub struct CaptureRecord {
     pub series: Vec<MeasurementSeries>,
     #[serde(default)]
     pub diagnostics: Vec<String>,
-    /// Original single-source manifest retained verbatim when converted from legacy `run.json`.
+    /// Typed projection of the original single-source manifest retained when
+    /// converted from legacy `run.json` (unknown fields/variants are not preserved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_manifest: Option<RunManifest>,
 }
@@ -204,20 +205,44 @@ impl TimeWindow {
 
     fn is_disjoint_from(&self, other: &Self) -> bool {
         match (self.start_ns, self.end_ns, other.start_ns, other.end_ns) {
-            (Some(a_start), Some(a_end), Some(b_start), Some(b_end)) => {
+            // Require non-degenerate half-open intervals [start, end) so two
+            // identical single-point bounds [t, t] are never treated as disjoint.
+            (Some(a_start), Some(a_end), Some(b_start), Some(b_end))
+                if a_start < a_end && b_start < b_end =>
+            {
                 a_end <= b_start || b_end <= a_start
             }
             _ => false,
         }
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
-        match (self.start_ns, self.end_ns, other.start_ns, other.end_ns) {
-            (Some(a_start), Some(a_end), Some(b_start), Some(b_end)) => {
-                a_start < b_end && b_start < a_end
-            }
-            _ => false,
-        }
+    fn matches_exact_bounds(&self, other: &Self) -> bool {
+        matches!(
+            (self.start_ns, self.end_ns, other.start_ns, other.end_ns),
+            (Some(a_start), Some(a_end), Some(b_start), Some(b_end))
+                if a_start == b_start && a_end == b_end
+        )
+    }
+
+    fn contains(&self, other: &Self) -> bool {
+        let ns_ok = match (self.start_ns, self.end_ns, other.start_ns, other.end_ns) {
+            (Some(s), Some(e), Some(os), Some(oe)) => s <= os && oe <= e,
+            (Some(s), None, Some(os), _) => s <= os,
+            (None, Some(e), _, Some(oe)) => oe <= e,
+            _ => true,
+        };
+        let unix_ok = match (
+            self.started_at_unix_ms,
+            self.ended_at_unix_ms,
+            other.started_at_unix_ms,
+            other.ended_at_unix_ms,
+        ) {
+            (Some(s), Some(e), Some(os), Some(oe)) => s <= os && oe <= e,
+            (Some(s), None, Some(os), _) => s <= os,
+            (None, Some(e), _, Some(oe)) => oe <= e,
+            _ => true,
+        };
+        ns_ok && unix_ok
     }
 }
 
@@ -489,6 +514,14 @@ pub enum CaptureValidationError {
     UnavailableSeriesHasData {
         series_id: String,
     },
+    InconsistentObservation {
+        series_id: String,
+        detail: String,
+    },
+    InconsistentCoverage {
+        series_id: String,
+        detail: String,
+    },
     ArithmeticOverflow {
         series_id: String,
         detail: &'static str,
@@ -522,6 +555,14 @@ impl fmt::Display for CaptureValidationError {
             Self::UnavailableSeriesHasData { series_id } => write!(
                 f,
                 "series '{series_id}' is marked unavailable but carries observed/loss/total data"
+            ),
+            Self::InconsistentObservation { series_id, detail } => write!(
+                f,
+                "series '{series_id}' has observation contradicting enclosing series: {detail}"
+            ),
+            Self::InconsistentCoverage { series_id, detail } => write!(
+                f,
+                "series '{series_id}' has inconsistent coverage metadata: {detail}"
             ),
             Self::ArithmeticOverflow { series_id, detail } => {
                 write!(f, "series '{series_id}' overflowed u64: {detail}")
@@ -902,25 +943,15 @@ impl CaptureRecord {
                     series_id: series.id.clone(),
                 });
             }
-            for obs in &series.observations {
-                if let Some(window) = &obs.window
-                    && !window.is_valid()
-                {
-                    return Err(CaptureValidationError::InvalidWindow {
-                        series_id: series.id.clone(),
-                    });
-                }
-                if let Some(process) = &obs.process
-                    && !process.is_valid()
-                {
-                    return Err(CaptureValidationError::InvalidProcessLifetime {
-                        series_id: series.id.clone(),
-                    });
-                }
-                if let Some(uncertainty) = &obs.uncertainty {
-                    validate_uncertainty(&series.id, uncertainty)?;
-                }
+            if series.coverage.status == CoverageStatus::Complete
+                && series.coverage.dropped_records.unwrap_or(0) > 0
+            {
+                return Err(CaptureValidationError::InconsistentCoverage {
+                    series_id: series.id.clone(),
+                    detail: "complete coverage cannot declare positive dropped_records".to_owned(),
+                });
             }
+            validate_series_observations(series)?;
         }
         Ok(())
     }
@@ -978,19 +1009,34 @@ impl CaptureRecord {
         for (idx, right) in selected.iter().enumerate().skip(1) {
             check_pair_compatible(first, right)?;
             for left in &selected[..idx] {
-                if left.quantity == MeasurementQuantity::RetainedBytes {
-                    let simultaneous_disjoint_processes =
-                        left.process.is_disjoint_from(&right.process)
-                            && left.clock.is_comparable_monotonic()
-                            && left.clock == right.clock
-                            && left.window.overlaps(&right.window);
-                    if !simultaneous_disjoint_processes {
-                        return Err(SumRejection::NonAdditiveQuantity {
-                            first_id: left.id.clone(),
-                            second_id: right.id.clone(),
-                            quantity: left.quantity,
-                        });
+                match left.quantity {
+                    MeasurementQuantity::RetainedBytes => {
+                        let simultaneous_disjoint_processes =
+                            left.process.is_disjoint_from(&right.process)
+                                && left.clock.is_comparable_monotonic()
+                                && left.clock == right.clock
+                                && left.window.matches_exact_bounds(&right.window);
+                        if !simultaneous_disjoint_processes {
+                            return Err(SumRejection::NonAdditiveQuantity {
+                                first_id: left.id.clone(),
+                                second_id: right.id.clone(),
+                                quantity: left.quantity,
+                            });
+                        }
                     }
+                    MeasurementQuantity::WallTime => {
+                        let disjoint_elapsed_windows = left.clock.is_comparable_monotonic()
+                            && left.clock == right.clock
+                            && left.window.is_disjoint_from(&right.window);
+                        if !disjoint_elapsed_windows {
+                            return Err(SumRejection::OverlappingOrAmbiguousPopulation {
+                                first_id: left.id.clone(),
+                                second_id: right.id.clone(),
+                                reason: "elapsed wall_time requires strictly disjoint monotonic windows",
+                            });
+                        }
+                    }
+                    _ => {}
                 }
                 check_pair_disjoint(left, right)?;
             }
@@ -1014,7 +1060,9 @@ impl CaptureRecord {
                     first_id: first.id.clone(),
                     second_id: series.id.clone(),
                 })?;
-            if series.coverage.status == CoverageStatus::Partial {
+            if series.coverage.status == CoverageStatus::Partial
+                || series.coverage.dropped_records.unwrap_or(0) > 0
+            {
                 has_partial_coverage = true;
             }
             dropped_records = match (dropped_records, series.coverage.dropped_records) {
@@ -1129,24 +1177,22 @@ pub fn render_capture_summary_text(summary: &CaptureSummary) -> String {
 fn summarize_series(
     series: &MeasurementSeries,
 ) -> Result<CaptureSeriesSummary, CaptureValidationError> {
+    // Always verify aggregate observation sum fits in u64, independent of
+    // whether coverage.total_value supplies an explicit denominator.
+    let obs_total = if series.observations.is_empty() {
+        None
+    } else {
+        Some(series.observations.iter().try_fold(0_u64, |acc, obs| {
+            acc.checked_add(obs.value)
+                .ok_or_else(|| CaptureValidationError::ArithmeticOverflow {
+                    series_id: series.id.clone(),
+                    detail: "observation sum overflowed while computing denominator",
+                })
+        })?)
+    };
     let denominator = match series.coverage.status {
         CoverageStatus::Unavailable => None,
-        CoverageStatus::Complete => {
-            if let Some(total) = series.coverage.total_value {
-                Some(total)
-            } else if !series.observations.is_empty() {
-                Some(series.observations.iter().try_fold(0_u64, |acc, obs| {
-                    acc.checked_add(obs.value).ok_or_else(|| {
-                        CaptureValidationError::ArithmeticOverflow {
-                            series_id: series.id.clone(),
-                            detail: "observation sum overflowed while computing denominator",
-                        }
-                    })
-                })?)
-            } else {
-                None
-            }
-        }
+        CoverageStatus::Complete => series.coverage.total_value.or(obs_total),
         CoverageStatus::Partial | CoverageStatus::Unknown => series.coverage.total_value,
     };
 
@@ -1207,6 +1253,144 @@ fn summarize_series(
         denominator,
         shares,
     })
+}
+
+fn validate_series_observations(series: &MeasurementSeries) -> Result<(), CaptureValidationError> {
+    let mut obs_total = 0_u64;
+    for obs in &series.observations {
+        if let Some(window) = &obs.window {
+            if !window.is_valid() {
+                return Err(CaptureValidationError::InvalidWindow {
+                    series_id: series.id.clone(),
+                });
+            }
+            if !series.window.contains(window) {
+                return Err(CaptureValidationError::InconsistentObservation {
+                    series_id: series.id.clone(),
+                    detail: "observation window falls outside enclosing series window".to_owned(),
+                });
+            }
+        }
+        if let Some(process) = &obs.process {
+            if !process.is_valid() {
+                return Err(CaptureValidationError::InvalidProcessLifetime {
+                    series_id: series.id.clone(),
+                });
+            }
+            validate_observation_process(&series.id, &series.process, process)?;
+        }
+        if let Some(unit) = &obs.execution_unit {
+            validate_observation_execution_unit(&series.id, &series.execution_unit, unit)?;
+        }
+        if let Some(uncertainty) = &obs.uncertainty {
+            validate_uncertainty(&series.id, uncertainty)?;
+        }
+        obs_total = obs_total.checked_add(obs.value).ok_or_else(|| {
+            CaptureValidationError::ArithmeticOverflow {
+                series_id: series.id.clone(),
+                detail: "observation sum overflowed u64",
+            }
+        })?;
+    }
+    if let Some(declared) = series.coverage.total_value
+        && !series.observations.is_empty()
+        && obs_total > declared
+    {
+        return Err(CaptureValidationError::InconsistentCoverage {
+            series_id: series.id.clone(),
+            detail: format!(
+                "observation sum ({obs_total}) exceeds declared total_value ({declared})"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_observation_process(
+    series_id: &str,
+    enclosing: &ProcessLifetime,
+    obs: &ProcessLifetime,
+) -> Result<(), CaptureValidationError> {
+    if let (Some(e_id), Some(o_id)) = (
+        non_empty_trimmed(enclosing.lifetime_id.as_deref()),
+        non_empty_trimmed(obs.lifetime_id.as_deref()),
+    ) && e_id != o_id
+    {
+        return Err(CaptureValidationError::InconsistentObservation {
+            series_id: series_id.to_owned(),
+            detail: format!("observation lifetime_id '{o_id}' != enclosing '{e_id}'"),
+        });
+    }
+    if let (Some(e_pid), Some(o_pid)) = (enclosing.pid, obs.pid)
+        && e_pid != o_pid
+    {
+        return Err(CaptureValidationError::InconsistentObservation {
+            series_id: series_id.to_owned(),
+            detail: format!("observation pid {o_pid} != enclosing {e_pid}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_observation_execution_unit(
+    series_id: &str,
+    enclosing: &ExecutionUnit,
+    obs: &ExecutionUnit,
+) -> Result<(), CaptureValidationError> {
+    let mismatch = match (enclosing, obs) {
+        (
+            ExecutionUnit::OsThread { tid: Some(a), .. },
+            ExecutionUnit::OsThread { tid: Some(b), .. },
+        ) => a != b,
+        (
+            ExecutionUnit::AsyncTask { task_id: a, .. },
+            ExecutionUnit::AsyncTask { task_id: b, .. },
+        ) => {
+            matches!(
+                (non_empty_trimmed(a.as_deref()), non_empty_trimmed(b.as_deref())),
+                (Some(left), Some(right)) if left != right
+            )
+        }
+        (
+            ExecutionUnit::RuntimeThread {
+                runtime: r1,
+                thread_id: a,
+                ..
+            },
+            ExecutionUnit::RuntimeThread {
+                runtime: r2,
+                thread_id: b,
+                ..
+            },
+        ) => {
+            r1.trim() != r2.trim()
+                || matches!(
+                    (non_empty_trimmed(a.as_deref()), non_empty_trimmed(b.as_deref())),
+                    (Some(left), Some(right)) if left != right
+                )
+        }
+        (
+            ExecutionUnit::OsThread { .. },
+            ExecutionUnit::AsyncTask { .. } | ExecutionUnit::RuntimeThread { .. },
+        )
+        | (
+            ExecutionUnit::AsyncTask { .. },
+            ExecutionUnit::OsThread { .. } | ExecutionUnit::RuntimeThread { .. },
+        )
+        | (
+            ExecutionUnit::RuntimeThread { .. },
+            ExecutionUnit::OsThread { .. } | ExecutionUnit::AsyncTask { .. },
+        ) => true,
+        _ => false,
+    };
+    if mismatch {
+        return Err(CaptureValidationError::InconsistentObservation {
+            series_id: series_id.to_owned(),
+            detail: "observation execution_unit contradicts enclosing series execution_unit"
+                .to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_uncertainty(
@@ -1463,7 +1647,8 @@ fn legacy_manifest_series(manifest: &RunManifest) -> Vec<MeasurementSeries> {
         executable: manifest.command.first().cloned(),
         start_ns: None,
         exit_ns: None,
-        exit_status: manifest.exit_status,
+        // Legacy run.json cannot distinguish recorder exit from workload exit.
+        exit_status: None,
     };
     let raw_refs = legacy_raw_refs(manifest);
 
@@ -1536,10 +1721,10 @@ fn legacy_perf_series(
     MeasurementSeries {
         id: "linux_perf".to_owned(),
         quantity,
-        unit: if event == PerfEvent::Cycles {
-            MeasurementUnit::Cycles
-        } else {
-            MeasurementUnit::Unknown
+        unit: match event {
+            PerfEvent::Cycles => MeasurementUnit::Cycles,
+            PerfEvent::CpuClock | PerfEvent::TaskClock => MeasurementUnit::Nanoseconds,
+            PerfEvent::Default => MeasurementUnit::Unknown,
         },
         method: CollectionMethod::Sampled {
             mechanism: "perf_event".to_owned(),
@@ -1550,7 +1735,11 @@ fn legacy_perf_series(
             collector: "linux_perf".to_owned(),
             backend: Some(manifest.actual_backend),
             runtime: None,
-            scope: Some(profile_kind_scope(manifest.profile_kind).to_owned()),
+            scope: Some(if manifest.profile_kind == ProfileKind::Async {
+                crate::backends::ASYNC_OS_THREADS_SCOPE.to_owned()
+            } else {
+                profile_kind_scope(manifest.profile_kind).to_owned()
+            }),
             event: Some(event.to_string()),
             tool_version: first_tool_version(manifest, "perf"),
         },
@@ -1710,7 +1899,11 @@ fn legacy_xctrace_series(
             collector: "macos_xctrace".to_owned(),
             backend: Some(manifest.actual_backend),
             runtime: None,
-            scope: Some(profile_kind_scope(manifest.profile_kind).to_owned()),
+            scope: Some(if manifest.profile_kind == ProfileKind::Async {
+                crate::backends::ASYNC_OS_THREADS_SCOPE.to_owned()
+            } else {
+                profile_kind_scope(manifest.profile_kind).to_owned()
+            }),
             event: Some(template.to_owned()),
             tool_version: first_tool_version(manifest, "xctrace"),
         },
@@ -1932,7 +2125,11 @@ fn legacy_fallback_series(
             collector: backend_str(manifest.actual_backend).to_owned(),
             backend: Some(manifest.actual_backend),
             runtime: None,
-            scope: Some(profile_kind_scope(manifest.profile_kind).to_owned()),
+            scope: Some(if manifest.profile_kind == ProfileKind::Async {
+                crate::backends::ASYNC_OS_THREADS_SCOPE.to_owned()
+            } else {
+                profile_kind_scope(manifest.profile_kind).to_owned()
+            }),
             event: None,
             tool_version: manifest
                 .tool_versions
@@ -1975,7 +2172,7 @@ fn profile_kind_scope(kind: ProfileKind) -> &'static str {
 }
 
 /// Real per-capture metadata gathered while summarizing an xctrace export.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct XctraceCaptureStats {
     pub pid: u32,
     pub observed_records: Option<u64>,
@@ -1985,6 +2182,12 @@ pub(crate) struct XctraceCaptureStats {
     pub last_sample_ns: Option<u64>,
     pub samples_fallback: bool,
     pub blocked_unit: Option<&'static str>,
+    pub syscall_total_seconds: Option<f64>,
+    pub blocked_attributed_ns: Option<u64>,
+    pub blocked_unattributed_ns: Option<u64>,
+    pub blocked_attributed_intervals: Option<usize>,
+    pub blocked_unattributed_intervals: Option<usize>,
+    pub blocked_conflicts: usize,
 }
 
 impl CaptureRecord {
@@ -1997,16 +2200,35 @@ impl CaptureRecord {
         }
     }
 
-    /// Validates and writes this capture record as pretty-printed JSON.
+    /// Validates and writes this capture record atomically via a temporary file
+    /// in the destination directory and rename.
     ///
     /// # Errors
-    /// Returns an error if validation fails, serialization fails, or writing fails.
+    /// Returns an error if validation, serialization, temporary file creation,
+    /// write, or rename fails.
     pub fn write_to_path(&self, path: &Path) -> std::io::Result<()> {
         self.validate()
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let json = serde_json::to_string_pretty(self)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        std::fs::write(path, format!("{json}\n"))
+        write_atomic(path, format!("{json}\n").as_bytes())
+    }
+
+    /// Publishes `capture.json` atomically before updating `run.json`, ensuring
+    /// the manifest never advertises an unvalidated, missing, or truncated capture.
+    ///
+    /// # Errors
+    /// Returns an error if validation, serialization, or either atomic write fails.
+    pub(crate) fn publish_manifest_and_capture(
+        &self,
+        layout: &ArtifactLayout,
+        manifest: &mut RunManifest,
+    ) -> std::io::Result<()> {
+        Self::record_artifact(manifest, layout);
+        let manifest_json = serde_json::to_string_pretty(manifest)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        self.write_to_path(&layout.capture_json())?;
+        write_atomic(&layout.run_json(), manifest_json.as_bytes())
     }
 
     /// Reads and validates a capture record from disk.
@@ -2020,32 +2242,47 @@ impl CaptureRecord {
     }
 
     /// Builds a capture record from a live `linux_perf` run without summing
-    /// overlapping perf loss counters into a single physical-loss figure.
+    /// overlapping perf loss counters or inventing synthetic lifetime IDs.
     #[must_use]
     pub(crate) fn from_linux_perf(
         manifest: &RunManifest,
         profile: &PerfProfileSummary,
         target_pid: Option<u32>,
+        completion: ProfileCompletion,
         recorder_failed: bool,
     ) -> Self {
-        let mut record = Self::from_legacy_manifest(manifest);
-        let capture_id = record.capture_id.clone();
+        let mut record = live_record_from_manifest(manifest);
         if let Some(series) = record.series.first_mut() {
-            series.window.start_ns = profile.timeline.first_sample_ns;
-            series.window.end_ns = profile.timeline.last_sample_ns;
-            if profile.timeline.first_sample_ns.is_some() {
-                series.clock = ClockDomain::Monotonic {
-                    source: Some("perf_sample_time".to_owned()),
-                };
-            }
+            series.raw_refs = live_raw_refs(manifest);
+            // Sample extrema are observed bounds, not exclusive half-open capture windows,
+            // and perf sample clocks do not carry a verified shared origin across captures.
+            series.window.start_ns = None;
+            series.window.end_ns = None;
+            series.clock = ClockDomain::Unknown;
             series.process.pid = target_pid;
-            series.process.lifetime_id = target_pid.map(|pid| format!("{capture_id}:pid:{pid}"));
+            series.process.lifetime_id = None;
+            series.process.exit_status = completion.workload.exit_status();
             series.coverage.observed_records =
                 Some(u64::try_from(profile.total_samples).unwrap_or(u64::MAX));
             series.coverage.total_value = Some(profile.weighted_samples);
             series.coverage.notes.clear();
+            if let (Some(first), Some(last)) = (
+                profile.timeline.first_sample_ns,
+                profile.timeline.last_sample_ns,
+            ) {
+                series.coverage.notes.push(format!(
+                    "observed_sample_min_ns={first} observed_sample_max_ns={last} untimed_samples={} (clock origin unverified)",
+                    profile.timeline.untimed_samples
+                ));
+            }
             let any_loss =
                 profile.lost_records > 0 || profile.lost_samples > 0 || profile.dropped_samples > 0;
+            let interrupted = completion.cancellation_signal.is_some()
+                || matches!(
+                    completion.workload,
+                    WorkloadOutcome::Interrupted | WorkloadOutcome::DurationLimited
+                )
+                || completion.recorder_status != Some(0);
             if any_loss {
                 series.coverage.status = CoverageStatus::Partial;
                 series.coverage.dropped_records = None;
@@ -2055,12 +2292,15 @@ impl CaptureRecord {
                 );
                 series.uncertainty = Uncertainty::CounterOverlap { note: note.clone() };
                 series.coverage.notes.push(note);
+            } else if recorder_failed || interrupted {
+                series.coverage.status = CoverageStatus::Partial;
+                series.coverage.dropped_records = Some(0);
+                series.coverage.notes.push(
+                    "recorder exited nonzero or was interrupted before normal completion"
+                        .to_owned(),
+                );
             } else {
-                series.coverage.status = if recorder_failed {
-                    CoverageStatus::Partial
-                } else {
-                    CoverageStatus::Complete
-                };
+                series.coverage.status = CoverageStatus::Complete;
                 series.coverage.dropped_records = Some(0);
             }
         }
@@ -2069,18 +2309,25 @@ impl CaptureRecord {
 
     /// Builds a capture record from a live `macos_xctrace` export.
     #[must_use]
-    pub(crate) fn from_xctrace(manifest: &RunManifest, stats: &XctraceCaptureStats) -> Self {
-        let mut record = Self::from_legacy_manifest(manifest);
-        let capture_id = record.capture_id.clone();
+    pub(crate) fn from_xctrace(
+        manifest: &RunManifest,
+        stats: &XctraceCaptureStats,
+        completion: ProfileCompletion,
+    ) -> Self {
+        let mut record = live_record_from_manifest(manifest);
         if let Some(series) = record.series.first_mut() {
+            series.raw_refs = live_raw_refs(manifest);
             series.process.pid = Some(stats.pid);
-            series.process.lifetime_id = Some(format!("{capture_id}:pid:{}", stats.pid));
-            series.window.start_ns = stats.first_sample_ns;
-            series.window.end_ns = stats.last_sample_ns;
-            if stats.first_sample_ns.is_some() {
-                series.clock = ClockDomain::Monotonic {
-                    source: Some("xctrace_sample_time".to_owned()),
-                };
+            series.process.lifetime_id = None;
+            series.process.exit_status = completion.workload.exit_status();
+            series.window.start_ns = None;
+            series.window.end_ns = None;
+            series.clock = ClockDomain::Unknown;
+            series.coverage.notes.clear();
+            if let (Some(first), Some(last)) = (stats.first_sample_ns, stats.last_sample_ns) {
+                series.coverage.notes.push(format!(
+                    "observed_sample_min_ns={first} observed_sample_max_ns={last} (clock origin unverified)"
+                ));
             }
             if stats.samples_fallback || stats.blocked_unit == Some("samples") {
                 series.quantity = MeasurementQuantity::SampleCount;
@@ -2089,52 +2336,176 @@ impl CaptureRecord {
                     .coverage
                     .notes
                     .push("fractional xctrace weights fell back to sample counts".to_owned());
+            } else if manifest.profile_kind == ProfileKind::Latency {
+                series.quantity = MeasurementQuantity::SyscallCount;
+                series.unit = MeasurementUnit::Count;
+                if let Some(seconds) = stats.syscall_total_seconds {
+                    series
+                        .coverage
+                        .notes
+                        .push(format!("total_seconds={seconds:.9}"));
+                }
+            }
+            if let Some(attributed) = stats.blocked_attributed_ns {
+                series
+                    .coverage
+                    .notes
+                    .push(format!("blocked_attributed_ns={attributed}"));
+            }
+            if let Some(unattributed) = stats.blocked_unattributed_ns {
+                series
+                    .coverage
+                    .notes
+                    .push(format!("blocked_unattributed_ns={unattributed}"));
+            }
+            if let (Some(attr_iv), Some(unattr_iv)) = (
+                stats.blocked_attributed_intervals,
+                stats.blocked_unattributed_intervals,
+            ) {
+                series.coverage.notes.push(format!(
+                    "blocked_intervals attributed={attr_iv} unattributed={unattr_iv} conflicts={}",
+                    stats.blocked_conflicts
+                ));
             }
             series.coverage.observed_records = stats.observed_records;
             series.coverage.total_value = stats.total_value;
-            let missing = stats.missing_stacks.unwrap_or(0);
-            if missing > 0 {
+            let interrupted = completion.cancellation_signal.is_some()
+                || matches!(
+                    completion.workload,
+                    WorkloadOutcome::Interrupted | WorkloadOutcome::DurationLimited
+                )
+                || completion.recorder_status != Some(0);
+            let missing = stats.missing_stacks;
+            if let Some(count) = missing
+                && count > 0
+            {
                 series.coverage.status = CoverageStatus::Partial;
                 series
                     .coverage
                     .notes
-                    .push(format!("{missing} samples had no stack"));
-            } else if stats.observed_records.is_some() {
+                    .push(format!("{count} samples had no stack"));
+            } else if interrupted {
+                series.coverage.status = CoverageStatus::Partial;
+                series
+                    .coverage
+                    .notes
+                    .push("xctrace recorder was interrupted or exited nonzero".to_owned());
+            } else if stats.observed_records.is_some() && missing == Some(0) {
                 series.coverage.status = CoverageStatus::Complete;
+            } else if stats.blocked_unattributed_ns.unwrap_or(0) > 0 || stats.blocked_conflicts > 0
+            {
+                series.coverage.status = CoverageStatus::Partial;
+            } else {
+                series.coverage.status = CoverageStatus::Unknown;
             }
         }
         record
     }
 
-    /// Builds a capture record from a live `offcpu` run.
+    /// Builds a capture record from a live `offcpu` run (`bpftrace` or `perf-sched`).
     #[must_use]
     pub(crate) fn from_offcpu(
         manifest: &RunManifest,
         method_label: &str,
         summary_json: &serde_json::Value,
+        completion: ProfileCompletion,
     ) -> Self {
-        let mut record = Self::from_legacy_manifest(manifest);
+        let mut record = live_record_from_manifest(manifest);
         if let Some(series) = record.series.first_mut() {
+            series.raw_refs = live_raw_refs(manifest);
+            series.process.exit_status = completion.workload.exit_status();
+            series.coverage.notes.clear();
+            series.method = CollectionMethod::Exact {
+                mechanism: format!("offcpu:{method_label}"),
+            };
+            if let Some(pid) = summary_json
+                .get("target_pid")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|value| u32::try_from(value).ok())
+            {
+                series.process.pid = Some(pid);
+            }
+            if let Some(scope) = summary_json
+                .get("scope")
+                .and_then(serde_json::Value::as_str)
+            {
+                series.source.scope = Some(scope.to_owned());
+            }
+            if manifest.profile_kind == ProfileKind::Async {
+                series.source.scope = Some(crate::backends::ASYNC_OS_THREADS_SCOPE.to_owned());
+            }
+            let normal_exit = completion.recorder_status == Some(0)
+                && completion.cancellation_signal.is_none()
+                && !matches!(
+                    completion.workload,
+                    WorkloadOutcome::Interrupted
+                        | WorkloadOutcome::DurationLimited
+                        | WorkloadOutcome::Incomplete
+                );
             if summary_json
                 .get("weight_unit")
                 .and_then(serde_json::Value::as_str)
                 == Some("nanoseconds")
             {
                 series.unit = MeasurementUnit::Nanoseconds;
-            }
-            series.method = CollectionMethod::Exact {
-                mechanism: format!("offcpu:{method_label}"),
-            };
-            if let Some(total) = summary_json
-                .get("total_offcpu_ns")
-                .and_then(serde_json::Value::as_u64)
+                if let Some(total) = summary_json
+                    .get("total_offcpu_ns")
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    series.coverage.total_value = Some(total);
+                    series.coverage.status = if normal_exit {
+                        CoverageStatus::Complete
+                    } else {
+                        CoverageStatus::Partial
+                    };
+                }
+            } else if let Some(wait_ms) = summary_json
+                .get("total_wait_ms")
+                .and_then(serde_json::Value::as_f64)
             {
-                series.coverage.total_value = Some(total);
-                series.coverage.status = if manifest.exit_status == Some(0) {
-                    CoverageStatus::Complete
+                series.unit = MeasurementUnit::Nanoseconds;
+                if let Some(wait_ns) = ms_f64_to_ns_u64(wait_ms) {
+                    series.coverage.total_value = Some(wait_ns);
+                    series.coverage.notes.push(format!(
+                        "total_wait_ms={wait_ms} converted to integer nanoseconds"
+                    ));
+                    series.coverage.status = if normal_exit {
+                        CoverageStatus::Complete
+                    } else {
+                        CoverageStatus::Partial
+                    };
                 } else {
-                    CoverageStatus::Partial
-                };
+                    series.coverage.notes.push(format!(
+                        "total_wait_ms={wait_ms} could not be represented as non-negative u64 nanoseconds"
+                    ));
+                }
+                if let Some(delay_ms) = summary_json
+                    .get("total_sched_delay_ms")
+                    .and_then(serde_json::Value::as_f64)
+                {
+                    series.coverage.notes.push(format!(
+                        "total_sched_delay_ms={delay_ms} (kept separate from total_wait_ms)"
+                    ));
+                }
+                if let Some(run_ms) = summary_json
+                    .get("total_run_ms")
+                    .and_then(serde_json::Value::as_f64)
+                {
+                    series.coverage.notes.push(format!("total_run_ms={run_ms}"));
+                }
+                if let Some(threads) = summary_json
+                    .get("threads")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    let intervals = threads.iter().try_fold(0_u64, |acc, row| {
+                        let count = row
+                            .get("intervals")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        acc.checked_add(count)
+                    });
+                    series.coverage.observed_records = intervals;
+                }
             }
         }
         record
@@ -2142,11 +2513,24 @@ impl CaptureRecord {
 
     /// Builds a capture record from a live `strace` run.
     #[must_use]
-    pub(crate) fn from_strace(manifest: &RunManifest, total_calls: u64) -> Self {
-        let mut record = Self::from_legacy_manifest(manifest);
+    pub(crate) fn from_strace(
+        manifest: &RunManifest,
+        total_calls: u64,
+        total_seconds: f64,
+        completion: ProfileCompletion,
+    ) -> Self {
+        let mut record = live_record_from_manifest(manifest);
         if let Some(series) = record.series.first_mut() {
+            series.raw_refs = live_raw_refs(manifest);
+            series.quantity = MeasurementQuantity::SyscallCount;
+            series.unit = MeasurementUnit::Count;
+            series.process.exit_status = completion.workload.exit_status();
             series.coverage.observed_records = Some(total_calls);
-            series.coverage.status = if manifest.exit_status == Some(0) {
+            series.coverage.total_value = Some(total_calls);
+            series.coverage.notes = vec![format!("total_seconds={total_seconds:.9}")];
+            series.coverage.status = if completion.recorder_status == Some(0)
+                && completion.cancellation_signal.is_none()
+            {
                 CoverageStatus::Complete
             } else {
                 CoverageStatus::Partial
@@ -2160,69 +2544,147 @@ impl CaptureRecord {
     #[must_use]
     pub(crate) fn from_heaptrack(
         manifest: &RunManifest,
-        total_allocations: Option<u64>,
-        peak_heap_bytes: Option<u64>,
+        summary: &crate::summary::heap::HeapProfileSummary,
+        completion: ProfileCompletion,
     ) -> Self {
-        let mut record = Self::from_legacy_manifest(manifest);
-        if let Some(series) = record.series.first_mut() {
-            series.coverage.observed_records = total_allocations;
-            if let Some(peak) = peak_heap_bytes {
-                series
-                    .coverage
-                    .notes
-                    .push(format!("peak_heap_bytes={peak}"));
-            }
-            if total_allocations.is_some() {
-                series.coverage.status = if manifest.exit_status == Some(0) {
-                    CoverageStatus::Complete
-                } else {
-                    CoverageStatus::Partial
-                };
-            }
-        }
-        record
+        build_heap_capture(manifest, "heaptrack", summary, completion)
+    }
+
+    /// Builds a capture record from a live `macos_heap` run.
+    #[must_use]
+    pub(crate) fn from_macos_heap(
+        manifest: &RunManifest,
+        summary: &crate::summary::heap::HeapProfileSummary,
+        completion: ProfileCompletion,
+    ) -> Self {
+        build_heap_capture(manifest, "malloc_history", summary, completion)
     }
 
     /// Builds a capture record from a live `tokio-console` run with separate
-    /// non-summable `tasks_busy` and `tasks_scheduled` series.
+    /// non-summable `tasks_busy` and `tasks_scheduled` series, matching the
+    /// folded lane's exclusion of unreliable scheduled times.
     #[cfg(any(test, feature = "tokio-console"))]
     #[must_use]
-    pub(crate) fn from_tokio_console(manifest: &RunManifest, summary: &AsyncTaskSummary) -> Self {
-        let mut record = Self::from_legacy_manifest(manifest);
-        let raw_refs = manifest
-            .artifacts
-            .iter()
-            .map(|artifact| RawRecordRef {
-                artifact: artifact.clone(),
-                record_id: None,
-                offset: None,
-                line: None,
-                format: None,
-            })
-            .collect::<Vec<_>>();
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn from_tokio_console(
+        manifest: &RunManifest,
+        summary: &AsyncTaskSummary,
+        completion: ProfileCompletion,
+    ) -> Self {
+        let mut record = live_record_from_manifest(manifest);
+        let raw_refs = live_raw_refs(manifest);
         let window = TimeWindow {
             start_ns: None,
             end_ns: None,
             started_at_unix_ms: Some(manifest.started_at_unix_ms),
             ended_at_unix_ms: manifest.ended_at_unix_ms,
         };
-        let status = if summary.updates_received == 0 {
-            CoverageStatus::Unknown
-        } else if summary.dropped_events > 0 {
-            CoverageStatus::Partial
+        let stream_incomplete = completion.recorder_status != Some(0)
+            || completion.cancellation_signal.is_some()
+            || matches!(
+                completion.workload,
+                WorkloadOutcome::Interrupted
+                    | WorkloadOutcome::DurationLimited
+                    | WorkloadOutcome::Incomplete
+            );
+        let zero_updates = summary.updates_received == 0;
+        let busy_fold = if zero_updates {
+            Ok((None, None))
         } else {
-            CoverageStatus::Complete
+            let total = summary
+                .tasks
+                .iter()
+                .try_fold(0_u64, |acc, task| acc.checked_add(task.busy_ns));
+            match total {
+                Some(sum) => Ok((
+                    Some(sum),
+                    Some(u64::try_from(summary.tasks.len()).unwrap_or(u64::MAX)),
+                )),
+                None => Err("tasks_busy sum overflowed u64"),
+            }
         };
-        let busy_total = summary
-            .tasks
-            .iter()
-            .try_fold(0_u64, |acc, task| acc.checked_add(task.busy_ns));
-        let scheduled_total = summary
-            .tasks
-            .iter()
-            .try_fold(0_u64, |acc, task| acc.checked_add(task.scheduled_ns));
-        let observed = Some(u64::try_from(summary.completed_tasks).unwrap_or(u64::MAX));
-        let make_series = |id: &str, quantity: MeasurementQuantity, total: Option<u64>| {
+        let mut excluded_unreliable = 0_usize;
+        let sched_fold = if zero_updates {
+            Ok((None, None))
+        } else {
+            let mut sum = 0_u64;
+            let mut count = 0_usize;
+            let mut overflowed = false;
+            for task in &summary.tasks {
+                if task.has_unreliable_scheduled_time() {
+                    excluded_unreliable += 1;
+                    continue;
+                }
+                count += 1;
+                if let Some(next) = sum.checked_add(task.scheduled_ns) {
+                    sum = next;
+                } else {
+                    overflowed = true;
+                    break;
+                }
+            }
+            if overflowed {
+                Err("tasks_scheduled sum overflowed u64")
+            } else {
+                Ok((Some(sum), Some(u64::try_from(count).unwrap_or(u64::MAX))))
+            }
+        };
+        let make_series = |id: &str,
+                           quantity: MeasurementQuantity,
+                           fold: Result<(Option<u64>, Option<u64>), &'static str>,
+                           extra_notes: Vec<String>| {
+            let mut notes = vec![format!("updates_received={}", summary.updates_received)];
+            notes.extend(extra_notes);
+            let (total_value, observed_records, overflowed) = match fold {
+                Ok((total, observed)) => (total, observed, false),
+                Err(msg) => {
+                    notes.push(msg.to_owned());
+                    (None, None, true)
+                }
+            };
+            let status = if zero_updates
+                || (id == "tasks_scheduled"
+                    && excluded_unreliable == summary.tasks.len()
+                    && excluded_unreliable > 0)
+            {
+                CoverageStatus::Unknown
+            } else if overflowed
+                || stream_incomplete
+                || summary.dropped_events > 0
+                || (id == "tasks_scheduled" && excluded_unreliable > 0)
+            {
+                CoverageStatus::Partial
+            } else {
+                CoverageStatus::Complete
+            };
+            let uncertainty = if zero_updates {
+                Uncertainty::Unknown {
+                    reason: Some("no console-subscriber updates received".to_owned()),
+                }
+            } else if overflowed {
+                Uncertainty::Unknown {
+                    reason: Some("task duration total overflowed u64".to_owned()),
+                }
+            } else if summary.dropped_events > 0 {
+                Uncertainty::Unknown {
+                    reason: Some(format!(
+                        "{} console-subscriber events were dropped during capture",
+                        summary.dropped_events
+                    )),
+                }
+            } else if stream_incomplete {
+                Uncertainty::Unknown {
+                    reason: Some("tokio-console stream did not complete cleanly".to_owned()),
+                }
+            } else if id == "tasks_scheduled" && excluded_unreliable > 0 {
+                Uncertainty::Unknown {
+                    reason: Some(format!(
+                        "excluded {excluded_unreliable} tasks with unreliable scheduled_ns"
+                    )),
+                }
+            } else {
+                Uncertainty::Exact
+            };
             MeasurementSeries {
                 id: id.to_owned(),
                 quantity,
@@ -2241,7 +2703,7 @@ impl CaptureRecord {
                 window: window.clone(),
                 clock: ClockDomain::Unknown,
                 process: ProcessLifetime {
-                    exit_status: manifest.exit_status,
+                    exit_status: completion.workload.exit_status(),
                     ..ProcessLifetime::default()
                 },
                 execution_unit: ExecutionUnit::Unknown,
@@ -2253,34 +2715,38 @@ impl CaptureRecord {
                             .to_owned(),
                     ],
                 },
-                uncertainty: if summary.dropped_events > 0 {
-                    Uncertainty::Unknown {
-                        reason: Some(format!(
-                            "{} console-subscriber events were dropped during capture",
-                            summary.dropped_events
-                        )),
-                    }
-                } else {
-                    Uncertainty::Exact
-                },
+                uncertainty,
                 coverage: CoverageInfo {
                     status,
-                    observed_records: observed,
-                    dropped_records: Some(summary.dropped_events),
+                    observed_records,
+                    dropped_records: (!zero_updates).then_some(summary.dropped_events),
                     unresolved_frames: None,
-                    total_value: total,
-                    notes: vec![format!("updates_received={}", summary.updates_received)],
+                    total_value,
+                    notes,
                 },
                 raw_refs: raw_refs.clone(),
                 observations: Vec::new(),
             }
         };
+        let sched_notes = if excluded_unreliable > 0 {
+            vec![format!(
+                "excluded_unreliable_scheduled_tasks={excluded_unreliable} (block_on/unreliable scheduled_ns excluded to match folded lane)"
+            )]
+        } else {
+            Vec::new()
+        };
         record.series = vec![
-            make_series("tasks_busy", MeasurementQuantity::TaskBusyTime, busy_total),
+            make_series(
+                "tasks_busy",
+                MeasurementQuantity::TaskBusyTime,
+                busy_fold,
+                Vec::new(),
+            ),
             make_series(
                 "tasks_scheduled",
                 MeasurementQuantity::TaskScheduledWait,
-                scheduled_total,
+                sched_fold,
+                sched_notes,
             ),
         ];
         record
@@ -2288,32 +2754,46 @@ impl CaptureRecord {
 
     /// Merges real OS-thread and Tokio-task capture records from a dual async run
     /// while preserving each collector's original clock, window, process lifetime,
-    /// and coverage metadata.
+    /// and coverage metadata without duplicating synthetic OS companion series.
     #[must_use]
     pub(crate) fn merge_dual_async(
         manifest: &RunManifest,
         os_capture: Option<Self>,
         task_capture: Self,
     ) -> Self {
-        let mut merged = Self::from_legacy_manifest(manifest);
-        let mut series = task_capture.series;
+        let mut merged = live_record_from_manifest(manifest);
+        // Strip any synthetic OS companion series from a fallback task capture.
+        let mut series = task_capture
+            .series
+            .into_iter()
+            .filter(|entry| {
+                !(entry.source.collector == "os_threads"
+                    && entry.source.backend.is_none()
+                    && entry.source.scope.as_deref() == Some("os_threads"))
+            })
+            .collect::<Vec<_>>();
         let mut used_ids = series
             .iter()
             .map(|entry| entry.id.clone())
             .collect::<BTreeSet<_>>();
-        if let Some(os) = os_capture {
-            for mut entry in os.series {
-                if used_ids.contains(&entry.id) {
-                    let mut candidate = format!("os_threads_{}", entry.id);
-                    let mut index = 2_usize;
-                    while used_ids.contains(&candidate) {
-                        candidate = format!("os_threads_{}_{index}", entry.id);
-                        index += 1;
-                    }
-                    entry.id = candidate;
+        let push_unique = |series: &mut Vec<MeasurementSeries>,
+                           used_ids: &mut BTreeSet<String>,
+                           mut entry: MeasurementSeries| {
+            if used_ids.contains(&entry.id) {
+                let mut candidate = format!("os_threads_{}", entry.id);
+                let mut index = 2_usize;
+                while used_ids.contains(&candidate) {
+                    candidate = format!("os_threads_{}_{index}", entry.id);
+                    index += 1;
                 }
-                used_ids.insert(entry.id.clone());
-                series.push(entry);
+                entry.id = candidate;
+            }
+            used_ids.insert(entry.id.clone());
+            series.push(entry);
+        };
+        if let Some(os) = os_capture {
+            for entry in os.series {
+                push_unique(&mut series, &mut used_ids, entry);
             }
         } else if let Some(companion) = merged
             .series
@@ -2321,11 +2801,122 @@ impl CaptureRecord {
             .find(|entry| entry.source.scope.as_deref() == Some("os_threads"))
             .cloned()
         {
-            series.push(companion);
+            push_unique(&mut series, &mut used_ids, companion);
         }
         merged.series = series;
         merged
     }
+}
+
+fn live_record_from_manifest(manifest: &RunManifest) -> CaptureRecord {
+    CaptureRecord {
+        schema_version: CAPTURE_SCHEMA_VERSION,
+        capture_id: derive_capture_id(manifest),
+        name: manifest.name.clone(),
+        command: manifest.command.clone(),
+        cwd: Some(manifest.cwd.clone()),
+        platform: manifest.platform.clone(),
+        started_at_unix_ms: manifest.started_at_unix_ms,
+        ended_at_unix_ms: manifest.ended_at_unix_ms,
+        exit_status: manifest.exit_status,
+        record_target: manifest.record_target.clone(),
+        series: legacy_manifest_series(manifest),
+        diagnostics: manifest.diagnostics.clone(),
+        legacy_manifest: Some(manifest.clone()),
+    }
+}
+
+fn live_raw_refs(manifest: &RunManifest) -> Vec<RawRecordRef> {
+    manifest
+        .artifacts
+        .iter()
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("");
+            name.starts_with("profile.raw.") || name.ends_with(".folded")
+        })
+        .map(|artifact| RawRecordRef {
+            artifact: artifact.clone(),
+            record_id: None,
+            offset: None,
+            line: None,
+            format: None,
+        })
+        .collect()
+}
+
+fn build_heap_capture(
+    manifest: &RunManifest,
+    mechanism: &str,
+    summary: &crate::summary::heap::HeapProfileSummary,
+    completion: ProfileCompletion,
+) -> CaptureRecord {
+    let mut record = live_record_from_manifest(manifest);
+    if let Some(series) = record.series.first_mut() {
+        series.raw_refs = live_raw_refs(manifest);
+        series.quantity = MeasurementQuantity::AllocationCount;
+        series.unit = MeasurementUnit::Count;
+        series.method = CollectionMethod::Exact {
+            mechanism: mechanism.to_owned(),
+        };
+        series.process.exit_status = completion.workload.exit_status();
+        series.coverage.observed_records = summary.total_allocations;
+        series.coverage.total_value = summary.total_allocations;
+        series.coverage.notes.clear();
+        if let Some(peak) = summary.peak_heap_bytes {
+            series
+                .coverage
+                .notes
+                .push(format!("peak_heap_bytes={peak}"));
+        }
+        if let Some(leaked) = summary.leaked_bytes {
+            series.coverage.notes.push(format!("leaked_bytes={leaked}"));
+        }
+        if let Some(temp) = summary.temporary_allocations {
+            series
+                .coverage
+                .notes
+                .push(format!("temporary_allocations={temp}"));
+        }
+        if summary.total_allocations.is_some() {
+            series.coverage.status = if completion.recorder_status == Some(0)
+                && completion.cancellation_signal.is_none()
+            {
+                CoverageStatus::Complete
+            } else {
+                CoverageStatus::Partial
+            };
+        }
+    }
+    record
+}
+
+fn ms_f64_to_ns_u64(ms: f64) -> Option<u64> {
+    const TWO_POW_32: f64 = 4_294_967_296.0;
+    const TWO_POW_64: f64 = TWO_POW_32 * TWO_POW_32;
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    let ns = (ms * 1_000_000.0).round();
+    if !ns.is_finite() || ns < 0.0 || ns >= TWO_POW_64 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some(ns as u64)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::Write::write_all(&mut temp, bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2392,26 +2983,22 @@ mod backend_emission_tests {
                 buckets: Vec::new(),
             },
         };
-        let record = CaptureRecord::from_linux_perf(&manifest, &profile, Some(42), false);
+        let ok = ProfileCompletion {
+            recorder_status: Some(0),
+            workload: WorkloadOutcome::Completed(0),
+            cancellation_signal: None,
+        };
+        let record = CaptureRecord::from_linux_perf(&manifest, &profile, Some(42), ok, false);
         record.validate().unwrap();
         let series = &record.series[0];
-        assert_eq!(series.window.start_ns, Some(50));
-        assert_eq!(series.window.end_ns, Some(950));
-        assert_eq!(
-            series.clock,
-            ClockDomain::Monotonic {
-                source: Some("perf_sample_time".to_owned())
-            }
-        );
+        // Sample extrema are recorded in notes, not as half-open exclusive windows,
+        // and no synthetic capture-local lifetime ID is invented.
+        assert_eq!(series.window.start_ns, None);
+        assert_eq!(series.window.end_ns, None);
+        assert_eq!(series.clock, ClockDomain::Unknown);
         assert_eq!(series.process.pid, Some(42));
-        assert!(
-            series
-                .process
-                .lifetime_id
-                .as_deref()
-                .unwrap()
-                .ends_with(":pid:42")
-        );
+        assert_eq!(series.process.lifetime_id, None);
+        assert_eq!(series.process.exit_status, Some(0));
         assert_eq!(series.coverage.status, CoverageStatus::Partial);
         assert_eq!(series.coverage.observed_records, Some(10));
         assert_eq!(series.coverage.total_value, Some(1000));
@@ -2420,9 +3007,11 @@ mod backend_emission_tests {
             series.uncertainty,
             Uncertainty::CounterOverlap { .. }
         ));
-        assert!(series.coverage.notes[0].contains("PERF_RECORD_LOST=1"));
-        assert!(series.coverage.notes[0].contains("non-BPF LOST_SAMPLES=2"));
-        assert!(series.coverage.notes[0].contains("BPF LOST_SAMPLES=3"));
+        let joined_notes = series.coverage.notes.join("\n");
+        assert!(joined_notes.contains("observed_sample_min_ns=50"));
+        assert!(joined_notes.contains("PERF_RECORD_LOST=1"));
+        assert!(joined_notes.contains("non-BPF LOST_SAMPLES=2"));
+        assert!(joined_notes.contains("BPF LOST_SAMPLES=3"));
 
         let clean = PerfProfileSummary {
             lost_records: 0,
@@ -2430,17 +3019,36 @@ mod backend_emission_tests {
             dropped_samples: 0,
             ..profile
         };
-        let clean_record = CaptureRecord::from_linux_perf(&manifest, &clean, None, false);
+        let clean_record = CaptureRecord::from_linux_perf(&manifest, &clean, None, ok, false);
         assert_eq!(
             clean_record.series[0].coverage.status,
             CoverageStatus::Complete
         );
         assert_eq!(clean_record.series[0].coverage.dropped_records, Some(0));
         assert_eq!(clean_record.series[0].process.lifetime_id, None);
+
+        let interrupted = ProfileCompletion {
+            recorder_status: None,
+            workload: WorkloadOutcome::Interrupted,
+            cancellation_signal: Some(2),
+        };
+        let int_record =
+            CaptureRecord::from_linux_perf(&manifest, &clean, Some(42), interrupted, false);
+        assert_eq!(
+            int_record.series[0].coverage.status,
+            CoverageStatus::Partial
+        );
+        assert_eq!(int_record.series[0].process.exit_status, None);
+        assert!(
+            int_record.series[0]
+                .raw_refs
+                .iter()
+                .all(|r| r.artifact != *"run.json")
+        );
     }
 
     #[test]
-    fn xctrace_records_pid_clock_and_fractional_samples_fallback() {
+    fn xctrace_records_pid_exit_outcome_and_fractional_samples_fallback() {
         let mut manifest = base_manifest(BackendName::MacosXctrace, ProfileKind::Cpu);
         manifest.platform = "macos".to_owned();
         manifest.measurement = Some(NativeMeasurement::Xctrace {
@@ -2455,20 +3063,23 @@ mod backend_emission_tests {
             first_sample_ns: Some(10),
             last_sample_ns: Some(90),
             samples_fallback: true,
-            blocked_unit: None,
+            ..XctraceCaptureStats::default()
         };
-        let record = CaptureRecord::from_xctrace(&manifest, &stats);
+        let attach = ProfileCompletion {
+            recorder_status: Some(0),
+            workload: WorkloadOutcome::Unobserved,
+            cancellation_signal: None,
+        };
+        let record = CaptureRecord::from_xctrace(&manifest, &stats, attach);
         record.validate().unwrap();
         let series = &record.series[0];
         assert_eq!(series.quantity, MeasurementQuantity::SampleCount);
         assert_eq!(series.unit, MeasurementUnit::Samples);
         assert_eq!(series.process.pid, Some(777));
-        assert_eq!(
-            series.clock,
-            ClockDomain::Monotonic {
-                source: Some("xctrace_sample_time".to_owned())
-            }
-        );
+        assert_eq!(series.process.lifetime_id, None);
+        assert_eq!(series.process.exit_status, None);
+        assert_eq!(series.clock, ClockDomain::Unknown);
+        assert_eq!(series.window.start_ns, None);
         assert_eq!(series.coverage.status, CoverageStatus::Partial);
         assert!(
             series
@@ -2477,10 +3088,20 @@ mod backend_emission_tests {
                 .iter()
                 .any(|n| n.contains("2 samples had no stack"))
         );
+
+        let unknown_missing = XctraceCaptureStats {
+            missing_stacks: None,
+            ..stats
+        };
+        let unknown_record = CaptureRecord::from_xctrace(&manifest, &unknown_missing, attach);
+        assert_eq!(
+            unknown_record.series[0].coverage.status,
+            CoverageStatus::Unknown
+        );
     }
 
     #[test]
-    fn tokio_console_and_dual_merge_keep_lanes_separate_and_preserve_os_metadata() {
+    fn tokio_console_and_dual_merge_exclude_unreliable_scheduled_and_dedup_companions() {
         let task_manifest = base_manifest(BackendName::TokioConsole, ProfileKind::Async);
         let summary = AsyncTaskSummary {
             runtime: AsyncRuntimeKind::Tokio,
@@ -2491,19 +3112,25 @@ mod backend_emission_tests {
             endpoint: None,
             capture_window_ms: Some(100),
             updates_received: 5,
-            dropped_events: 1,
-            total_tasks_observed: 2,
-            active_tasks: 0,
+            dropped_events: 0,
+            total_tasks_observed: 3,
+            active_tasks: 1,
             completed_tasks: 2,
             tasks: vec![
                 AsyncTaskEntry {
                     busy_ns: 120,
-                    scheduled_ns: 300,
+                    scheduled_ns: 10_000_000_000,
+                    unreliable_scheduled_reason: Some("block_on root".to_owned()),
                     ..AsyncTaskEntry::default()
                 },
                 AsyncTaskEntry {
                     busy_ns: 80,
-                    scheduled_ns: 200,
+                    scheduled_ns: 2_000_000,
+                    ..AsyncTaskEntry::default()
+                },
+                AsyncTaskEntry {
+                    busy_ns: 50,
+                    scheduled_ns: 500_000,
                     ..AsyncTaskEntry::default()
                 },
             ],
@@ -2512,17 +3139,31 @@ mod backend_emission_tests {
             diagnostics: Vec::new(),
             extra: BTreeMap::new(),
         };
-        let task_capture = CaptureRecord::from_tokio_console(&task_manifest, &summary);
+        let ok = ProfileCompletion {
+            recorder_status: Some(0),
+            workload: WorkloadOutcome::Completed(0),
+            cancellation_signal: None,
+        };
+        let task_capture = CaptureRecord::from_tokio_console(&task_manifest, &summary, ok);
         task_capture.validate().unwrap();
         assert_eq!(task_capture.series.len(), 2);
         assert_eq!(task_capture.series[0].id, "tasks_busy");
-        assert_eq!(task_capture.series[0].coverage.total_value, Some(200));
-        assert_eq!(task_capture.series[1].id, "tasks_scheduled");
-        assert_eq!(task_capture.series[1].coverage.total_value, Some(500));
+        assert_eq!(task_capture.series[0].coverage.total_value, Some(250));
+        assert_eq!(task_capture.series[0].coverage.observed_records, Some(3));
         assert_eq!(
             task_capture.series[0].coverage.status,
+            CoverageStatus::Complete
+        );
+        assert_eq!(task_capture.series[1].id, "tasks_scheduled");
+        // Excludes the 10s unreliable block_on root task to match folded_scheduled_stacks().
+        assert_eq!(task_capture.series[1].coverage.total_value, Some(2_500_000));
+        assert_eq!(task_capture.series[1].coverage.observed_records, Some(2));
+        assert_eq!(
+            task_capture.series[1].coverage.status,
             CoverageStatus::Partial
         );
+
+        assert_tokio_console_incomplete_and_zero(&task_manifest, summary, ok);
 
         let mut os_manifest = base_manifest(BackendName::MacosXctrace, ProfileKind::Async);
         os_manifest.platform = "macos".to_owned();
@@ -2530,8 +3171,59 @@ mod backend_emission_tests {
             template: "System Trace".to_owned(),
             weight_unit: XctraceWeightUnit::Nanoseconds,
         });
-        let os_capture = CaptureRecord::from_xctrace(
+        assert_dual_merge_preserves_os_and_dedups_companion(
+            task_manifest,
             &os_manifest,
+            task_capture,
+            ok,
+        );
+    }
+
+    fn assert_tokio_console_incomplete_and_zero(
+        task_manifest: &RunManifest,
+        summary: AsyncTaskSummary,
+        ok: ProfileCompletion,
+    ) {
+        let failed_stream = ProfileCompletion {
+            recorder_status: Some(1),
+            workload: WorkloadOutcome::Incomplete,
+            cancellation_signal: None,
+        };
+        let failed_capture =
+            CaptureRecord::from_tokio_console(task_manifest, &summary, failed_stream);
+        assert_eq!(
+            failed_capture.series[0].coverage.status,
+            CoverageStatus::Partial
+        );
+        assert!(matches!(
+            failed_capture.series[0].uncertainty,
+            Uncertainty::Unknown { .. }
+        ));
+        let zero = AsyncTaskSummary {
+            updates_received: 0,
+            tasks: Vec::new(),
+            ..summary
+        };
+        let zero_capture = CaptureRecord::from_tokio_console(task_manifest, &zero, ok);
+        assert_eq!(zero_capture.series[0].coverage.total_value, None);
+        assert_eq!(
+            zero_capture.series[0].coverage.status,
+            CoverageStatus::Unknown
+        );
+        assert!(matches!(
+            zero_capture.series[0].uncertainty,
+            Uncertainty::Unknown { .. }
+        ));
+    }
+
+    fn assert_dual_merge_preserves_os_and_dedups_companion(
+        mut dual_manifest: RunManifest,
+        os_manifest: &RunManifest,
+        task_capture: CaptureRecord,
+        ok: ProfileCompletion,
+    ) {
+        let os_capture = CaptureRecord::from_xctrace(
+            os_manifest,
             &XctraceCaptureStats {
                 pid: 99,
                 observed_records: Some(4),
@@ -2539,11 +3231,10 @@ mod backend_emission_tests {
                 missing_stacks: Some(0),
                 first_sample_ns: Some(1),
                 last_sample_ns: Some(9),
-                samples_fallback: false,
-                blocked_unit: None,
+                ..XctraceCaptureStats::default()
             },
+            ok,
         );
-        let mut dual_manifest = task_manifest;
         dual_manifest.record_target = "command_dual".to_owned();
         dual_manifest.measurement = Some(NativeMeasurement::AsyncRuntime {
             runtime: "tokio".to_owned(),
@@ -2551,7 +3242,11 @@ mod backend_emission_tests {
             scope: "tasks".to_owned(),
             unit: "nanoseconds".to_owned(),
             method: "grpc_watch_updates".to_owned(),
-            dual_completion: None,
+            dual_completion: Some(crate::manifest::DualCompletion {
+                tasks: ok,
+                os_threads: ok,
+                exit_code: 0,
+            }),
         });
         let merged =
             CaptureRecord::merge_dual_async(&dual_manifest, Some(os_capture), task_capture);
@@ -2563,35 +3258,101 @@ mod backend_emission_tests {
             .find(|s| s.process.pid == Some(99))
             .unwrap();
         assert_eq!(os_series.coverage.total_value, Some(400));
+        assert_eq!(os_series.source.scope.as_deref(), Some("os_threads"));
         assert!(
             merged
                 .try_sum_series(&["tasks_busy", "tasks_scheduled"])
                 .is_err()
         );
+
+        let fallback_task = CaptureRecord::from_legacy_manifest(&dual_manifest);
+        let merged_fallback = CaptureRecord::merge_dual_async(&dual_manifest, None, fallback_task);
+        merged_fallback.validate().unwrap();
+        assert_eq!(
+            merged_fallback
+                .series
+                .iter()
+                .filter(|s| s.source.scope.as_deref() == Some("os_threads"))
+                .count(),
+            1
+        );
     }
 
     #[test]
     fn offcpu_strace_and_heaptrack_builders_preserve_real_totals() {
+        let ok = ProfileCompletion {
+            recorder_status: Some(0),
+            workload: WorkloadOutcome::Completed(0),
+            cancellation_signal: None,
+        };
         let offcpu_manifest = base_manifest(BackendName::Offcpu, ProfileKind::Offcpu);
-        let offcpu = CaptureRecord::from_offcpu(
+        let offcpu_bpf = CaptureRecord::from_offcpu(
             &offcpu_manifest,
             "bpftrace",
             &serde_json::json!({ "weight_unit": "nanoseconds", "total_offcpu_ns": 555 }),
+            ok,
         );
-        offcpu.validate().unwrap();
-        assert_eq!(offcpu.series[0].unit, MeasurementUnit::Nanoseconds);
-        assert_eq!(offcpu.series[0].coverage.total_value, Some(555));
+        offcpu_bpf.validate().unwrap();
+        assert_eq!(offcpu_bpf.series[0].unit, MeasurementUnit::Nanoseconds);
+        assert_eq!(offcpu_bpf.series[0].coverage.total_value, Some(555));
+
+        let offcpu_sched = CaptureRecord::from_offcpu(
+            &offcpu_manifest,
+            "perf-sched",
+            &serde_json::json!({
+                "target_pid": 314,
+                "scope": "workload_process_and_threads",
+                "total_wait_ms": 12.5,
+                "total_sched_delay_ms": 1.25,
+                "total_run_ms": 40.0,
+                "threads": [{ "intervals": 3 }, { "intervals": 4 }]
+            }),
+            ok,
+        );
+        offcpu_sched.validate().unwrap();
+        assert_eq!(offcpu_sched.series[0].process.pid, Some(314));
+        assert_eq!(offcpu_sched.series[0].unit, MeasurementUnit::Nanoseconds);
+        assert_eq!(
+            offcpu_sched.series[0].coverage.total_value,
+            Some(12_500_000)
+        );
+        assert_eq!(offcpu_sched.series[0].coverage.observed_records, Some(7));
+        assert!(
+            offcpu_sched.series[0]
+                .coverage
+                .notes
+                .iter()
+                .any(|n| n.contains("total_sched_delay_ms=1.25"))
+        );
 
         let strace_manifest = base_manifest(BackendName::Strace, ProfileKind::Latency);
-        let strace = CaptureRecord::from_strace(&strace_manifest, 17);
+        let strace = CaptureRecord::from_strace(&strace_manifest, 17, 0.25, ok);
         strace.validate().unwrap();
-        assert_eq!(strace.series[0].coverage.observed_records, Some(17));
+        assert_eq!(strace.series[0].quantity, MeasurementQuantity::SyscallCount);
+        assert_eq!(strace.series[0].unit, MeasurementUnit::Count);
+        assert_eq!(strace.series[0].coverage.total_value, Some(17));
+        assert!(strace.series[0].coverage.notes[0].contains("total_seconds=0.25"));
 
         let heap_manifest = base_manifest(BackendName::Heaptrack, ProfileKind::Memory);
-        let heap = CaptureRecord::from_heaptrack(&heap_manifest, Some(88), Some(4096));
+        let heap = CaptureRecord::from_heaptrack(
+            &heap_manifest,
+            &crate::summary::heap::HeapProfileSummary {
+                total_allocations: Some(88),
+                peak_heap_bytes: Some(4096),
+                temporary_allocations: Some(12),
+                leaked_bytes: Some(256),
+                peak_rss_bytes: None,
+                runtime_seconds: None,
+            },
+            ok,
+        );
         heap.validate().unwrap();
-        assert_eq!(heap.series[0].coverage.observed_records, Some(88));
-        assert_eq!(heap.series[0].coverage.total_value, None);
+        assert_eq!(
+            heap.series[0].quantity,
+            MeasurementQuantity::AllocationCount
+        );
+        assert_eq!(heap.series[0].unit, MeasurementUnit::Count);
+        assert_eq!(heap.series[0].coverage.total_value, Some(88));
         assert!(
             heap.series[0]
                 .coverage

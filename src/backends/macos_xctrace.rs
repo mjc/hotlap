@@ -239,7 +239,7 @@ where
             ),
             diagnostics: xctrace_diagnostics(request.kind),
         };
-        write_xctrace_manifest_and_capture(&layout, &mut manifest, &capture_stats)?;
+        write_xctrace_manifest_and_capture(&layout, &mut manifest, &capture_stats, completion)?;
 
         Ok(ProfileResult {
             layout,
@@ -253,11 +253,10 @@ fn write_xctrace_manifest_and_capture(
     layout: &ArtifactLayout,
     manifest: &mut RunManifest,
     capture_stats: &crate::capture::XctraceCaptureStats,
+    completion: super::ProfileCompletion,
 ) -> BackendResult<()> {
-    crate::capture::CaptureRecord::record_artifact(manifest, layout);
-    std::fs::write(layout.run_json(), serde_json::to_string_pretty(manifest)?)?;
-    crate::capture::CaptureRecord::from_xctrace(manifest, capture_stats)
-        .write_to_path(&layout.capture_json())?;
+    crate::capture::CaptureRecord::from_xctrace(manifest, capture_stats, completion)
+        .publish_manifest_and_capture(layout, manifest)?;
     Ok(())
 }
 
@@ -413,10 +412,13 @@ fn summarize(
         ProfileKind::Latency => {
             let syscalls = parse_syscalls(xml, pid)?;
             let total_calls = syscalls.total_calls;
+            let total_seconds = syscalls.total_seconds;
             super::strace::write_syscalls(layout, &syscalls)?;
             let stats = crate::capture::XctraceCaptureStats {
                 pid,
                 observed_records: Some(total_calls),
+                total_value: Some(total_calls),
+                syscall_total_seconds: Some(total_seconds),
                 ..crate::capture::XctraceCaptureStats::default()
             };
             Ok((XctraceWeightUnit::Nanoseconds, false, stats))
@@ -427,13 +429,21 @@ fn summarize(
                 None => parse_thread_states(xml, pid)?,
             };
             let mut wrote_flamegraph = false;
-            let mut blocked_unit = None;
-            let mut total_value = None;
+            let mut stats = crate::capture::XctraceCaptureStats {
+                pid,
+                ..crate::capture::XctraceCaptureStats::default()
+            };
             if let Some(report) = &profile.blocked_stacks {
-                blocked_unit = Some(report.unit);
-                total_value = Some(
+                stats.blocked_unit = Some(report.unit);
+                stats.total_value = Some(
                     crate::summary::threads::summarize_folded_stacks(&report.folded).total_count,
                 );
+                stats.blocked_attributed_ns = Some(report.attributed_ns);
+                stats.blocked_unattributed_ns = Some(report.unattributed_ns);
+                stats.blocked_attributed_intervals = Some(report.attributed_intervals);
+                stats.blocked_unattributed_intervals = Some(report.unattributed_intervals);
+                stats.blocked_conflicts =
+                    report.conflicting_state.intervals + report.conflicting_stack.intervals;
                 std::fs::write(layout.stacks_folded(), &report.folded)?;
                 if !report.folded.is_empty() {
                     write_flamegraph_svg(
@@ -462,12 +472,6 @@ fn summarize(
                 layout.summary_json(),
                 format!("{}\n", serde_json::to_string_pretty(&summary_json)?),
             )?;
-            let stats = crate::capture::XctraceCaptureStats {
-                pid,
-                total_value,
-                blocked_unit,
-                ..crate::capture::XctraceCaptureStats::default()
-            };
             Ok((XctraceWeightUnit::Nanoseconds, wrote_flamegraph, stats))
         }
         ProfileKind::Memory => Err("unexpected xctrace heap profile".into()),
@@ -526,6 +530,7 @@ fn summarize_cpu(
         last_sample_ns: cpu.locations.iter().filter_map(|loc| loc.time).max(),
         samples_fallback: cpu.count_name == "samples",
         blocked_unit: None,
+        ..crate::capture::XctraceCaptureStats::default()
     };
     Ok((cpu.profile.weight_unit, true, stats))
 }

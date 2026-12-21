@@ -701,7 +701,7 @@ fn round_trips_legacy_single_source_and_dual_manifests() {
     assert_eq!(round_tripped.series.len(), 1);
     assert_eq!(round_tripped.series[0].clock, ClockDomain::Unknown);
     assert_eq!(round_tripped.series[0].process.lifetime_id, None);
-    assert_eq!(round_tripped.series[0].unit, MeasurementUnit::Unknown);
+    assert_eq!(round_tripped.series[0].unit, MeasurementUnit::Nanoseconds);
     assert_eq!(
         round_tripped.series[0].coverage.status,
         CoverageStatus::Unknown
@@ -1288,7 +1288,18 @@ fn safe_sum_rejects_retained_bytes_event_runtime_method_clock_invalid_capture_an
         })
     ));
 
-    // Distinct processes with overlapping windows on the same named monotonic clock can sum.
+    // Distinct processes with overlapping (but not identical) windows cannot sum RetainedBytes.
+    assert!(matches!(
+        retained_windows.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::NonAdditiveQuantity {
+            quantity: MeasurementQuantity::RetainedBytes,
+            ..
+        })
+    ));
+
+    // Distinct processes with identical snapshot bounds on the same named monotonic clock can sum.
+    retained_windows.series[1].window.start_ns = retained_windows.series[0].window.start_ns;
+    retained_windows.series[1].window.end_ns = retained_windows.series[0].window.end_ns;
     assert_eq!(
         retained_windows
             .try_sum_series(&["tid_1", "tid_2"])
@@ -1391,6 +1402,8 @@ fn safe_sum_rejects_retained_bytes_event_runtime_method_clock_invalid_capture_an
 
     // Dropped-record overflow is explicit rather than silently becoming None.
     let mut drop_overflow = base();
+    drop_overflow.series[0].coverage.status = CoverageStatus::Partial;
+    drop_overflow.series[1].coverage.status = CoverageStatus::Partial;
     drop_overflow.series[0].coverage.dropped_records = Some(u64::MAX);
     drop_overflow.series[1].coverage.dropped_records = Some(1);
     assert!(matches!(
@@ -1538,6 +1551,7 @@ fn summarize_preserves_unknown_denominator_for_partial_or_unknown_and_rejects_ov
 
     // Complete without total_value may derive the denominator from complete observations.
     cap.series[0].coverage.status = CoverageStatus::Complete;
+    cap.series[0].coverage.dropped_records = Some(0);
     let summary_complete = cap.summarize().expect("summarize complete without total");
     assert_eq!(summary_complete.series[0].denominator, Some(231_000_000));
 
@@ -1698,4 +1712,73 @@ fn live_fake_backend_emits_capture_json_listed_in_manifest() {
         serde_json::from_str::<CaptureSummary>(&json_out.stdout).expect("parse json"),
         expected
     );
+}
+
+#[test]
+fn rejects_degenerate_windows_concurrent_wall_time_and_contradictory_observations() {
+    let mut cap = disjoint_series_fixture();
+
+    // Two single-point [200, 200] windows are degenerate and must not be treated as disjoint.
+    cap.series[2].window.start_ns = Some(200);
+    cap.series[2].window.end_ns = Some(200);
+    cap.series[3].window.start_ns = Some(200);
+    cap.series[3].window.end_ns = Some(200);
+    assert!(matches!(
+        cap.try_sum_series(&["win_1", "win_2"]),
+        Err(SumRejection::OverlappingOrAmbiguousPopulation { .. })
+    ));
+
+    // Concurrent WallTime across distinct TIDs must be rejected.
+    let mut wall = disjoint_series_fixture();
+    wall.series[0].quantity = MeasurementQuantity::WallTime;
+    wall.series[1].quantity = MeasurementQuantity::WallTime;
+    assert!(matches!(
+        wall.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::OverlappingOrAmbiguousPopulation { .. })
+    ));
+
+    // Observation overriding TID to contradict enclosing series fails validation.
+    let mut bad_obs = disjoint_series_fixture();
+    bad_obs.series[0].observations.push(SeriesObservation {
+        value: 1,
+        window: None,
+        process: None,
+        execution_unit: Some(ExecutionUnit::OsThread {
+            tid: Some(999),
+            name: None,
+        }),
+        stack: Vec::new(),
+        raw_ref: None,
+        uncertainty: None,
+    });
+    assert!(matches!(
+        bad_obs.validate(),
+        Err(CaptureValidationError::InconsistentObservation { .. })
+    ));
+
+    // Declared denominator smaller than observation sum fails validation.
+    let mut bad_cov = disjoint_series_fixture();
+    bad_cov.series[0].coverage.total_value = Some(10);
+    bad_cov.series[0].observations.push(SeriesObservation {
+        value: 11,
+        window: None,
+        process: None,
+        execution_unit: None,
+        stack: Vec::new(),
+        raw_ref: None,
+        uncertainty: None,
+    });
+    assert!(matches!(
+        bad_cov.validate(),
+        Err(CaptureValidationError::InconsistentCoverage { .. })
+    ));
+
+    // Complete coverage with positive dropped_records fails validation.
+    let mut complete_drop = disjoint_series_fixture();
+    complete_drop.series[2].coverage.status = CoverageStatus::Complete;
+    complete_drop.series[2].coverage.dropped_records = Some(1);
+    assert!(matches!(
+        complete_drop.validate(),
+        Err(CaptureValidationError::InconsistentCoverage { .. })
+    ));
 }

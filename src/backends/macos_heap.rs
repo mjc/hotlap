@@ -36,7 +36,7 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
         let graph = layout.raw_profile("memgraph");
         let events = layout.raw_profile("malloc_history");
         let recorded = record_and_capture(self.0, request, &layout, &graph)?;
-        summarize_graph(
+        let heap_summary = summarize_graph(
             self.0,
             &layout,
             &graph,
@@ -71,23 +71,22 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
             artifacts,
             diagnostics,
         };
-        crate::capture::CaptureRecord::record_artifact(&mut manifest, &layout);
-        std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
-        crate::capture::CaptureRecord::from_legacy_manifest(&manifest)
-            .write_to_path(&layout.capture_json())?;
         let workload_outcome = match recorded.workload_output.status_code {
             Some(status) => WorkloadOutcome::Completed(status),
             None if final_cancellation.is_some() => WorkloadOutcome::Interrupted,
             None => WorkloadOutcome::Incomplete,
         };
+        let completion = ProfileCompletion {
+            recorder_status: recorded.capture_output.status_code,
+            workload: workload_outcome,
+            cancellation_signal: final_cancellation,
+        };
+        crate::capture::CaptureRecord::from_macos_heap(&manifest, &heap_summary, completion)
+            .publish_manifest_and_capture(&layout, &mut manifest)?;
         Ok(ProfileResult {
             layout,
             manifest,
-            completion: ProfileCompletion {
-                recorder_status: recorded.capture_output.status_code,
-                workload: workload_outcome,
-                cancellation_signal: final_cancellation,
-            },
+            completion,
         })
     }
 }
@@ -280,7 +279,7 @@ fn summarize_graph(
     graph: &std::path::Path,
     events: &std::path::Path,
     capture_stderr: &[u8],
-) -> BackendResult<()> {
+) -> BackendResult<HeapProfileSummary> {
     let history = runner.run(
         &CommandSpec::new("malloc_history")
             .finalization()
@@ -333,7 +332,7 @@ fn summarize_graph(
             "{totals}temporary memory allocations: {temporary} (process-wide adjacent ALLOC/FREE pairs)\nleaks reported: {leaked} bytes\n"
         ),
     )?;
-    Ok(())
+    Ok(summary)
 }
 
 fn leaked_bytes(report: &str, status: Option<i32>) -> BackendResult<u64> {

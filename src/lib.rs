@@ -576,16 +576,17 @@ fn dispatch_async_profile(
             .diagnostics
             .push(format!("fallback: {reason}"));
         result.manifest.fallback_reason = Some(reason);
-        capture::CaptureRecord::record_artifact(&mut result.manifest, &result.layout);
-        std::fs::write(
-            result.layout.run_json(),
-            serde_json::to_string_pretty(&result.manifest)?,
-        )?;
-        let mut record = capture::CaptureRecord::read_from_path(&result.layout.capture_json())
-            .unwrap_or_else(|_| capture::CaptureRecord::from_legacy_manifest(&result.manifest));
+        let mut record = match capture::CaptureRecord::read_from_path(&result.layout.capture_json())
+        {
+            Ok(existing) => existing,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                capture::CaptureRecord::from_legacy_manifest(&result.manifest)
+            }
+            Err(error) => return Err(error.into()),
+        };
         record.diagnostics.clone_from(&result.manifest.diagnostics);
         record.legacy_manifest = Some(result.manifest.clone());
-        record.write_to_path(&result.layout.capture_json())?;
+        record.publish_manifest_and_capture(&result.layout, &mut result.manifest)?;
     }
     Ok(result)
 }
@@ -1097,11 +1098,6 @@ fn finalize_dual_manifest(
             .diagnostics
             .push("dual capture reached the requested duration".to_owned());
     }
-    capture::CaptureRecord::record_artifact(&mut task_result.manifest, layout);
-    std::fs::write(
-        layout.run_json(),
-        serde_json::to_string_pretty(&task_result.manifest)?,
-    )?;
     let os_capture = os_result
         .layout
         .capture_json()
@@ -1114,7 +1110,7 @@ fn finalize_dual_manifest(
         capture::CaptureRecord::from_legacy_manifest(&task_result.manifest)
     };
     capture::CaptureRecord::merge_dual_async(&task_result.manifest, os_capture, task_capture)
-        .write_to_path(&layout.capture_json())?;
+        .publish_manifest_and_capture(layout, &mut task_result.manifest)?;
     Ok(())
 }
 
