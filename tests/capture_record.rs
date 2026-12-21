@@ -1554,13 +1554,19 @@ fn summarize_preserves_unknown_denominator_for_partial_or_unknown_and_rejects_ov
     cap.series[0].coverage.total_value = None;
     let summary = cap.summarize().expect("summarize partial without total");
     assert_eq!(summary.series[0].denominator, None);
-    assert!(summary.series[0].shares.is_empty());
+    assert_eq!(
+        summary.series[0].shares,
+        [] as [hotlap::capture::SeriesShare; 0]
+    );
 
     // Unknown with observations also must NOT fabricate a denominator.
     cap.series[0].coverage.status = CoverageStatus::Unknown;
     let summary_unknown = cap.summarize().expect("summarize unknown without total");
     assert_eq!(summary_unknown.series[0].denominator, None);
-    assert!(summary_unknown.series[0].shares.is_empty());
+    assert_eq!(
+        summary_unknown.series[0].shares,
+        [] as [hotlap::capture::SeriesShare; 0]
+    );
 
     // Complete without total_value may derive the denominator from complete observations.
     cap.series[0].coverage.status = CoverageStatus::Complete;

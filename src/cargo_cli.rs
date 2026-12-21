@@ -13,6 +13,7 @@ use crate::process::{CommandRunner, CommandSpec};
 
 #[derive(Debug, Clone, Parser)]
 #[command(name = "cargo", bin_name = "cargo", version, propagate_version = true)]
+#[command(about = "Profile a Rust target built by Cargo with Hot Lap")]
 pub struct CargoCli {
     #[command(subcommand)]
     pub command: CargoCommand,
@@ -20,7 +21,10 @@ pub struct CargoCli {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum CargoCommand {
-    #[command(about = "Build a Rust target and profile it with Hot Lap")]
+    #[command(
+        about = "Build a Rust target and profile it with Hot Lap",
+        after_help = "Supported platforms: Linux and macOS.\n\nExamples:\n  cargo hotlap cpu -- --tui        Profile the binary; --tui goes to it\n  cargo hotlap memory -p my-crate  Profile a specific package\n  cargo hotlap async --with-os-threads\n\nRuns are written to hotlap-runs/latest unless --out is given."
+    )]
     Hotlap {
         #[command(subcommand)]
         command: CargoHotlapCommand,
@@ -57,13 +61,17 @@ pub enum UnitTestTargetKind {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum CargoHotlapCommand {
+    /// Allocations, peak live heap, temporary allocations, and leaks (alias: heap).
     #[command(alias = "heap")]
     Memory(CargoRunArgs),
+    /// CPU hotspots and call paths; launch a built target or attach by PID/TID.
     Cpu(CargoRunArgs),
+    /// Blocked/waiting threads and scheduler delays (perf sched/bpftrace, System Trace).
     Offcpu(CargoRunArgs),
+    /// Syscall counts and duration (alias: syscalls); strace or System Trace.
     #[command(alias = "syscalls")]
     Latency(CargoRunArgs),
-    /// Profile async worker-thread scheduling (or task-level runtime metrics when enabled).
+    /// OS worker threads, tokio-console task lanes, or both (--with-os-threads).
     Async(CargoRunArgs),
 }
 
@@ -240,86 +248,115 @@ fn select_auto_async_backend(
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Args)]
 pub struct CargoRunArgs {
+    /// Override automatic blocked-time recorder selection.
     #[arg(long, value_enum)]
     pub offcpu_method: Option<crate::cli::OffcpuChoice>,
+    /// Select async profiling backend (`auto`, `os-threads`, or `tokio-console`).
     #[arg(long, value_enum)]
     pub async_backend: Option<crate::cli::AsyncBackendChoice>,
+    /// Attach to an async profiling endpoint (`http://...` or `file://localhost/...`).
     #[arg(long = "async-endpoint", alias = "tokio-console-addr")]
     pub tokio_console_addr: Option<String>,
+    /// Capture OS worker-thread scheduling alongside async task profiling.
     #[arg(long)]
     pub with_os_threads: bool,
+    /// Build in the dev profile instead of release.
     #[arg(long)]
     pub dev: bool,
 
+    /// Cargo profile to build with.
     #[arg(long)]
     pub profile: Option<String>,
 
+    /// Package to build (short: -p).
     #[arg(short, long)]
     pub package: Option<String>,
 
+    /// Binary target to build (short: -b).
     #[arg(short, long, group = "exec-target")]
     pub bin: Option<String>,
 
+    /// Example target to build.
     #[arg(long, group = "exec-target")]
     pub example: Option<String>,
 
+    /// Integration test target to build.
     #[arg(long, group = "exec-target")]
     pub test: Option<String>,
 
+    /// Unit test target to build (optional target name).
     #[arg(long, group = "exec-target")]
     pub unit_test: Option<Option<String>>,
 
+    /// Restrict unit test/bench discovery to `bin` or `lib` targets.
     #[arg(long)]
     pub unit_test_kind: Option<UnitTestTargetKind>,
 
+    /// Unit benchmark target to build (optional target name).
     #[arg(long, group = "exec-target")]
     pub unit_bench: Option<Option<String>>,
 
+    /// Benchmark target to build.
     #[arg(long, group = "exec-target")]
     pub bench: Option<String>,
 
+    /// Path to `Cargo.toml`.
     #[arg(long)]
     pub manifest_path: Option<PathBuf>,
 
+    /// Features to enable, comma- or space-separated (short: -F).
     #[arg(short = 'F', long)]
     pub features: Option<String>,
 
+    /// Disable default features.
     #[arg(long)]
     pub no_default_features: bool,
 
+    /// Build with the release profile (the default unless --dev).
     #[arg(short, long)]
     pub release: bool,
 
+    /// Build for this target triple.
     #[arg(long)]
     pub target: Option<String>,
 
+    /// Output directory for this run (default: `hotlap-runs/latest`).
     #[arg(long)]
     pub out: Option<PathBuf>,
 
+    /// Human-readable run name recorded in the run manifest.
     #[arg(long)]
     pub name: Option<String>,
 
+    /// Print the run manifest as JSON on stdout.
     #[arg(long)]
     pub json: bool,
 
+    /// Skip symbol resolution in the resulting flamegraph.
     #[arg(long = "no-symbols")]
     pub no_symbols: bool,
 
+    /// Symbolizer used to resolve addresses to function names.
     #[arg(long, value_enum, default_value_t = SymbolizerKind::RustAddr2line)]
     pub symbolizer: SymbolizerKind,
 
+    /// Sampling frequency in Hz.
     #[arg(long, default_value_t = 997)]
     pub frequency: u32,
 
+    /// Linux perf event source.
     #[arg(long, value_enum, default_value_t = PerfEvent::Default)]
     pub event: PerfEvent,
 
+    /// Linux perf call-graph unwinding mode.
     #[arg(long, value_enum, default_value_t = PerfCallGraph::Dwarf)]
     pub call_graph: PerfCallGraph,
 
+    /// Attach duration in seconds (attach targets only).
     #[arg(long, default_value_t = crate::cli::DEFAULT_PROFILE_DURATION_SECS)]
     pub duration_secs: u32,
 
+    /// Arguments passed to the profiled binary after `--`.
     #[arg(last = true)]
     pub trailing_arguments: Vec<String>,
 }
@@ -1290,7 +1327,7 @@ mod tests {
             .expect_err("ambiguous target should fail");
 
         assert!(error.to_string().contains("several possible targets found"));
-        assert!(runner.commands().is_empty());
+        assert_eq!(runner.commands(), [] as [crate::process::CommandSpec; 0]);
     }
 
     #[test]

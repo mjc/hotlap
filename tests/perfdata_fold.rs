@@ -1426,7 +1426,10 @@ fn file_and_bytes_do_not_apply_future_stream_build_ids_to_earlier_samples() {
             "header={header_id}, stream={stream_id}"
         );
         let requests = memory_resolver.calls();
-        assert!(!requests.is_empty());
+        assert_ne!(
+            requests,
+            [] as [std::vec::Vec<hotlap::symbols::SymbolRequest>; 0]
+        );
         assert_eq!(
             requests[0][0].build_id,
             if header_id {

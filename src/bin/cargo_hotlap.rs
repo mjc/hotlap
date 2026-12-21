@@ -15,7 +15,8 @@ fn main() {
         Ok(exit_code) => exit_code,
         Err(error) => {
             if let Ok(mut stderr) = CliWriter::stderr() {
-                let _ = writeln!(stderr, "error: {error}");
+                let _ = stderr.write_all(hotlap::output::format_cli_error(&*error).as_bytes());
+                let _ = stderr.flush();
             }
             1
         }
@@ -35,7 +36,11 @@ fn run() -> hotlap::backends::BackendResult<u8> {
         Err(error) => {
             let mut output = hotlap::cli_parse_output(&error);
             if error.use_stderr() && json_arg {
-                output.stdout = hotlap::json_error_envelope(&error);
+                output.stdout = hotlap::json_error_envelope_for(
+                    &error,
+                    hotlap::output::ErrorStage::CliParse,
+                    output.exit_code,
+                );
             }
             hotlap::write_cli_output(&output, &mut stdout, &mut stderr)?;
             stdout.flush()?;
@@ -53,10 +58,21 @@ fn run() -> hotlap::backends::BackendResult<u8> {
         }
         Err(error) => {
             if json {
-                let _ = stdout.write_all(hotlap::json_error_envelope(&error).as_bytes());
+                let _ = stdout.write_all(
+                    hotlap::json_error_envelope_for(&*error, cargo_error_stage(&*error), 1)
+                        .as_bytes(),
+                );
                 let _ = stdout.flush();
             }
             Err(error)
         }
+    }
+}
+
+fn cargo_error_stage(error: &(dyn std::error::Error + 'static)) -> hotlap::output::ErrorStage {
+    if error.to_string().to_ascii_lowercase().contains("cargo") {
+        hotlap::output::ErrorStage::Cargo
+    } else {
+        hotlap::output::ErrorReason::from_error(error).default_stage()
     }
 }

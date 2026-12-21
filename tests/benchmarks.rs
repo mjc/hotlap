@@ -72,7 +72,7 @@ fn unsymbolized_fold_benchmark_keeps_module_fallback_with_either_inline_setting(
         assert_eq!(report.folded_bytes, ":12;[app] 1\n".len());
         assert_eq!(report.folded_lines, 1);
         assert_eq!(report.input, perfdata);
-        assert!(runner.programs().is_empty());
+        assert_eq!(runner.programs(), [] as [std::string::String; 0]);
     }
 }
 
@@ -254,7 +254,7 @@ fn symbolized_fold_benchmark_keeps_module_fallback_without_a_perf_base_symbol() 
     let report = run_fold_benchmark_with_runner(&perfdata, &runner, true, true).expect("benchmark");
 
     assert_eq!(report.folded_bytes, ":12;[app] 1\n".len());
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 #[test]

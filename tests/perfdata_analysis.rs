@@ -373,7 +373,7 @@ fn streamed_profile_orders_child_exec_after_older_fork_like_perf_report() {
     assert_eq!(profile.threads[0].weighted_samples, 12);
     assert_eq!(profile.threads[0].first_sample_ns, Some(32));
     assert_eq!(profile.threads[0].last_sample_ns, Some(37));
-    assert!(profile.threads[0].cpus.is_empty());
+    assert_eq!(profile.threads[0].cpus, [] as [u32; 0]);
     assert_eq!(profile.threads[0].comm, "child-exec");
     assert_eq!(profile.threads, reference.threads);
 }
@@ -405,7 +405,10 @@ fn streamed_profile_keeps_perf_ordering_fallbacks_ties_and_max_timestamp_deliver
                 assert_eq!(profile.timeline.first_sample_ns, None);
                 assert_eq!(profile.timeline.last_sample_ns, None);
                 assert_eq!(profile.timeline.duration_ns, None);
-                assert!(profile.timeline.buckets.is_empty());
+                assert_eq!(
+                    profile.timeline.buckets,
+                    [] as [hotlap::summary::timeline::TimelineBucket; 0]
+                );
             } else {
                 assert_eq!(profile.timeline.untimed_samples, 0);
                 assert_eq!(profile.timeline.first_sample_ns, Some(32));
@@ -450,7 +453,10 @@ fn streamed_profile_without_sample_time_does_not_queue_fork_body_time() {
     assert_eq!(profile.timeline.first_sample_ns, None);
     assert_eq!(profile.timeline.last_sample_ns, None);
     assert_eq!(profile.timeline.duration_ns, None);
-    assert!(profile.timeline.buckets.is_empty());
+    assert_eq!(
+        profile.timeline.buckets,
+        [] as [hotlap::summary::timeline::TimelineBucket; 0]
+    );
     assert_eq!(profile.threads.len(), 1);
     assert_eq!(profile.threads[0].pid, Some(200));
     assert_eq!(profile.threads[0].tid, 201);
@@ -526,7 +532,10 @@ fn streamed_profile_keeps_exact_sparse_timeline_origin_for_unassigned_samples() 
     assert_eq!(profile.weighted_samples, 12);
     assert_eq!(profile.lost_records, 4);
     assert_eq!(profile.unassigned_samples, 3);
-    assert!(profile.threads.is_empty());
+    assert_eq!(
+        profile.threads,
+        [] as [hotlap::summary::threads::ThreadProfileSummary; 0]
+    );
     assert_eq!(profile.timeline.bucket_width_ns, 3);
     assert_eq!(profile.timeline.first_sample_ns, Some(32));
     assert_eq!(profile.timeline.last_sample_ns, Some(37));

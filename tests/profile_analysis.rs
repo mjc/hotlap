@@ -145,7 +145,7 @@ fn folded_analysis_rejects_malformed_and_overflowing_inputs() {
             AnalysisCapabilities::standalone_folded(),
         )
         .expect_err(&format!("should reject {bad:?}"));
-        assert!(!err.to_string().is_empty());
+        assert_ne!(err.to_string(), "");
     }
 }
 
@@ -212,7 +212,7 @@ fn run_dir_metadata_sets_explicit_units_and_capabilities_across_backends() {
     assert_eq!(xctrace.source.unit, "samples");
     assert_eq!(xctrace.source.count_basis, "samples");
     assert_eq!(xctrace.source.event_kind, "cpu");
-    assert!(xctrace.warnings.is_empty());
+    assert_eq!(xctrace.warnings, [] as [std::string::String; 0]);
 
     // Linux perf with explicit loss counters and `default` event (unit stays unknown).
     let perf_dir = tempfile::tempdir().unwrap();

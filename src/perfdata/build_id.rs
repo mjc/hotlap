@@ -473,10 +473,9 @@ mod tests {
             cursor: Cursor::new(bytes),
             bytes_read: 0,
         };
-        assert!(
-            super::header_build_id_events_from_reader(&mut reader)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            super::header_build_id_events_from_reader(&mut reader).unwrap(),
+            [] as [super::BuildIdEvent; 0]
         );
         assert_eq!(
             reader.bytes_read, 104,

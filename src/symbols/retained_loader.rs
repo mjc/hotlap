@@ -177,14 +177,14 @@ impl<'a> Loader<'a> {
         // Load the DWP file, ignoring errors.
         let dwarf_package = (|| {
             let mut dwp_path = path.to_path_buf();
-            let dwp_extension = path
-                .extension()
-                .map(|previous_extension| {
+            let dwp_extension = path.extension().map_or_else(
+                || "dwp".into(),
+                |previous_extension| {
                     let mut previous_extension = previous_extension.to_os_string();
                     previous_extension.push(".dwp");
                     previous_extension
-                })
-                .unwrap_or_else(|| "dwp".into());
+                },
+            );
             dwp_path.set_extension(dwp_extension);
             let dwp_object = object::File::parse(arena.load(&dwp_path).ok()?).ok()?;
 
@@ -458,10 +458,10 @@ impl LoaderRelocationMap {
                 warned = true;
                 let section_name = match section.name() {
                     Ok(name) => Cow::Borrowed(name),
-                    Err(_) => section
-                        .name_bytes()
-                        .map(String::from_utf8_lossy)
-                        .unwrap_or(Cow::Borrowed("<invalid section name>")),
+                    Err(_) => section.name_bytes().map_or(
+                        Cow::Borrowed("<invalid section name>"),
+                        String::from_utf8_lossy,
+                    ),
                 };
                 std::eprintln!(
                     "Relocation error for section {section_name} at offset 0x{offset:08x}: {e}",

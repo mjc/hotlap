@@ -35,7 +35,10 @@ fn search_includes_small_matches_and_respects_explicit_thresholds() {
     assert_eq!(search.as_array().expect("entries").len(), 1);
     assert_eq!(search[0]["samples"], 1);
     let filtered = analyze(&path, &["search", "rare", "--min-percent", "1", "--json"]);
-    assert!(filtered.as_array().expect("entries").is_empty());
+    assert_eq!(
+        filtered.as_array().expect("entries"),
+        &[] as &[serde_json::Value]
+    );
 }
 
 #[test]
