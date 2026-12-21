@@ -274,12 +274,16 @@ fn visit_intervals(
     Ok(())
 }
 
-pub(crate) fn parse_syscalls(xml: &str, pid: u32) -> Result<super::strace::StraceSummary, String> {
+pub(crate) fn parse_syscalls(
+    xml: &str,
+    pid: u32,
+) -> Result<(super::strace::StraceSummary, u64), String> {
     let mut result = super::strace::StraceSummary {
         total_calls: 0,
         total_seconds: 0.0,
         by_syscall: std::collections::BTreeMap::new(),
     };
+    let mut total_duration_ns = 0_u64;
     visit_intervals(xml, pid, |row, ids, ns| {
         let call = cell(row, ids, "syscall")?;
         let name = call
@@ -287,6 +291,9 @@ pub(crate) fn parse_syscalls(xml: &str, pid: u32) -> Result<super::strace::Strac
             .or_else(|| call.text())
             .filter(|s| !s.trim().is_empty())
             .ok_or("missing xctrace syscall name")?;
+        total_duration_ns = total_duration_ns
+            .checked_add(ns)
+            .ok_or("xctrace syscall duration overflow")?;
         result.add_call(
             Some(name),
             std::time::Duration::from_nanos(ns).as_secs_f64(),
@@ -296,7 +303,7 @@ pub(crate) fn parse_syscalls(xml: &str, pid: u32) -> Result<super::strace::Strac
     if result.total_calls == 0 {
         return Err("no xctrace syscall intervals for target PID".into());
     }
-    Ok(result)
+    Ok((result, total_duration_ns))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]

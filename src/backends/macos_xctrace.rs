@@ -410,7 +410,7 @@ fn summarize(
     match kind {
         ProfileKind::Cpu => summarize_cpu(kind, xml, pid, layout),
         ProfileKind::Latency => {
-            let syscalls = parse_syscalls(xml, pid)?;
+            let (syscalls, total_duration_ns) = parse_syscalls(xml, pid)?;
             let total_calls = syscalls.total_calls;
             let total_seconds = syscalls.total_seconds;
             super::strace::write_syscalls(layout, &syscalls)?;
@@ -419,6 +419,7 @@ fn summarize(
                 observed_records: Some(total_calls),
                 total_value: Some(total_calls),
                 syscall_total_seconds: Some(total_seconds),
+                syscall_total_ns: Some(total_duration_ns),
                 ..crate::capture::XctraceCaptureStats::default()
             };
             Ok((XctraceWeightUnit::Nanoseconds, false, stats))
@@ -431,19 +432,26 @@ fn summarize(
             let mut wrote_flamegraph = false;
             let mut stats = crate::capture::XctraceCaptureStats {
                 pid,
+                observed_records: u64::try_from(profile.boundaries.charged_blocked.intervals).ok(),
+                total_value: Some(profile.total_blocked_ns),
                 ..crate::capture::XctraceCaptureStats::default()
             };
             if let Some(report) = &profile.blocked_stacks {
                 stats.blocked_unit = Some(report.unit);
-                stats.total_value = Some(
-                    crate::summary::threads::summarize_folded_stacks(&report.folded).total_count,
-                );
+                stats.total_value = Some(report.folded_total_ns);
+                stats.observed_records = u64::try_from(
+                    report
+                        .attributed_intervals
+                        .saturating_add(report.unattributed_intervals),
+                )
+                .ok();
                 stats.blocked_attributed_ns = Some(report.attributed_ns);
                 stats.blocked_unattributed_ns = Some(report.unattributed_ns);
                 stats.blocked_attributed_intervals = Some(report.attributed_intervals);
                 stats.blocked_unattributed_intervals = Some(report.unattributed_intervals);
-                stats.blocked_conflicts =
-                    report.conflicting_state.intervals + report.conflicting_stack.intervals;
+                stats.blocked_conflicting_state_intervals = report.conflicting_state.intervals;
+                stats.blocked_conflicting_stack_intervals = report.conflicting_stack.intervals;
+                stats.blocked_duplicate_collisions = report.duplicate_switch_out_collisions;
                 std::fs::write(layout.stacks_folded(), &report.folded)?;
                 if !report.folded.is_empty() {
                     write_flamegraph_svg(

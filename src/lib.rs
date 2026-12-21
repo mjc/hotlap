@@ -1098,16 +1098,18 @@ fn finalize_dual_manifest(
             .diagnostics
             .push("dual capture reached the requested duration".to_owned());
     }
-    let os_capture = os_result
-        .layout
-        .capture_json()
-        .is_file()
-        .then(|| capture::CaptureRecord::read_from_path(&os_result.layout.capture_json()))
-        .transpose()?;
-    let task_capture = if layout.capture_json().is_file() {
-        capture::CaptureRecord::read_from_path(&layout.capture_json())?
-    } else {
-        capture::CaptureRecord::from_legacy_manifest(&task_result.manifest)
+    let os_capture = match capture::CaptureRecord::read_from_path(&os_result.layout.capture_json())
+    {
+        Ok(record) => Some(record),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let task_capture = match capture::CaptureRecord::read_from_path(&layout.capture_json()) {
+        Ok(record) => record,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            capture::CaptureRecord::from_legacy_manifest(&task_result.manifest)
+        }
+        Err(error) => return Err(error.into()),
     };
     capture::CaptureRecord::merge_dual_async(&task_result.manifest, os_capture, task_capture)
         .publish_manifest_and_capture(layout, &mut task_result.manifest)?;

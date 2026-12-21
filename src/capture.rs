@@ -216,34 +216,56 @@ impl TimeWindow {
         }
     }
 
-    fn matches_exact_bounds(&self, other: &Self) -> bool {
+    fn matches_simultaneous_instant(&self, other: &Self) -> bool {
         matches!(
             (self.start_ns, self.end_ns, other.start_ns, other.end_ns),
             (Some(a_start), Some(a_end), Some(b_start), Some(b_end))
-                if a_start == b_start && a_end == b_end
+                if a_start == a_end && a_start == b_start && a_end == b_end
         )
     }
 
     fn contains(&self, other: &Self) -> bool {
-        let ns_ok = match (self.start_ns, self.end_ns, other.start_ns, other.end_ns) {
-            (Some(s), Some(e), Some(os), Some(oe)) => s <= os && oe <= e,
-            (Some(s), None, Some(os), _) => s <= os,
-            (None, Some(e), _, Some(oe)) => oe <= e,
-            _ => true,
-        };
-        let unix_ok = match (
-            self.started_at_unix_ms,
-            self.ended_at_unix_ms,
-            other.started_at_unix_ms,
-            other.ended_at_unix_ms,
-        ) {
-            (Some(s), Some(e), Some(os), Some(oe)) => s <= os && oe <= e,
-            (Some(s), None, Some(os), _) => s <= os,
-            (None, Some(e), _, Some(oe)) => oe <= e,
-            _ => true,
-        };
-        ns_ok && unix_ok
+        window_contains_bounds(self.start_ns, self.end_ns, other.start_ns, other.end_ns)
+            && window_contains_bounds(
+                self.started_at_unix_ms,
+                self.ended_at_unix_ms,
+                other.started_at_unix_ms,
+                other.ended_at_unix_ms,
+            )
     }
+}
+
+fn window_contains_bounds<T: Ord + Copy>(
+    enclosing_start: Option<T>,
+    enclosing_end: Option<T>,
+    obs_start: Option<T>,
+    obs_end: Option<T>,
+) -> bool {
+    let is_point = obs_start.is_some() && obs_start == obs_end;
+    let non_degenerate = matches!((enclosing_start, enclosing_end), (Some(s), Some(e)) if s < e);
+    if let Some(os) = obs_start {
+        if enclosing_start.is_some_and(|s| os < s) {
+            return false;
+        }
+        if let Some(e) = enclosing_end {
+            if is_point && non_degenerate {
+                if os >= e {
+                    return false;
+                }
+            } else if os > e {
+                return false;
+            }
+        }
+    }
+    if let Some(oe) = obs_end {
+        if enclosing_start.is_some_and(|s| oe < s) {
+            return false;
+        }
+        if enclosing_end.is_some_and(|e| oe > e) {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1015,7 +1037,7 @@ impl CaptureRecord {
                             left.process.is_disjoint_from(&right.process)
                                 && left.clock.is_comparable_monotonic()
                                 && left.clock == right.clock
-                                && left.window.matches_exact_bounds(&right.window);
+                                && left.window.matches_simultaneous_instant(&right.window);
                         if !simultaneous_disjoint_processes {
                             return Err(SumRejection::NonAdditiveQuantity {
                                 first_id: left.id.clone(),
@@ -1311,15 +1333,24 @@ fn validate_observation_process(
     enclosing: &ProcessLifetime,
     obs: &ProcessLifetime,
 ) -> Result<(), CaptureValidationError> {
-    if let (Some(e_id), Some(o_id)) = (
-        non_empty_trimmed(enclosing.lifetime_id.as_deref()),
-        non_empty_trimmed(obs.lifetime_id.as_deref()),
-    ) && e_id != o_id
-    {
-        return Err(CaptureValidationError::InconsistentObservation {
-            series_id: series_id.to_owned(),
-            detail: format!("observation lifetime_id '{o_id}' != enclosing '{e_id}'"),
-        });
+    if let Some(e_id) = non_empty_trimmed(enclosing.lifetime_id.as_deref()) {
+        match non_empty_trimmed(obs.lifetime_id.as_deref()) {
+            Some(o_id) if o_id == e_id => {}
+            Some(o_id) => {
+                return Err(CaptureValidationError::InconsistentObservation {
+                    series_id: series_id.to_owned(),
+                    detail: format!("observation lifetime_id '{o_id}' != enclosing '{e_id}'"),
+                });
+            }
+            None => {
+                return Err(CaptureValidationError::InconsistentObservation {
+                    series_id: series_id.to_owned(),
+                    detail: format!(
+                        "observation omits or empties lifetime_id while enclosing series specifies '{e_id}'"
+                    ),
+                });
+            }
+        }
     }
     if let (Some(e_pid), Some(o_pid)) = (enclosing.pid, obs.pid)
         && e_pid != o_pid
@@ -1338,6 +1369,8 @@ fn validate_observation_execution_unit(
     obs: &ExecutionUnit,
 ) -> Result<(), CaptureValidationError> {
     let mismatch = match (enclosing, obs) {
+        (ExecutionUnit::ProcessWide | ExecutionUnit::Unknown, _)
+        | (ExecutionUnit::OsThread { tid: None, .. }, ExecutionUnit::OsThread { .. }) => false,
         (
             ExecutionUnit::OsThread { tid: Some(a), .. },
             ExecutionUnit::OsThread { tid: Some(b), .. },
@@ -1345,12 +1378,14 @@ fn validate_observation_execution_unit(
         (
             ExecutionUnit::AsyncTask { task_id: a, .. },
             ExecutionUnit::AsyncTask { task_id: b, .. },
-        ) => {
-            matches!(
-                (non_empty_trimmed(a.as_deref()), non_empty_trimmed(b.as_deref())),
-                (Some(left), Some(right)) if left != right
-            )
-        }
+        ) => match (
+            non_empty_trimmed(a.as_deref()),
+            non_empty_trimmed(b.as_deref()),
+        ) {
+            (Some(left), Some(right)) => left != right,
+            (Some(_), None) => true,
+            (None, _) => false,
+        },
         (
             ExecutionUnit::RuntimeThread {
                 runtime: r1,
@@ -1364,24 +1399,17 @@ fn validate_observation_execution_unit(
             },
         ) => {
             r1.trim() != r2.trim()
-                || matches!(
-                    (non_empty_trimmed(a.as_deref()), non_empty_trimmed(b.as_deref())),
-                    (Some(left), Some(right)) if left != right
-                )
+                || match (
+                    non_empty_trimmed(a.as_deref()),
+                    non_empty_trimmed(b.as_deref()),
+                ) {
+                    (Some(left), Some(right)) => left != right,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                }
         }
-        (
-            ExecutionUnit::OsThread { .. },
-            ExecutionUnit::AsyncTask { .. } | ExecutionUnit::RuntimeThread { .. },
-        )
-        | (
-            ExecutionUnit::AsyncTask { .. },
-            ExecutionUnit::OsThread { .. } | ExecutionUnit::RuntimeThread { .. },
-        )
-        | (
-            ExecutionUnit::RuntimeThread { .. },
-            ExecutionUnit::OsThread { .. } | ExecutionUnit::AsyncTask { .. },
-        ) => true,
-        _ => false,
+        // Specific enclosing unit cannot be widened or stripped to Unknown/ProcessWide/ID-less.
+        _ => true,
     };
     if mismatch {
         return Err(CaptureValidationError::InconsistentObservation {
@@ -2183,11 +2211,14 @@ pub(crate) struct XctraceCaptureStats {
     pub samples_fallback: bool,
     pub blocked_unit: Option<&'static str>,
     pub syscall_total_seconds: Option<f64>,
+    pub syscall_total_ns: Option<u64>,
     pub blocked_attributed_ns: Option<u64>,
     pub blocked_unattributed_ns: Option<u64>,
     pub blocked_attributed_intervals: Option<usize>,
     pub blocked_unattributed_intervals: Option<usize>,
-    pub blocked_conflicts: usize,
+    pub blocked_conflicting_state_intervals: usize,
+    pub blocked_conflicting_stack_intervals: usize,
+    pub blocked_duplicate_collisions: usize,
 }
 
 impl CaptureRecord {
@@ -2224,11 +2255,16 @@ impl CaptureRecord {
         layout: &ArtifactLayout,
         manifest: &mut RunManifest,
     ) -> std::io::Result<()> {
-        Self::record_artifact(manifest, layout);
-        let manifest_json = serde_json::to_string_pretty(manifest)
+        let mut updated_manifest = manifest.clone();
+        Self::record_artifact(&mut updated_manifest, layout);
+        let mut updated_record = self.clone();
+        updated_record.legacy_manifest = Some(updated_manifest.clone());
+        let manifest_json = serde_json::to_string_pretty(&updated_manifest)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        self.write_to_path(&layout.capture_json())?;
-        write_atomic(&layout.run_json(), manifest_json.as_bytes())
+        updated_record.write_to_path(&layout.capture_json())?;
+        write_atomic(&layout.run_json(), manifest_json.as_bytes())?;
+        *manifest = updated_manifest;
+        Ok(())
     }
 
     /// Reads and validates a capture record from disk.
@@ -2277,12 +2313,7 @@ impl CaptureRecord {
             }
             let any_loss =
                 profile.lost_records > 0 || profile.lost_samples > 0 || profile.dropped_samples > 0;
-            let interrupted = completion.cancellation_signal.is_some()
-                || matches!(
-                    completion.workload,
-                    WorkloadOutcome::Interrupted | WorkloadOutcome::DurationLimited
-                )
-                || completion.recorder_status != Some(0);
+            let interrupted = !is_complete_capture(completion);
             if any_loss {
                 series.coverage.status = CoverageStatus::Partial;
                 series.coverage.dropped_records = None;
@@ -2294,7 +2325,7 @@ impl CaptureRecord {
                 series.coverage.notes.push(note);
             } else if recorder_failed || interrupted {
                 series.coverage.status = CoverageStatus::Partial;
-                series.coverage.dropped_records = Some(0);
+                series.coverage.dropped_records = None;
                 series.coverage.notes.push(
                     "recorder exited nonzero or was interrupted before normal completion"
                         .to_owned(),
@@ -2339,6 +2370,12 @@ impl CaptureRecord {
             } else if manifest.profile_kind == ProfileKind::Latency {
                 series.quantity = MeasurementQuantity::SyscallCount;
                 series.unit = MeasurementUnit::Count;
+                if let Some(total_ns) = stats.syscall_total_ns {
+                    series
+                        .coverage
+                        .notes
+                        .push(format!("total_duration_ns={total_ns}"));
+                }
                 if let Some(seconds) = stats.syscall_total_seconds {
                     series
                         .coverage
@@ -2363,41 +2400,49 @@ impl CaptureRecord {
                 stats.blocked_unattributed_intervals,
             ) {
                 series.coverage.notes.push(format!(
-                    "blocked_intervals attributed={attr_iv} unattributed={unattr_iv} conflicts={}",
-                    stats.blocked_conflicts
+                    "blocked_intervals attributed={attr_iv} unattributed={unattr_iv} conflicting_state={} conflicting_stack={} duplicate_collisions={}",
+                    stats.blocked_conflicting_state_intervals,
+                    stats.blocked_conflicting_stack_intervals,
+                    stats.blocked_duplicate_collisions,
                 ));
             }
             series.coverage.observed_records = stats.observed_records;
             series.coverage.total_value = stats.total_value;
-            let interrupted = completion.cancellation_signal.is_some()
-                || matches!(
-                    completion.workload,
-                    WorkloadOutcome::Interrupted | WorkloadOutcome::DurationLimited
-                )
-                || completion.recorder_status != Some(0);
+            let interrupted = !is_complete_capture(completion);
             let missing = stats.missing_stacks;
+            let has_missing = missing.is_some_and(|count| count > 0);
+            let has_blocked_gaps = stats.blocked_unattributed_ns.unwrap_or(0) > 0
+                || stats.blocked_unattributed_intervals.unwrap_or(0) > 0
+                || stats.blocked_conflicting_state_intervals > 0
+                || stats.blocked_conflicting_stack_intervals > 0
+                || stats.blocked_duplicate_collisions > 0;
             if let Some(count) = missing
                 && count > 0
             {
-                series.coverage.status = CoverageStatus::Partial;
                 series
                     .coverage
                     .notes
                     .push(format!("{count} samples had no stack"));
-            } else if interrupted {
-                series.coverage.status = CoverageStatus::Partial;
+            }
+            if interrupted {
                 series
                     .coverage
                     .notes
                     .push("xctrace recorder was interrupted or exited nonzero".to_owned());
-            } else if stats.observed_records.is_some() && missing == Some(0) {
-                series.coverage.status = CoverageStatus::Complete;
-            } else if stats.blocked_unattributed_ns.unwrap_or(0) > 0 || stats.blocked_conflicts > 0
-            {
-                series.coverage.status = CoverageStatus::Partial;
-            } else {
-                series.coverage.status = CoverageStatus::Unknown;
             }
+            series.coverage.status = if has_missing || interrupted || has_blocked_gaps {
+                CoverageStatus::Partial
+            } else if stats.observed_records.is_some()
+                && (missing == Some(0)
+                    || matches!(
+                        manifest.profile_kind,
+                        ProfileKind::Latency | ProfileKind::Offcpu | ProfileKind::Async
+                    ))
+            {
+                CoverageStatus::Complete
+            } else {
+                CoverageStatus::Unknown
+            };
         }
         record
     }
@@ -2434,14 +2479,7 @@ impl CaptureRecord {
             if manifest.profile_kind == ProfileKind::Async {
                 series.source.scope = Some(crate::backends::ASYNC_OS_THREADS_SCOPE.to_owned());
             }
-            let normal_exit = completion.recorder_status == Some(0)
-                && completion.cancellation_signal.is_none()
-                && !matches!(
-                    completion.workload,
-                    WorkloadOutcome::Interrupted
-                        | WorkloadOutcome::DurationLimited
-                        | WorkloadOutcome::Incomplete
-                );
+            let normal_exit = is_complete_capture(completion);
             if summary_json
                 .get("weight_unit")
                 .and_then(serde_json::Value::as_str)
@@ -2505,6 +2543,14 @@ impl CaptureRecord {
                         acc.checked_add(count)
                     });
                     series.coverage.observed_records = intervals;
+                    if intervals == Some(0) {
+                        series.coverage.total_value = None;
+                        series.coverage.status = CoverageStatus::Unknown;
+                        series
+                            .coverage
+                            .notes
+                            .push("no target scheduling intervals recognized".to_owned());
+                    }
                 }
             }
         }
@@ -2528,9 +2574,7 @@ impl CaptureRecord {
             series.coverage.observed_records = Some(total_calls);
             series.coverage.total_value = Some(total_calls);
             series.coverage.notes = vec![format!("total_seconds={total_seconds:.9}")];
-            series.coverage.status = if completion.recorder_status == Some(0)
-                && completion.cancellation_signal.is_none()
-            {
+            series.coverage.status = if is_complete_capture(completion) {
                 CoverageStatus::Complete
             } else {
                 CoverageStatus::Partial
@@ -2579,16 +2623,10 @@ impl CaptureRecord {
             started_at_unix_ms: Some(manifest.started_at_unix_ms),
             ended_at_unix_ms: manifest.ended_at_unix_ms,
         };
-        let stream_incomplete = completion.recorder_status != Some(0)
-            || completion.cancellation_signal.is_some()
-            || matches!(
-                completion.workload,
-                WorkloadOutcome::Interrupted
-                    | WorkloadOutcome::DurationLimited
-                    | WorkloadOutcome::Incomplete
-            );
+        let stream_incomplete = !is_complete_capture(completion);
         let zero_updates = summary.updates_received == 0;
-        let busy_fold = if zero_updates {
+        let no_task_metrics = zero_updates || summary.tasks.is_empty();
+        let busy_fold = if no_task_metrics {
             Ok((None, None))
         } else {
             let total = summary
@@ -2604,7 +2642,7 @@ impl CaptureRecord {
             }
         };
         let mut excluded_unreliable = 0_usize;
-        let sched_fold = if zero_updates {
+        let sched_fold = if no_task_metrics {
             Ok((None, None))
         } else {
             let mut sum = 0_u64;
@@ -2625,6 +2663,8 @@ impl CaptureRecord {
             }
             if overflowed {
                 Err("tasks_scheduled sum overflowed u64")
+            } else if count == 0 && excluded_unreliable > 0 {
+                Ok((None, Some(0)))
             } else {
                 Ok((Some(sum), Some(u64::try_from(count).unwrap_or(u64::MAX))))
             }
@@ -2642,11 +2682,10 @@ impl CaptureRecord {
                     (None, None, true)
                 }
             };
-            let status = if zero_updates
-                || (id == "tasks_scheduled"
-                    && excluded_unreliable == summary.tasks.len()
-                    && excluded_unreliable > 0)
-            {
+            let all_excluded = id == "tasks_scheduled"
+                && excluded_unreliable == summary.tasks.len()
+                && excluded_unreliable > 0;
+            let status = if no_task_metrics || all_excluded {
                 CoverageStatus::Unknown
             } else if overflowed
                 || stream_incomplete
@@ -2660,6 +2699,18 @@ impl CaptureRecord {
             let uncertainty = if zero_updates {
                 Uncertainty::Unknown {
                     reason: Some("no console-subscriber updates received".to_owned()),
+                }
+            } else if summary.tasks.is_empty() {
+                Uncertainty::Unknown {
+                    reason: Some(
+                        "console-subscriber updates contained no task statistics".to_owned(),
+                    ),
+                }
+            } else if all_excluded {
+                Uncertainty::Unknown {
+                    reason: Some(format!(
+                        "all {excluded_unreliable} observed tasks had unreliable scheduled_ns"
+                    )),
                 }
             } else if overflowed {
                 Uncertainty::Unknown {
@@ -2685,6 +2736,23 @@ impl CaptureRecord {
             } else {
                 Uncertainty::Exact
             };
+            let lane_file = if id == "tasks_busy" {
+                crate::artifacts::STACKS_TASKS_BUSY_FOLDED
+            } else {
+                crate::artifacts::STACKS_TASKS_SCHEDULED_FOLDED
+            };
+            let lane_raw_refs = raw_refs
+                .iter()
+                .filter(|r| {
+                    let name = r
+                        .artifact
+                        .file_name()
+                        .and_then(|v| v.to_str())
+                        .unwrap_or("");
+                    name.starts_with("profile.raw.") || name == lane_file
+                })
+                .cloned()
+                .collect();
             MeasurementSeries {
                 id: id.to_owned(),
                 quantity,
@@ -2703,6 +2771,7 @@ impl CaptureRecord {
                 window: window.clone(),
                 clock: ClockDomain::Unknown,
                 process: ProcessLifetime {
+                    executable: manifest.command.first().cloned(),
                     exit_status: completion.workload.exit_status(),
                     ..ProcessLifetime::default()
                 },
@@ -2724,7 +2793,7 @@ impl CaptureRecord {
                     total_value,
                     notes,
                 },
-                raw_refs: raw_refs.clone(),
+                raw_refs: lane_raw_refs,
                 observations: Vec::new(),
             }
         };
@@ -2766,11 +2835,7 @@ impl CaptureRecord {
         let mut series = task_capture
             .series
             .into_iter()
-            .filter(|entry| {
-                !(entry.source.collector == "os_threads"
-                    && entry.source.backend.is_none()
-                    && entry.source.scope.as_deref() == Some("os_threads"))
-            })
+            .filter(|entry| !is_synthetic_os_companion(entry))
             .collect::<Vec<_>>();
         let mut used_ids = series
             .iter()
@@ -2798,7 +2863,7 @@ impl CaptureRecord {
         } else if let Some(companion) = merged
             .series
             .iter()
-            .find(|entry| entry.source.scope.as_deref() == Some("os_threads"))
+            .find(|entry| is_synthetic_os_companion(entry))
             .cloned()
         {
             push_unique(&mut series, &mut used_ids, companion);
@@ -2808,7 +2873,35 @@ impl CaptureRecord {
     }
 }
 
+fn is_synthetic_os_companion(entry: &MeasurementSeries) -> bool {
+    entry.source.collector == "os_threads"
+        && entry.source.backend.is_none()
+        && entry.source.scope.as_deref() == Some("os_threads")
+}
+
+fn is_complete_capture(completion: ProfileCompletion) -> bool {
+    completion.recorder_status == Some(0)
+        && completion.cancellation_signal.is_none()
+        && !matches!(
+            completion.workload,
+            WorkloadOutcome::Interrupted
+                | WorkloadOutcome::DurationLimited
+                | WorkloadOutcome::Incomplete
+        )
+}
+
 fn live_record_from_manifest(manifest: &RunManifest) -> CaptureRecord {
+    let mut series = legacy_manifest_series(manifest);
+    for entry in &mut series {
+        entry.stack.notes.clear();
+        entry.coverage.notes.clear();
+        if matches!(
+            &entry.uncertainty,
+            Uncertainty::Unknown { reason: Some(r) } if r.contains("legacy")
+        ) {
+            entry.uncertainty = Uncertainty::Unknown { reason: None };
+        }
+    }
     CaptureRecord {
         schema_version: CAPTURE_SCHEMA_VERSION,
         capture_id: derive_capture_id(manifest),
@@ -2820,7 +2913,7 @@ fn live_record_from_manifest(manifest: &RunManifest) -> CaptureRecord {
         ended_at_unix_ms: manifest.ended_at_unix_ms,
         exit_status: manifest.exit_status,
         record_target: manifest.record_target.clone(),
-        series: legacy_manifest_series(manifest),
+        series,
         diagnostics: manifest.diagnostics.clone(),
         legacy_manifest: Some(manifest.clone()),
     }
@@ -2881,9 +2974,7 @@ fn build_heap_capture(
                 .push(format!("temporary_allocations={temp}"));
         }
         if summary.total_allocations.is_some() {
-            series.coverage.status = if completion.recorder_status == Some(0)
-                && completion.cancellation_signal.is_none()
-            {
+            series.coverage.status = if is_complete_capture(completion) {
                 CoverageStatus::Complete
             } else {
                 CoverageStatus::Partial
@@ -3360,5 +3451,136 @@ mod backend_emission_tests {
                 .iter()
                 .any(|n| n.contains("peak_heap_bytes=4096"))
         );
+        assert!(heap.series[0].stack.notes.is_empty());
+    }
+
+    #[test]
+    fn round_two_empty_populations_incomplete_runs_and_xctrace_latency() {
+        let ok = ProfileCompletion {
+            recorder_status: Some(0),
+            workload: WorkloadOutcome::Completed(0),
+            cancellation_signal: None,
+        };
+        let incomplete = ProfileCompletion {
+            recorder_status: Some(0),
+            workload: WorkloadOutcome::Incomplete,
+            cancellation_signal: None,
+        };
+
+        // Failed/interrupted linux_perf leaves dropped_records unknown (None).
+        let perf_manifest = base_manifest(BackendName::LinuxPerf, ProfileKind::Cpu);
+        let empty_perf = PerfProfileSummary {
+            total_samples: 0,
+            weighted_samples: 0,
+            lost_records: 0,
+            lost_samples: 0,
+            dropped_samples: 0,
+            unassigned_samples: 0,
+            threads: Vec::new(),
+            timeline: crate::summary::timeline::TimelineSummary {
+                bucket_width_ns: 1,
+                first_sample_ns: None,
+                last_sample_ns: None,
+                duration_ns: None,
+                untimed_samples: 0,
+                buckets: Vec::new(),
+            },
+        };
+        let perf = CaptureRecord::from_linux_perf(
+            &perf_manifest,
+            &empty_perf,
+            Some(42),
+            incomplete,
+            false,
+        );
+        assert_eq!(perf.series[0].coverage.status, CoverageStatus::Partial);
+        assert_eq!(perf.series[0].coverage.dropped_records, None);
+        assert!(perf.series[0].stack.notes.is_empty());
+
+        // Empty perf-sched target intervals stay Unknown with absent total_value.
+        let offcpu_manifest = base_manifest(BackendName::Offcpu, ProfileKind::Offcpu);
+        let empty_sched = CaptureRecord::from_offcpu(
+            &offcpu_manifest,
+            "perf-sched",
+            &serde_json::json!({
+                "target_pid": 7,
+                "total_wait_ms": 0.0,
+                "threads": []
+            }),
+            ok,
+        );
+        assert_eq!(empty_sched.series[0].coverage.total_value, None);
+        assert_eq!(
+            empty_sched.series[0].coverage.status,
+            CoverageStatus::Unknown
+        );
+
+        // Clean xctrace Latency is Complete with checked integer duration note.
+        let lat_manifest = base_manifest(BackendName::MacosXctrace, ProfileKind::Latency);
+        let lat = CaptureRecord::from_xctrace(
+            &lat_manifest,
+            &XctraceCaptureStats {
+                pid: 9,
+                observed_records: Some(5),
+                total_value: Some(5),
+                syscall_total_seconds: Some(0.001),
+                syscall_total_ns: Some(1_000_000),
+                ..XctraceCaptureStats::default()
+            },
+            ok,
+        );
+        assert_eq!(lat.series[0].coverage.status, CoverageStatus::Complete);
+        assert!(
+            lat.series[0]
+                .coverage
+                .notes
+                .iter()
+                .any(|n| n == "total_duration_ns=1000000")
+        );
+    }
+
+    #[test]
+    fn round_two_tokio_empty_and_unreliable_do_not_fabricate_zero() {
+        let ok = ProfileCompletion {
+            recorder_status: Some(0),
+            workload: WorkloadOutcome::Completed(0),
+            cancellation_signal: None,
+        };
+        let task_manifest = base_manifest(BackendName::TokioConsole, ProfileKind::Async);
+        let meta_only = AsyncTaskSummary {
+            runtime: AsyncRuntimeKind::Tokio,
+            source: "tokio-console".to_owned(),
+            scope: "tasks".to_owned(),
+            unit: "nanoseconds".to_owned(),
+            scope_note: "test".to_owned(),
+            endpoint: None,
+            capture_window_ms: Some(100),
+            updates_received: 2,
+            dropped_events: 0,
+            total_tasks_observed: 0,
+            active_tasks: 0,
+            completed_tasks: 0,
+            tasks: Vec::new(),
+            resources: Vec::new(),
+            warnings: Vec::new(),
+            diagnostics: Vec::new(),
+            extra: BTreeMap::new(),
+        };
+        let meta_cap = CaptureRecord::from_tokio_console(&task_manifest, &meta_only, ok);
+        assert_eq!(meta_cap.series[0].coverage.total_value, None);
+        assert_eq!(meta_cap.series[0].coverage.status, CoverageStatus::Unknown);
+        let only_unreliable = AsyncTaskSummary {
+            total_tasks_observed: 1,
+            tasks: vec![AsyncTaskEntry {
+                busy_ns: 10,
+                scheduled_ns: 999,
+                unreliable_scheduled_reason: Some("block_on".to_owned()),
+                ..AsyncTaskEntry::default()
+            }],
+            ..meta_only
+        };
+        let unrel_cap = CaptureRecord::from_tokio_console(&task_manifest, &only_unreliable, ok);
+        assert_eq!(unrel_cap.series[1].coverage.total_value, None);
+        assert_eq!(unrel_cap.series[1].coverage.status, CoverageStatus::Unknown);
     }
 }

@@ -227,7 +227,7 @@ where
             &layout,
             &mut manifest,
             &profile_summary,
-            request.pid,
+            request.pid.or(request.threads_of_pid),
             completion,
             recorder_failed,
         )?;

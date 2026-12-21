@@ -1297,13 +1297,26 @@ fn safe_sum_rejects_retained_bytes_event_runtime_method_clock_invalid_capture_an
         })
     ));
 
-    // Distinct processes with identical snapshot bounds on the same named monotonic clock can sum.
+    // Distinct processes with matching non-zero windows [0, 500] still cannot prove simultaneous snapshot.
     retained_windows.series[1].window.start_ns = retained_windows.series[0].window.start_ns;
     retained_windows.series[1].window.end_ns = retained_windows.series[0].window.end_ns;
+    assert!(matches!(
+        retained_windows.try_sum_series(&["tid_1", "tid_2"]),
+        Err(SumRejection::NonAdditiveQuantity {
+            quantity: MeasurementQuantity::RetainedBytes,
+            ..
+        })
+    ));
+
+    // Distinct processes with identical zero-width snapshot instants [500, 500] can sum.
+    retained_windows.series[0].window.start_ns = Some(500);
+    retained_windows.series[0].window.end_ns = Some(500);
+    retained_windows.series[1].window.start_ns = Some(500);
+    retained_windows.series[1].window.end_ns = Some(500);
     assert_eq!(
         retained_windows
             .try_sum_series(&["tid_1", "tid_2"])
-            .expect("distinct simultaneous processes retained sum")
+            .expect("distinct simultaneous snapshot retained sum")
             .total,
         750
     );
@@ -1679,6 +1692,7 @@ fn live_fake_backend_emits_capture_json_listed_in_manifest() {
     );
     let record = CaptureRecord::read_from_path(&capture_path).expect("valid emitted capture.json");
     assert_eq!(record.name.as_deref(), Some("live-fake"));
+    assert_eq!(record.legacy_manifest, Some(result.manifest.clone()));
     // Existing legacy summaries stay authoritative when both summary files exist.
     let legacy_text = hotlap::run_parsed_cli(Cli::parse_from([
         "hotlap",
@@ -1780,5 +1794,95 @@ fn rejects_degenerate_windows_concurrent_wall_time_and_contradictory_observation
     assert!(matches!(
         complete_drop.validate(),
         Err(CaptureValidationError::InconsistentCoverage { .. })
+    ));
+}
+
+#[test]
+fn rejects_one_sided_observation_bounds_exclusive_end_points_and_widened_identity() {
+    // 1. One-sided start_ns outside enclosing [0, 1000).
+    let mut start_only = disjoint_series_fixture();
+    start_only.series[0].window.start_ns = Some(0);
+    start_only.series[0].window.end_ns = Some(500);
+    start_only.series[0].observations.push(SeriesObservation {
+        value: 1,
+        window: Some(TimeWindow {
+            start_ns: Some(750),
+            end_ns: None,
+            started_at_unix_ms: None,
+            ended_at_unix_ms: None,
+        }),
+        process: None,
+        execution_unit: None,
+        stack: Vec::new(),
+        raw_ref: None,
+        uncertainty: None,
+    });
+    assert!(matches!(
+        start_only.validate(),
+        Err(CaptureValidationError::InconsistentObservation { .. })
+    ));
+
+    // 2. Point observation at exclusive end [500, 500] inside half-open [0, 500).
+    let mut end_point = disjoint_series_fixture();
+    end_point.series[0].window.start_ns = Some(0);
+    end_point.series[0].window.end_ns = Some(500);
+    end_point.series[0].observations.push(SeriesObservation {
+        value: 1,
+        window: Some(TimeWindow {
+            start_ns: Some(500),
+            end_ns: Some(500),
+            started_at_unix_ms: None,
+            ended_at_unix_ms: None,
+        }),
+        process: None,
+        execution_unit: None,
+        stack: Vec::new(),
+        raw_ref: None,
+        uncertainty: None,
+    });
+    assert!(matches!(
+        end_point.validate(),
+        Err(CaptureValidationError::InconsistentObservation { .. })
+    ));
+
+    // 3. Widening OsThread { tid: Some(1) } to ProcessWide or Unknown is rejected.
+    let mut widened = disjoint_series_fixture();
+    widened.series[0].execution_unit = ExecutionUnit::OsThread {
+        tid: Some(1),
+        name: None,
+    };
+    widened.series[0].observations.push(SeriesObservation {
+        value: 1,
+        window: None,
+        process: None,
+        execution_unit: Some(ExecutionUnit::ProcessWide),
+        stack: Vec::new(),
+        raw_ref: None,
+        uncertainty: None,
+    });
+    assert!(matches!(
+        widened.validate(),
+        Err(CaptureValidationError::InconsistentObservation { .. })
+    ));
+
+    // 4. Dropping non-empty lifetime_id on an observation is rejected.
+    let mut dropped_life = disjoint_series_fixture();
+    dropped_life.series[0].process.lifetime_id = Some("proc-1".to_owned());
+    dropped_life.series[0].observations.push(SeriesObservation {
+        value: 1,
+        window: None,
+        process: Some(ProcessLifetime {
+            lifetime_id: None,
+            pid: Some(1),
+            ..ProcessLifetime::default()
+        }),
+        execution_unit: None,
+        stack: Vec::new(),
+        raw_ref: None,
+        uncertainty: None,
+    });
+    assert!(matches!(
+        dropped_life.validate(),
+        Err(CaptureValidationError::InconsistentObservation { .. })
     ));
 }
