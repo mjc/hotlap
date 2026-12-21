@@ -28,7 +28,7 @@ use object::{
     Object, ObjectSection, ObjectSegment, ObjectSymbol, ObjectSymbolTable, SymbolIndex, SymbolKind,
 };
 use rustc_hash::FxBuildHasher;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::perfdata::build_id::{hex_build_id_bytes, kernel_build_id_from_perfdata};
@@ -810,7 +810,7 @@ pub enum SelectedObjectResolver<'a, R> {
     RustAddr2line(RustAddr2lineResolver),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum SymbolizerKind {
     Addr2line,

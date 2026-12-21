@@ -195,7 +195,7 @@ where
         write_profile_summary(&layout, &profile_summary, &folded_summary)?;
         write_tool_errors(&layout, output.status_code, &stderr, recorder_failed)?;
 
-        let manifest = RunManifest {
+        let mut manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
             cwd: std::env::current_dir()?,
@@ -216,26 +216,58 @@ where
             record_target: record_target_label(request).to_string(),
             duration_secs: attach_duration(request),
             tool_versions,
-            artifacts: {
-                let mut artifacts = layout.standard_manifest_artifacts();
-                artifacts.push(perf_data);
-                artifacts.push(layout.stacks_folded());
-                artifacts.push(layout.flamegraph_svg());
-                artifacts
-            },
+            artifacts: perf_artifacts(&layout, perf_data),
             diagnostics: perf_diagnostics(output.status_code, recorder_failed),
         };
-        std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+        let completion = super::ProfileCompletion::from_recorder(
+            output.status_code,
+            self.runner.cancellation_signal(),
+        );
+        write_perf_manifest_and_capture(
+            &layout,
+            &mut manifest,
+            &profile_summary,
+            request.pid.or(request.threads_of_pid),
+            completion,
+            recorder_failed,
+        )?;
 
         Ok(ProfileResult {
-            completion: super::ProfileCompletion::from_recorder(
-                output.status_code,
-                self.runner.cancellation_signal(),
-            ),
             layout,
             manifest,
+            completion,
         })
     }
+}
+
+fn perf_artifacts(
+    layout: &ArtifactLayout,
+    perf_data: std::path::PathBuf,
+) -> Vec<std::path::PathBuf> {
+    let mut artifacts = layout.standard_manifest_artifacts();
+    artifacts.push(perf_data);
+    artifacts.push(layout.stacks_folded());
+    artifacts.push(layout.flamegraph_svg());
+    artifacts
+}
+
+fn write_perf_manifest_and_capture(
+    layout: &ArtifactLayout,
+    manifest: &mut RunManifest,
+    profile_summary: &PerfProfileSummary,
+    target_pid: Option<u32>,
+    completion: super::ProfileCompletion,
+    recorder_failed: bool,
+) -> BackendResult<()> {
+    crate::capture::CaptureRecord::from_linux_perf(
+        manifest,
+        profile_summary,
+        target_pid,
+        completion,
+        recorder_failed,
+    )
+    .publish_manifest_and_capture(layout, manifest)?;
+    Ok(())
 }
 
 fn fold_with_logs<R: CommandRunner>(

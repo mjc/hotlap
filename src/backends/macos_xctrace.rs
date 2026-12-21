@@ -190,7 +190,7 @@ where
             .as_deref()
             .map(std::fs::read_to_string)
             .transpose()?;
-        let (weight_unit, wrote_flamegraph) = summarize(
+        let (weight_unit, wrote_flamegraph, capture_stats) = summarize(
             request.kind,
             &std::fs::read_to_string(&xml_path)?,
             switch_xml.as_deref(),
@@ -199,7 +199,7 @@ where
         )?;
         std::fs::write(layout.tool_errors_log(), "")?;
 
-        let manifest = RunManifest {
+        let mut manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
             cwd: std::env::current_dir()?,
@@ -239,7 +239,7 @@ where
             ),
             diagnostics: xctrace_diagnostics(request.kind),
         };
-        std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+        write_xctrace_manifest_and_capture(&layout, &mut manifest, &capture_stats, completion)?;
 
         Ok(ProfileResult {
             layout,
@@ -247,6 +247,17 @@ where
             completion,
         })
     }
+}
+
+fn write_xctrace_manifest_and_capture(
+    layout: &ArtifactLayout,
+    manifest: &mut RunManifest,
+    capture_stats: &crate::capture::XctraceCaptureStats,
+    completion: super::ProfileCompletion,
+) -> BackendResult<()> {
+    crate::capture::CaptureRecord::from_xctrace(manifest, capture_stats, completion)
+        .publish_manifest_and_capture(layout, manifest)?;
+    Ok(())
 }
 
 fn xctrace_diagnostics(kind: ProfileKind) -> Vec<String> {
@@ -388,48 +399,30 @@ fn summarize(
     switch_xml: Option<&str>,
     pid: u32,
     layout: &ArtifactLayout,
-) -> BackendResult<(crate::parsers::xctrace::XctraceWeightUnit, bool)> {
+) -> BackendResult<(
+    crate::parsers::xctrace::XctraceWeightUnit,
+    bool,
+    crate::capture::XctraceCaptureStats,
+)> {
     use crate::parsers::xctrace::{
         XctraceWeightUnit, parse_syscalls, parse_thread_states, parse_thread_states_with_stacks,
     };
     match kind {
-        ProfileKind::Cpu => {
-            let cpu = fold_cpu(xml, pid)?;
-            std::fs::write(layout.stacks_folded(), &cpu.folded)?;
-            cpu.render(
-                &layout.flamegraph_svg(),
-                crate::flamegraph::INFERNO_DEFAULT_TITLE,
-            )?;
-            let profile = crate::summary::xctrace::CpuSummary::new(
-                &cpu.profile,
-                &cpu.folded,
-                pid,
-                &cpu.locations,
-                cpu.missing,
-                cpu.count_name,
-            );
-            let mut summary_text = profile.text();
-            let mut summary_json = serde_json::to_value(&profile)?;
-            if kind == ProfileKind::Async {
-                summary_text = format!(
-                    "scope: {} ({})\n{}",
-                    super::ASYNC_OS_THREADS_SCOPE,
-                    super::ASYNC_OS_THREADS_SCOPE_NOTE,
-                    summary_text
-                );
-                summary_json["scope"] = super::ASYNC_OS_THREADS_SCOPE.into();
-                summary_json["scope_note"] = super::ASYNC_OS_THREADS_SCOPE_NOTE.into();
-            }
-            std::fs::write(layout.summary_txt(), summary_text)?;
-            std::fs::write(
-                layout.summary_json(),
-                format!("{}\n", serde_json::to_string_pretty(&summary_json)?),
-            )?;
-            Ok((cpu.profile.weight_unit, true))
-        }
+        ProfileKind::Cpu => summarize_cpu(kind, xml, pid, layout),
         ProfileKind::Latency => {
-            super::strace::write_syscalls(layout, &parse_syscalls(xml, pid)?)?;
-            Ok((XctraceWeightUnit::Nanoseconds, false))
+            let (syscalls, total_duration_ns) = parse_syscalls(xml, pid)?;
+            let total_calls = syscalls.total_calls;
+            let total_seconds = syscalls.total_seconds;
+            super::strace::write_syscalls(layout, &syscalls)?;
+            let stats = crate::capture::XctraceCaptureStats {
+                pid,
+                observed_records: Some(total_calls),
+                total_value: Some(total_calls),
+                syscall_total_seconds: Some(total_seconds),
+                syscall_total_ns: Some(total_duration_ns),
+                ..crate::capture::XctraceCaptureStats::default()
+            };
+            Ok((XctraceWeightUnit::Nanoseconds, false, stats))
         }
         ProfileKind::Offcpu | ProfileKind::Async => {
             let profile = match switch_xml {
@@ -437,7 +430,28 @@ fn summarize(
                 None => parse_thread_states(xml, pid)?,
             };
             let mut wrote_flamegraph = false;
+            let mut stats = crate::capture::XctraceCaptureStats {
+                pid,
+                observed_records: u64::try_from(profile.boundaries.charged_blocked.intervals).ok(),
+                total_value: Some(profile.total_blocked_ns),
+                ..crate::capture::XctraceCaptureStats::default()
+            };
             if let Some(report) = &profile.blocked_stacks {
+                stats.blocked_unit = Some(report.unit);
+                stats.total_value = Some(report.folded_total_ns);
+                stats.observed_records = u64::try_from(
+                    report
+                        .attributed_intervals
+                        .saturating_add(report.unattributed_intervals),
+                )
+                .ok();
+                stats.blocked_attributed_ns = Some(report.attributed_ns);
+                stats.blocked_unattributed_ns = Some(report.unattributed_ns);
+                stats.blocked_attributed_intervals = Some(report.attributed_intervals);
+                stats.blocked_unattributed_intervals = Some(report.unattributed_intervals);
+                stats.blocked_conflicting_state_intervals = report.conflicting_state.intervals;
+                stats.blocked_conflicting_stack_intervals = report.conflicting_stack.intervals;
+                stats.blocked_duplicate_collisions = report.duplicate_switch_out_collisions;
                 std::fs::write(layout.stacks_folded(), &report.folded)?;
                 if !report.folded.is_empty() {
                     write_flamegraph_svg(
@@ -466,10 +480,67 @@ fn summarize(
                 layout.summary_json(),
                 format!("{}\n", serde_json::to_string_pretty(&summary_json)?),
             )?;
-            Ok((XctraceWeightUnit::Nanoseconds, wrote_flamegraph))
+            Ok((XctraceWeightUnit::Nanoseconds, wrote_flamegraph, stats))
         }
         ProfileKind::Memory => Err("unexpected xctrace heap profile".into()),
     }
+}
+
+fn summarize_cpu(
+    kind: ProfileKind,
+    xml: &str,
+    pid: u32,
+    layout: &ArtifactLayout,
+) -> BackendResult<(
+    crate::parsers::xctrace::XctraceWeightUnit,
+    bool,
+    crate::capture::XctraceCaptureStats,
+)> {
+    let cpu = fold_cpu(xml, pid)?;
+    std::fs::write(layout.stacks_folded(), &cpu.folded)?;
+    cpu.render(
+        &layout.flamegraph_svg(),
+        crate::flamegraph::INFERNO_DEFAULT_TITLE,
+    )?;
+    let profile = crate::summary::xctrace::CpuSummary::new(
+        &cpu.profile,
+        &cpu.folded,
+        pid,
+        &cpu.locations,
+        cpu.missing,
+        cpu.count_name,
+    );
+    let mut summary_text = profile.text();
+    let mut summary_json = serde_json::to_value(&profile)?;
+    if kind == ProfileKind::Async {
+        summary_text = format!(
+            "scope: {} ({})\n{}",
+            super::ASYNC_OS_THREADS_SCOPE,
+            super::ASYNC_OS_THREADS_SCOPE_NOTE,
+            summary_text
+        );
+        summary_json["scope"] = super::ASYNC_OS_THREADS_SCOPE.into();
+        summary_json["scope_note"] = super::ASYNC_OS_THREADS_SCOPE_NOTE.into();
+    }
+    std::fs::write(layout.summary_txt(), summary_text)?;
+    std::fs::write(
+        layout.summary_json(),
+        format!("{}\n", serde_json::to_string_pretty(&summary_json)?),
+    )?;
+    let stats = crate::capture::XctraceCaptureStats {
+        pid,
+        observed_records: Some(u64::try_from(cpu.locations.len()).unwrap_or(u64::MAX)),
+        total_value: summary_json
+            .get("total_count")
+            .and_then(serde_json::Value::as_u64),
+        missing_stacks: Some(u64::try_from(cpu.missing).unwrap_or(u64::MAX)),
+        first_sample_ns: cpu.locations.iter().filter_map(|loc| loc.time).min(),
+        last_sample_ns: cpu.locations.iter().filter_map(|loc| loc.time).max(),
+        samples_fallback: cpu.count_name == "samples",
+        blocked_unit: None,
+        ..crate::capture::XctraceCaptureStats::default()
+    };
+    Ok((cpu.profile.weight_unit, true, stats))
 }
 
 fn write_flamegraph_svg(

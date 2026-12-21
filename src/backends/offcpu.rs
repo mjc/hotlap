@@ -238,7 +238,7 @@ where
         }
         std::fs::write(layout.tool_errors_log(), "")?;
 
-        let manifest = RunManifest {
+        let mut manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
             cwd: std::env::current_dir()?,
@@ -266,25 +266,15 @@ where
                 }
                 artifacts
             },
-            diagnostics: {
-                let mut diagnostics = vec![format!("offcpu method: {}", method.summary_label())];
-                if request.kind == ProfileKind::Async {
-                    diagnostics.push(format!(
-                        "scope: {} ({})",
-                        super::ASYNC_OS_THREADS_SCOPE,
-                        super::ASYNC_OS_THREADS_SCOPE_NOTE
-                    ));
-                }
-                if run.completion.workload != super::WorkloadOutcome::Unobserved {
-                    diagnostics.push(format!(
-                        "workload outcome: {}",
-                        run.completion.workload.as_str()
-                    ));
-                }
-                diagnostics
-            },
+            diagnostics: offcpu_diagnostics(method, request.kind, run.completion.workload),
         };
-        std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+        crate::capture::CaptureRecord::from_offcpu(
+            &manifest,
+            method.summary_label(),
+            &run.summary_json,
+            run.completion,
+        )
+        .publish_manifest_and_capture(&layout, &mut manifest)?;
 
         Ok(ProfileResult {
             completion: run.completion,
@@ -292,6 +282,25 @@ where
             manifest,
         })
     }
+}
+
+fn offcpu_diagnostics(
+    method: OffcpuMethod,
+    kind: ProfileKind,
+    workload: super::WorkloadOutcome,
+) -> Vec<String> {
+    let mut diagnostics = vec![format!("offcpu method: {}", method.summary_label())];
+    if kind == ProfileKind::Async {
+        diagnostics.push(format!(
+            "scope: {} ({})",
+            super::ASYNC_OS_THREADS_SCOPE,
+            super::ASYNC_OS_THREADS_SCOPE_NOTE
+        ));
+    }
+    if workload != super::WorkloadOutcome::Unobserved {
+        diagnostics.push(format!("workload outcome: {}", workload.as_str()));
+    }
+    diagnostics
 }
 
 impl<R> OffcpuBackend<'_, R>

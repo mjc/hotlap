@@ -1,6 +1,7 @@
 pub mod artifacts;
 pub mod backends;
 pub mod benchmarks;
+pub mod capture;
 pub mod cargo_cli;
 pub mod cli;
 pub mod flamegraph;
@@ -575,10 +576,17 @@ fn dispatch_async_profile(
             .diagnostics
             .push(format!("fallback: {reason}"));
         result.manifest.fallback_reason = Some(reason);
-        std::fs::write(
-            result.layout.run_json(),
-            serde_json::to_string_pretty(&result.manifest)?,
-        )?;
+        let mut record = match capture::CaptureRecord::read_from_path(&result.layout.capture_json())
+        {
+            Ok(existing) => existing,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                capture::CaptureRecord::from_legacy_manifest(&result.manifest)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        record.diagnostics.clone_from(&result.manifest.diagnostics);
+        record.legacy_manifest = Some(result.manifest.clone());
+        record.publish_manifest_and_capture(&result.layout, &mut result.manifest)?;
     }
     Ok(result)
 }
@@ -1059,7 +1067,11 @@ fn finalize_dual_manifest(
     task_result: &mut backends::ProfileResult,
 ) -> backends::BackendResult<()> {
     let layout = &task_result.layout;
-    for path in [os_result.layout.run_json(), os_result.layout.summary_json()] {
+    for path in [
+        os_result.layout.run_json(),
+        os_result.layout.summary_json(),
+        os_result.layout.capture_json(),
+    ] {
         if path.is_file() && !task_result.manifest.artifacts.contains(&path) {
             task_result.manifest.artifacts.push(path);
         }
@@ -1086,10 +1098,21 @@ fn finalize_dual_manifest(
             .diagnostics
             .push("dual capture reached the requested duration".to_owned());
     }
-    std::fs::write(
-        layout.run_json(),
-        serde_json::to_string_pretty(&task_result.manifest)?,
-    )?;
+    let os_capture = match capture::CaptureRecord::read_from_path(&os_result.layout.capture_json())
+    {
+        Ok(record) => Some(record),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let task_capture = match capture::CaptureRecord::read_from_path(&layout.capture_json()) {
+        Ok(record) => record,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            capture::CaptureRecord::from_legacy_manifest(&task_result.manifest)
+        }
+        Err(error) => return Err(error.into()),
+    };
+    capture::CaptureRecord::merge_dual_async(&task_result.manifest, os_capture, task_capture)
+        .publish_manifest_and_capture(layout, &mut task_result.manifest)?;
     Ok(())
 }
 
@@ -1790,6 +1813,30 @@ fn summarize_artifact_dir(path: &std::path::Path, json: bool) -> backends::Backe
         );
     }
     let layout = ArtifactLayout::new(path.to_path_buf());
+    let has_legacy_json = layout.summary_json().is_file();
+    let has_legacy_txt = layout.summary_txt().is_file();
+    let has_capture = layout.capture_json().is_file();
+
+    // Keep text and JSON bound to the same source: only prefer legacy summaries
+    // when both formats exist together, otherwise prefer capture.json when present.
+    if has_legacy_json && has_legacy_txt {
+        let summary_path = if json {
+            layout.summary_json()
+        } else {
+            layout.summary_txt()
+        };
+        return Ok(std::fs::read_to_string(summary_path)?);
+    }
+    if has_capture {
+        let capture_json = std::fs::read_to_string(layout.capture_json())?;
+        let record = capture::CaptureRecord::from_json_str(&capture_json)?;
+        let summary = record.summarize()?;
+        return if json {
+            Ok(format!("{}\n", serde_json::to_string_pretty(&summary)?))
+        } else {
+            Ok(capture::render_capture_summary_text(&summary))
+        };
+    }
     let summary_path = if json {
         layout.summary_json()
     } else {

@@ -116,7 +116,7 @@ where
         )?;
         write_tool_errors(&layout, output.status_code, &output.stderr, recorder_failed)?;
 
-        let manifest = RunManifest {
+        let mut manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
             cwd: std::env::current_dir()?,
@@ -140,15 +140,17 @@ where
             },
             diagnostics: heaptrack_diagnostics(output.status_code, recorder_failed),
         };
-        std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+        let completion = super::ProfileCompletion::from_recorder(
+            output.status_code,
+            self.runner.cancellation_signal(),
+        );
+        crate::capture::CaptureRecord::from_heaptrack(&manifest, &heap_summary, completion)
+            .publish_manifest_and_capture(&layout, &mut manifest)?;
 
         Ok(ProfileResult {
-            completion: super::ProfileCompletion::from_recorder(
-                output.status_code,
-                self.runner.cancellation_signal(),
-            ),
             layout,
             manifest,
+            completion,
         })
     }
 }

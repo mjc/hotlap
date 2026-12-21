@@ -118,7 +118,7 @@ where
             ));
         }
 
-        let manifest = RunManifest {
+        let mut manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
             cwd: std::env::current_dir()?,
@@ -142,15 +142,22 @@ where
             },
             diagnostics,
         };
-        std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+        let completion = super::ProfileCompletion::from_recorder(
+            output.status_code,
+            self.runner.cancellation_signal(),
+        );
+        crate::capture::CaptureRecord::from_strace(
+            &manifest,
+            summary.total_calls,
+            summary.total_seconds,
+            completion,
+        )
+        .publish_manifest_and_capture(&layout, &mut manifest)?;
 
         Ok(ProfileResult {
-            completion: super::ProfileCompletion::from_recorder(
-                output.status_code,
-                self.runner.cancellation_signal(),
-            ),
             layout,
             manifest,
+            completion,
         })
     }
 }
