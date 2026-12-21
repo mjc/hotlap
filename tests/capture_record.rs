@@ -1625,3 +1625,77 @@ fn summarize_prefers_capture_json_when_only_one_legacy_summary_exists() {
         expected_summary
     );
 }
+
+#[test]
+fn live_fake_backend_emits_capture_json_listed_in_manifest() {
+    use hotlap::backends::fake::FakeBackend;
+    use hotlap::backends::{ProfileRequest, ProfilerBackend};
+    use hotlap::cli::{PerfCallGraph, PerfEvent, ProfileKind};
+    use hotlap::symbols::SymbolizerKind;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let request = ProfileRequest {
+        kind: ProfileKind::Cpu,
+        command: vec!["true".to_owned()],
+        out_dir: dir.path().to_path_buf(),
+        name: Some("live-fake".to_owned()),
+        json: false,
+        symbols: true,
+        symbolizer: SymbolizerKind::RustAddr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 10,
+        offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
+    };
+    let result = FakeBackend.profile(&request).expect("fake backend");
+    let capture_path = result.layout.capture_json();
+    assert!(
+        capture_path.is_file(),
+        "expected capture.json to be emitted"
+    );
+    assert!(
+        result.manifest.artifacts.contains(&capture_path),
+        "expected capture.json in manifest.artifacts"
+    );
+    let record = CaptureRecord::read_from_path(&capture_path).expect("valid emitted capture.json");
+    assert_eq!(record.name.as_deref(), Some("live-fake"));
+    // Existing legacy summaries stay authoritative when both summary files exist.
+    let legacy_text = hotlap::run_parsed_cli(Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        dir.path().to_str().unwrap(),
+    ]))
+    .expect("legacy summarize text");
+    assert_eq!(legacy_text.stdout, "fake profile complete\n");
+
+    // Without the legacy text summary, `plumbing summarize` uses the emitted capture.json.
+    std::fs::remove_file(result.layout.summary_txt()).expect("remove summary.txt");
+    let text_out = hotlap::run_parsed_cli(Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        dir.path().to_str().unwrap(),
+    ]))
+    .expect("summarize text");
+    let json_out = hotlap::run_parsed_cli(Cli::parse_from([
+        "hotlap",
+        "plumbing",
+        "summarize",
+        "--json",
+        dir.path().to_str().unwrap(),
+    ]))
+    .expect("summarize json");
+    let expected = record.summarize().expect("summarize");
+    assert_eq!(text_out.stdout, render_capture_summary_text(&expected));
+    assert_eq!(
+        serde_json::from_str::<CaptureSummary>(&json_out.stdout).expect("parse json"),
+        expected
+    );
+}

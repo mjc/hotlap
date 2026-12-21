@@ -51,7 +51,7 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
         artifacts.extend([graph, events, layout.raw_profile("leaks")]);
         let diagnostics =
             completion_diagnostics(recorded.workload_output.status_code, final_cancellation);
-        let manifest = RunManifest {
+        let mut manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
             cwd: std::env::current_dir()?,
@@ -71,7 +71,10 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
             artifacts,
             diagnostics,
         };
+        crate::capture::CaptureRecord::record_artifact(&mut manifest, &layout);
         std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+        crate::capture::CaptureRecord::from_legacy_manifest(&manifest)
+            .write_to_path(&layout.capture_json())?;
         let workload_outcome = match recorded.workload_output.status_code {
             Some(status) => WorkloadOutcome::Completed(status),
             None if final_cancellation.is_some() => WorkloadOutcome::Interrupted,

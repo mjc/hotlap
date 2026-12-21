@@ -1,13 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::artifacts::ArtifactLayout;
+#[cfg(any(test, feature = "tokio-console"))]
+use crate::backends::async_runtime::AsyncTaskSummary;
 use crate::backends::{ProfileCompletion, WorkloadOutcome};
 use crate::cli::{PerfCallGraph, PerfEvent, ProfileKind};
 use crate::manifest::{BackendName, NativeMeasurement, RunManifest};
 use crate::parsers::xctrace::XctraceWeightUnit;
+use crate::summary::PerfProfileSummary;
 
 pub const CAPTURE_SCHEMA_VERSION: u32 = 1;
 
@@ -1967,5 +1971,633 @@ fn profile_kind_scope(kind: ProfileKind) -> &'static str {
         ProfileKind::Offcpu => "offcpu",
         ProfileKind::Latency => "latency",
         ProfileKind::Async => "async",
+    }
+}
+
+/// Real per-capture metadata gathered while summarizing an xctrace export.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct XctraceCaptureStats {
+    pub pid: u32,
+    pub observed_records: Option<u64>,
+    pub total_value: Option<u64>,
+    pub missing_stacks: Option<u64>,
+    pub first_sample_ns: Option<u64>,
+    pub last_sample_ns: Option<u64>,
+    pub samples_fallback: bool,
+    pub blocked_unit: Option<&'static str>,
+}
+
+impl CaptureRecord {
+    /// Adds `capture.json` to a run manifest's artifact list without mutating
+    /// `ArtifactLayout::standard_manifest_artifacts`.
+    pub(crate) fn record_artifact(manifest: &mut RunManifest, layout: &ArtifactLayout) {
+        let path = layout.capture_json();
+        if !manifest.artifacts.contains(&path) {
+            manifest.artifacts.push(path);
+        }
+    }
+
+    /// Validates and writes this capture record as pretty-printed JSON.
+    ///
+    /// # Errors
+    /// Returns an error if validation fails, serialization fails, or writing fails.
+    pub fn write_to_path(&self, path: &Path) -> std::io::Result<()> {
+        self.validate()
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        std::fs::write(path, format!("{json}\n"))
+    }
+
+    /// Reads and validates a capture record from disk.
+    ///
+    /// # Errors
+    /// Returns an error if reading, JSON parsing, or structural validation fails.
+    pub fn read_from_path(path: &Path) -> std::io::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        Self::from_json_str(&text)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    }
+
+    /// Builds a capture record from a live `linux_perf` run without summing
+    /// overlapping perf loss counters into a single physical-loss figure.
+    #[must_use]
+    pub(crate) fn from_linux_perf(
+        manifest: &RunManifest,
+        profile: &PerfProfileSummary,
+        target_pid: Option<u32>,
+        recorder_failed: bool,
+    ) -> Self {
+        let mut record = Self::from_legacy_manifest(manifest);
+        let capture_id = record.capture_id.clone();
+        if let Some(series) = record.series.first_mut() {
+            series.window.start_ns = profile.timeline.first_sample_ns;
+            series.window.end_ns = profile.timeline.last_sample_ns;
+            if profile.timeline.first_sample_ns.is_some() {
+                series.clock = ClockDomain::Monotonic {
+                    source: Some("perf_sample_time".to_owned()),
+                };
+            }
+            series.process.pid = target_pid;
+            series.process.lifetime_id = target_pid.map(|pid| format!("{capture_id}:pid:{pid}"));
+            series.coverage.observed_records =
+                Some(u64::try_from(profile.total_samples).unwrap_or(u64::MAX));
+            series.coverage.total_value = Some(profile.weighted_samples);
+            series.coverage.notes.clear();
+            let any_loss =
+                profile.lost_records > 0 || profile.lost_samples > 0 || profile.dropped_samples > 0;
+            if any_loss {
+                series.coverage.status = CoverageStatus::Partial;
+                series.coverage.dropped_records = None;
+                let note = format!(
+                    "perf loss counters may overlap (not unique physical-loss totals): PERF_RECORD_LOST={}, non-BPF LOST_SAMPLES={}, BPF LOST_SAMPLES={}",
+                    profile.lost_records, profile.lost_samples, profile.dropped_samples
+                );
+                series.uncertainty = Uncertainty::CounterOverlap { note: note.clone() };
+                series.coverage.notes.push(note);
+            } else {
+                series.coverage.status = if recorder_failed {
+                    CoverageStatus::Partial
+                } else {
+                    CoverageStatus::Complete
+                };
+                series.coverage.dropped_records = Some(0);
+            }
+        }
+        record
+    }
+
+    /// Builds a capture record from a live `macos_xctrace` export.
+    #[must_use]
+    pub(crate) fn from_xctrace(manifest: &RunManifest, stats: &XctraceCaptureStats) -> Self {
+        let mut record = Self::from_legacy_manifest(manifest);
+        let capture_id = record.capture_id.clone();
+        if let Some(series) = record.series.first_mut() {
+            series.process.pid = Some(stats.pid);
+            series.process.lifetime_id = Some(format!("{capture_id}:pid:{}", stats.pid));
+            series.window.start_ns = stats.first_sample_ns;
+            series.window.end_ns = stats.last_sample_ns;
+            if stats.first_sample_ns.is_some() {
+                series.clock = ClockDomain::Monotonic {
+                    source: Some("xctrace_sample_time".to_owned()),
+                };
+            }
+            if stats.samples_fallback || stats.blocked_unit == Some("samples") {
+                series.quantity = MeasurementQuantity::SampleCount;
+                series.unit = MeasurementUnit::Samples;
+                series
+                    .coverage
+                    .notes
+                    .push("fractional xctrace weights fell back to sample counts".to_owned());
+            }
+            series.coverage.observed_records = stats.observed_records;
+            series.coverage.total_value = stats.total_value;
+            let missing = stats.missing_stacks.unwrap_or(0);
+            if missing > 0 {
+                series.coverage.status = CoverageStatus::Partial;
+                series
+                    .coverage
+                    .notes
+                    .push(format!("{missing} samples had no stack"));
+            } else if stats.observed_records.is_some() {
+                series.coverage.status = CoverageStatus::Complete;
+            }
+        }
+        record
+    }
+
+    /// Builds a capture record from a live `offcpu` run.
+    #[must_use]
+    pub(crate) fn from_offcpu(
+        manifest: &RunManifest,
+        method_label: &str,
+        summary_json: &serde_json::Value,
+    ) -> Self {
+        let mut record = Self::from_legacy_manifest(manifest);
+        if let Some(series) = record.series.first_mut() {
+            if summary_json
+                .get("weight_unit")
+                .and_then(serde_json::Value::as_str)
+                == Some("nanoseconds")
+            {
+                series.unit = MeasurementUnit::Nanoseconds;
+            }
+            series.method = CollectionMethod::Exact {
+                mechanism: format!("offcpu:{method_label}"),
+            };
+            if let Some(total) = summary_json
+                .get("total_offcpu_ns")
+                .and_then(serde_json::Value::as_u64)
+            {
+                series.coverage.total_value = Some(total);
+                series.coverage.status = if manifest.exit_status == Some(0) {
+                    CoverageStatus::Complete
+                } else {
+                    CoverageStatus::Partial
+                };
+            }
+        }
+        record
+    }
+
+    /// Builds a capture record from a live `strace` run.
+    #[must_use]
+    pub(crate) fn from_strace(manifest: &RunManifest, total_calls: u64) -> Self {
+        let mut record = Self::from_legacy_manifest(manifest);
+        if let Some(series) = record.series.first_mut() {
+            series.coverage.observed_records = Some(total_calls);
+            series.coverage.status = if manifest.exit_status == Some(0) {
+                CoverageStatus::Complete
+            } else {
+                CoverageStatus::Partial
+            };
+        }
+        record
+    }
+
+    /// Builds a capture record from a live `heaptrack` run without conflating
+    /// peak live bytes with cumulative allocation totals.
+    #[must_use]
+    pub(crate) fn from_heaptrack(
+        manifest: &RunManifest,
+        total_allocations: Option<u64>,
+        peak_heap_bytes: Option<u64>,
+    ) -> Self {
+        let mut record = Self::from_legacy_manifest(manifest);
+        if let Some(series) = record.series.first_mut() {
+            series.coverage.observed_records = total_allocations;
+            if let Some(peak) = peak_heap_bytes {
+                series
+                    .coverage
+                    .notes
+                    .push(format!("peak_heap_bytes={peak}"));
+            }
+            if total_allocations.is_some() {
+                series.coverage.status = if manifest.exit_status == Some(0) {
+                    CoverageStatus::Complete
+                } else {
+                    CoverageStatus::Partial
+                };
+            }
+        }
+        record
+    }
+
+    /// Builds a capture record from a live `tokio-console` run with separate
+    /// non-summable `tasks_busy` and `tasks_scheduled` series.
+    #[cfg(any(test, feature = "tokio-console"))]
+    #[must_use]
+    pub(crate) fn from_tokio_console(manifest: &RunManifest, summary: &AsyncTaskSummary) -> Self {
+        let mut record = Self::from_legacy_manifest(manifest);
+        let raw_refs = manifest
+            .artifacts
+            .iter()
+            .map(|artifact| RawRecordRef {
+                artifact: artifact.clone(),
+                record_id: None,
+                offset: None,
+                line: None,
+                format: None,
+            })
+            .collect::<Vec<_>>();
+        let window = TimeWindow {
+            start_ns: None,
+            end_ns: None,
+            started_at_unix_ms: Some(manifest.started_at_unix_ms),
+            ended_at_unix_ms: manifest.ended_at_unix_ms,
+        };
+        let status = if summary.updates_received == 0 {
+            CoverageStatus::Unknown
+        } else if summary.dropped_events > 0 {
+            CoverageStatus::Partial
+        } else {
+            CoverageStatus::Complete
+        };
+        let busy_total = summary
+            .tasks
+            .iter()
+            .try_fold(0_u64, |acc, task| acc.checked_add(task.busy_ns));
+        let scheduled_total = summary
+            .tasks
+            .iter()
+            .try_fold(0_u64, |acc, task| acc.checked_add(task.scheduled_ns));
+        let observed = Some(u64::try_from(summary.completed_tasks).unwrap_or(u64::MAX));
+        let make_series = |id: &str, quantity: MeasurementQuantity, total: Option<u64>| {
+            MeasurementSeries {
+                id: id.to_owned(),
+                quantity,
+                unit: MeasurementUnit::Nanoseconds,
+                method: CollectionMethod::Exact {
+                    mechanism: "grpc_watch_updates".to_owned(),
+                },
+                source: CollectorSource {
+                    collector: "console_subscriber".to_owned(),
+                    backend: Some(BackendName::TokioConsole),
+                    runtime: Some(summary.runtime.as_str().to_owned()),
+                    scope: Some(id.to_owned()),
+                    event: None,
+                    tool_version: None,
+                },
+                window: window.clone(),
+                clock: ClockDomain::Unknown,
+                process: ProcessLifetime {
+                    exit_status: manifest.exit_status,
+                    ..ProcessLifetime::default()
+                },
+                execution_unit: ExecutionUnit::Unknown,
+                stack: StackInfo {
+                    mode: StackCaptureMode::RuntimeFrames,
+                    symbolized: SymbolizationState::Unknown,
+                    notes: vec![
+                        "task busy time and scheduled queue wait are separate lanes; do not sum across lanes"
+                            .to_owned(),
+                    ],
+                },
+                uncertainty: if summary.dropped_events > 0 {
+                    Uncertainty::Unknown {
+                        reason: Some(format!(
+                            "{} console-subscriber events were dropped during capture",
+                            summary.dropped_events
+                        )),
+                    }
+                } else {
+                    Uncertainty::Exact
+                },
+                coverage: CoverageInfo {
+                    status,
+                    observed_records: observed,
+                    dropped_records: Some(summary.dropped_events),
+                    unresolved_frames: None,
+                    total_value: total,
+                    notes: vec![format!("updates_received={}", summary.updates_received)],
+                },
+                raw_refs: raw_refs.clone(),
+                observations: Vec::new(),
+            }
+        };
+        record.series = vec![
+            make_series("tasks_busy", MeasurementQuantity::TaskBusyTime, busy_total),
+            make_series(
+                "tasks_scheduled",
+                MeasurementQuantity::TaskScheduledWait,
+                scheduled_total,
+            ),
+        ];
+        record
+    }
+
+    /// Merges real OS-thread and Tokio-task capture records from a dual async run
+    /// while preserving each collector's original clock, window, process lifetime,
+    /// and coverage metadata.
+    #[must_use]
+    pub(crate) fn merge_dual_async(
+        manifest: &RunManifest,
+        os_capture: Option<Self>,
+        task_capture: Self,
+    ) -> Self {
+        let mut merged = Self::from_legacy_manifest(manifest);
+        let mut series = task_capture.series;
+        let mut used_ids = series
+            .iter()
+            .map(|entry| entry.id.clone())
+            .collect::<BTreeSet<_>>();
+        if let Some(os) = os_capture {
+            for mut entry in os.series {
+                if used_ids.contains(&entry.id) {
+                    let mut candidate = format!("os_threads_{}", entry.id);
+                    let mut index = 2_usize;
+                    while used_ids.contains(&candidate) {
+                        candidate = format!("os_threads_{}_{index}", entry.id);
+                        index += 1;
+                    }
+                    entry.id = candidate;
+                }
+                used_ids.insert(entry.id.clone());
+                series.push(entry);
+            }
+        } else if let Some(companion) = merged
+            .series
+            .iter()
+            .find(|entry| entry.source.scope.as_deref() == Some("os_threads"))
+            .cloned()
+        {
+            series.push(companion);
+        }
+        merged.series = series;
+        merged
+    }
+}
+
+#[cfg(test)]
+mod backend_emission_tests {
+    use super::*;
+    use crate::backends::async_runtime::{AsyncRuntimeKind, AsyncTaskEntry, AsyncTaskSummary};
+    use crate::cli::ProfileKind;
+    use crate::manifest::{BackendName, NativeMeasurement, RequestedControls, RunManifest};
+    use crate::summary::timeline::TimelineSummary;
+    use crate::symbols::SymbolizerKind;
+
+    fn base_manifest(backend: BackendName, kind: ProfileKind) -> RunManifest {
+        RunManifest {
+            name: Some("test".to_owned()),
+            command: vec!["true".to_owned()],
+            cwd: PathBuf::from("/tmp"),
+            profile_kind: kind,
+            requested_backend: backend,
+            actual_backend: backend,
+            fallback_reason: None,
+            platform: "linux".to_owned(),
+            started_at_unix_ms: 100,
+            ended_at_unix_ms: Some(200),
+            exit_status: Some(0),
+            requested_controls: RequestedControls {
+                frequency: 997,
+                event: PerfEvent::Cycles,
+                call_graph: PerfCallGraph::Dwarf,
+                symbols: true,
+                symbolizer: SymbolizerKind::RustAddr2line,
+                duration_secs: 60,
+            },
+            measurement: None,
+            record_target: "command".to_owned(),
+            duration_secs: None,
+            tool_versions: Vec::new(),
+            artifacts: vec![PathBuf::from("run.json"), PathBuf::from("stacks.folded")],
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn linux_perf_preserves_overlapping_loss_counters_without_summing() {
+        let mut manifest = base_manifest(BackendName::LinuxPerf, ProfileKind::Cpu);
+        manifest.measurement = Some(NativeMeasurement::Perf {
+            frequency: 997,
+            event: PerfEvent::Cycles,
+            call_graph: PerfCallGraph::Dwarf,
+        });
+        let profile = PerfProfileSummary {
+            total_samples: 10,
+            weighted_samples: 1000,
+            lost_records: 1,
+            lost_samples: 2,
+            dropped_samples: 3,
+            unassigned_samples: 0,
+            threads: Vec::new(),
+            timeline: TimelineSummary {
+                bucket_width_ns: 1_000_000_000,
+                first_sample_ns: Some(50),
+                last_sample_ns: Some(950),
+                duration_ns: Some(900),
+                untimed_samples: 0,
+                buckets: Vec::new(),
+            },
+        };
+        let record = CaptureRecord::from_linux_perf(&manifest, &profile, Some(42), false);
+        record.validate().unwrap();
+        let series = &record.series[0];
+        assert_eq!(series.window.start_ns, Some(50));
+        assert_eq!(series.window.end_ns, Some(950));
+        assert_eq!(
+            series.clock,
+            ClockDomain::Monotonic {
+                source: Some("perf_sample_time".to_owned())
+            }
+        );
+        assert_eq!(series.process.pid, Some(42));
+        assert!(
+            series
+                .process
+                .lifetime_id
+                .as_deref()
+                .unwrap()
+                .ends_with(":pid:42")
+        );
+        assert_eq!(series.coverage.status, CoverageStatus::Partial);
+        assert_eq!(series.coverage.observed_records, Some(10));
+        assert_eq!(series.coverage.total_value, Some(1000));
+        assert_eq!(series.coverage.dropped_records, None);
+        assert!(matches!(
+            series.uncertainty,
+            Uncertainty::CounterOverlap { .. }
+        ));
+        assert!(series.coverage.notes[0].contains("PERF_RECORD_LOST=1"));
+        assert!(series.coverage.notes[0].contains("non-BPF LOST_SAMPLES=2"));
+        assert!(series.coverage.notes[0].contains("BPF LOST_SAMPLES=3"));
+
+        let clean = PerfProfileSummary {
+            lost_records: 0,
+            lost_samples: 0,
+            dropped_samples: 0,
+            ..profile
+        };
+        let clean_record = CaptureRecord::from_linux_perf(&manifest, &clean, None, false);
+        assert_eq!(
+            clean_record.series[0].coverage.status,
+            CoverageStatus::Complete
+        );
+        assert_eq!(clean_record.series[0].coverage.dropped_records, Some(0));
+        assert_eq!(clean_record.series[0].process.lifetime_id, None);
+    }
+
+    #[test]
+    fn xctrace_records_pid_clock_and_fractional_samples_fallback() {
+        let mut manifest = base_manifest(BackendName::MacosXctrace, ProfileKind::Cpu);
+        manifest.platform = "macos".to_owned();
+        manifest.measurement = Some(NativeMeasurement::Xctrace {
+            template: "Time Profiler".to_owned(),
+            weight_unit: XctraceWeightUnit::Nanoseconds,
+        });
+        let stats = XctraceCaptureStats {
+            pid: 777,
+            observed_records: Some(25),
+            total_value: Some(25),
+            missing_stacks: Some(2),
+            first_sample_ns: Some(10),
+            last_sample_ns: Some(90),
+            samples_fallback: true,
+            blocked_unit: None,
+        };
+        let record = CaptureRecord::from_xctrace(&manifest, &stats);
+        record.validate().unwrap();
+        let series = &record.series[0];
+        assert_eq!(series.quantity, MeasurementQuantity::SampleCount);
+        assert_eq!(series.unit, MeasurementUnit::Samples);
+        assert_eq!(series.process.pid, Some(777));
+        assert_eq!(
+            series.clock,
+            ClockDomain::Monotonic {
+                source: Some("xctrace_sample_time".to_owned())
+            }
+        );
+        assert_eq!(series.coverage.status, CoverageStatus::Partial);
+        assert!(
+            series
+                .coverage
+                .notes
+                .iter()
+                .any(|n| n.contains("2 samples had no stack"))
+        );
+    }
+
+    #[test]
+    fn tokio_console_and_dual_merge_keep_lanes_separate_and_preserve_os_metadata() {
+        let task_manifest = base_manifest(BackendName::TokioConsole, ProfileKind::Async);
+        let summary = AsyncTaskSummary {
+            runtime: AsyncRuntimeKind::Tokio,
+            source: "tokio-console".to_owned(),
+            scope: "tasks".to_owned(),
+            unit: "nanoseconds".to_owned(),
+            scope_note: "test".to_owned(),
+            endpoint: None,
+            capture_window_ms: Some(100),
+            updates_received: 5,
+            dropped_events: 1,
+            total_tasks_observed: 2,
+            active_tasks: 0,
+            completed_tasks: 2,
+            tasks: vec![
+                AsyncTaskEntry {
+                    busy_ns: 120,
+                    scheduled_ns: 300,
+                    ..AsyncTaskEntry::default()
+                },
+                AsyncTaskEntry {
+                    busy_ns: 80,
+                    scheduled_ns: 200,
+                    ..AsyncTaskEntry::default()
+                },
+            ],
+            resources: Vec::new(),
+            warnings: Vec::new(),
+            diagnostics: Vec::new(),
+            extra: BTreeMap::new(),
+        };
+        let task_capture = CaptureRecord::from_tokio_console(&task_manifest, &summary);
+        task_capture.validate().unwrap();
+        assert_eq!(task_capture.series.len(), 2);
+        assert_eq!(task_capture.series[0].id, "tasks_busy");
+        assert_eq!(task_capture.series[0].coverage.total_value, Some(200));
+        assert_eq!(task_capture.series[1].id, "tasks_scheduled");
+        assert_eq!(task_capture.series[1].coverage.total_value, Some(500));
+        assert_eq!(
+            task_capture.series[0].coverage.status,
+            CoverageStatus::Partial
+        );
+
+        let mut os_manifest = base_manifest(BackendName::MacosXctrace, ProfileKind::Async);
+        os_manifest.platform = "macos".to_owned();
+        os_manifest.measurement = Some(NativeMeasurement::Xctrace {
+            template: "System Trace".to_owned(),
+            weight_unit: XctraceWeightUnit::Nanoseconds,
+        });
+        let os_capture = CaptureRecord::from_xctrace(
+            &os_manifest,
+            &XctraceCaptureStats {
+                pid: 99,
+                observed_records: Some(4),
+                total_value: Some(400),
+                missing_stacks: Some(0),
+                first_sample_ns: Some(1),
+                last_sample_ns: Some(9),
+                samples_fallback: false,
+                blocked_unit: None,
+            },
+        );
+        let mut dual_manifest = task_manifest;
+        dual_manifest.record_target = "command_dual".to_owned();
+        dual_manifest.measurement = Some(NativeMeasurement::AsyncRuntime {
+            runtime: "tokio".to_owned(),
+            collector: "console_subscriber".to_owned(),
+            scope: "tasks".to_owned(),
+            unit: "nanoseconds".to_owned(),
+            method: "grpc_watch_updates".to_owned(),
+            dual_completion: None,
+        });
+        let merged =
+            CaptureRecord::merge_dual_async(&dual_manifest, Some(os_capture), task_capture);
+        merged.validate().unwrap();
+        assert_eq!(merged.series.len(), 3);
+        let os_series = merged
+            .series
+            .iter()
+            .find(|s| s.process.pid == Some(99))
+            .unwrap();
+        assert_eq!(os_series.coverage.total_value, Some(400));
+        assert!(
+            merged
+                .try_sum_series(&["tasks_busy", "tasks_scheduled"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn offcpu_strace_and_heaptrack_builders_preserve_real_totals() {
+        let offcpu_manifest = base_manifest(BackendName::Offcpu, ProfileKind::Offcpu);
+        let offcpu = CaptureRecord::from_offcpu(
+            &offcpu_manifest,
+            "bpftrace",
+            &serde_json::json!({ "weight_unit": "nanoseconds", "total_offcpu_ns": 555 }),
+        );
+        offcpu.validate().unwrap();
+        assert_eq!(offcpu.series[0].unit, MeasurementUnit::Nanoseconds);
+        assert_eq!(offcpu.series[0].coverage.total_value, Some(555));
+
+        let strace_manifest = base_manifest(BackendName::Strace, ProfileKind::Latency);
+        let strace = CaptureRecord::from_strace(&strace_manifest, 17);
+        strace.validate().unwrap();
+        assert_eq!(strace.series[0].coverage.observed_records, Some(17));
+
+        let heap_manifest = base_manifest(BackendName::Heaptrack, ProfileKind::Memory);
+        let heap = CaptureRecord::from_heaptrack(&heap_manifest, Some(88), Some(4096));
+        heap.validate().unwrap();
+        assert_eq!(heap.series[0].coverage.observed_records, Some(88));
+        assert_eq!(heap.series[0].coverage.total_value, None);
+        assert!(
+            heap.series[0]
+                .coverage
+                .notes
+                .iter()
+                .any(|n| n.contains("peak_heap_bytes=4096"))
+        );
     }
 }

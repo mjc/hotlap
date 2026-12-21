@@ -940,7 +940,7 @@ fn write_capture_result(
         ),
     ];
     diagnostics.extend(summary.diagnostics.clone());
-    let manifest = RunManifest {
+    let mut manifest = RunManifest {
         name: request.name.clone(),
         command: request.command.clone(),
         cwd: std::env::current_dir()?,
@@ -967,7 +967,10 @@ fn write_capture_result(
         artifacts,
         diagnostics,
     };
+    crate::capture::CaptureRecord::record_artifact(&mut manifest, &layout);
     std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+    crate::capture::CaptureRecord::from_tokio_console(&manifest, &summary)
+        .write_to_path(&layout.capture_json())?;
     Ok(ProfileResult {
         layout,
         manifest,

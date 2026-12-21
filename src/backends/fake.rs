@@ -22,7 +22,7 @@ impl ProfilerBackend for FakeBackend {
         write_file(layout.summary_json(), "{}\n")?;
         write_file(layout.tool_errors_log(), "")?;
 
-        let manifest = RunManifest {
+        let mut manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
             cwd: std::env::current_dir()?,
@@ -43,7 +43,10 @@ impl ProfilerBackend for FakeBackend {
             diagnostics: vec!["fake backend used".to_string()],
         };
 
+        crate::capture::CaptureRecord::record_artifact(&mut manifest, &layout);
         write_file(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+        crate::capture::CaptureRecord::from_legacy_manifest(&manifest)
+            .write_to_path(&layout.capture_json())?;
 
         Ok(ProfileResult {
             completion: super::ProfileCompletion::from_recorder(manifest.exit_status, None),

@@ -576,10 +576,16 @@ fn dispatch_async_profile(
             .diagnostics
             .push(format!("fallback: {reason}"));
         result.manifest.fallback_reason = Some(reason);
+        capture::CaptureRecord::record_artifact(&mut result.manifest, &result.layout);
         std::fs::write(
             result.layout.run_json(),
             serde_json::to_string_pretty(&result.manifest)?,
         )?;
+        let mut record = capture::CaptureRecord::read_from_path(&result.layout.capture_json())
+            .unwrap_or_else(|_| capture::CaptureRecord::from_legacy_manifest(&result.manifest));
+        record.diagnostics.clone_from(&result.manifest.diagnostics);
+        record.legacy_manifest = Some(result.manifest.clone());
+        record.write_to_path(&result.layout.capture_json())?;
     }
     Ok(result)
 }
@@ -1060,7 +1066,11 @@ fn finalize_dual_manifest(
     task_result: &mut backends::ProfileResult,
 ) -> backends::BackendResult<()> {
     let layout = &task_result.layout;
-    for path in [os_result.layout.run_json(), os_result.layout.summary_json()] {
+    for path in [
+        os_result.layout.run_json(),
+        os_result.layout.summary_json(),
+        os_result.layout.capture_json(),
+    ] {
         if path.is_file() && !task_result.manifest.artifacts.contains(&path) {
             task_result.manifest.artifacts.push(path);
         }
@@ -1087,10 +1097,24 @@ fn finalize_dual_manifest(
             .diagnostics
             .push("dual capture reached the requested duration".to_owned());
     }
+    capture::CaptureRecord::record_artifact(&mut task_result.manifest, layout);
     std::fs::write(
         layout.run_json(),
         serde_json::to_string_pretty(&task_result.manifest)?,
     )?;
+    let os_capture = os_result
+        .layout
+        .capture_json()
+        .is_file()
+        .then(|| capture::CaptureRecord::read_from_path(&os_result.layout.capture_json()))
+        .transpose()?;
+    let task_capture = if layout.capture_json().is_file() {
+        capture::CaptureRecord::read_from_path(&layout.capture_json())?
+    } else {
+        capture::CaptureRecord::from_legacy_manifest(&task_result.manifest)
+    };
+    capture::CaptureRecord::merge_dual_async(&task_result.manifest, os_capture, task_capture)
+        .write_to_path(&layout.capture_json())?;
     Ok(())
 }
 
