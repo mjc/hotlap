@@ -849,9 +849,16 @@ fn try_stitch_macos_xctrace(
     layout: &artifacts::ArtifactLayout,
     stitch_log_path: &std::path::Path,
     runner: &impl CommandRunner,
+    diagnostics: &mut Vec<String>,
 ) -> Result<(String, backends::task_stitch::StitchStats), String> {
     let index = backends::task_stitch::TaskStitchIndex::from_path(stitch_log_path)
         .map_err(|err| format!("failed to read task stitch log: {err}"))?;
+    if index.truncated_tail_dropped() {
+        diagnostics.push(
+            "task stitch warning: ignored truncated trailing stitch record (call TaskStitchRecorder::flush() on shutdown)"
+                .to_owned(),
+        );
+    }
     if index.is_empty() {
         return Err("task stitch log contains no poll intervals".to_owned());
     }
@@ -921,14 +928,14 @@ fn collect_stitched_lane(
     if platform != "macos" {
         return Ok(None);
     }
-    match try_stitch_macos_xctrace(os_layout, layout, &dst, runner) {
+    match try_stitch_macos_xctrace(
+        os_layout,
+        layout,
+        &dst,
+        runner,
+        &mut task_result.manifest.diagnostics,
+    ) {
         Ok((stitched_folded, stats)) => {
-            if stats.truncated_tail_dropped {
-                task_result.manifest.diagnostics.push(
-                    "task stitch warning: ignored truncated trailing stitch record (call TaskStitchRecorder::flush() on shutdown)"
-                        .to_owned(),
-                );
-            }
             task_result.manifest.diagnostics.push(format!(
                 "task stitch: intervals={} matched_samples={} stitched_ns={} total_blocked_ns={}",
                 stats.intervals_loaded,
