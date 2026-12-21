@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hotlap · Indexer CPU profile · Synthetic example</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --ink: #182431; --muted: #4d627b; --rule: #c6d3df; --paper: #f9fbff;
+  --focus: #176a91; --active: #17586a; --activeText: white;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #f1f5ff; --muted: #b1bfd4; --rule: #3a475b; --paper: #111b2a;
+    --focus: #89dce9; --active: #9be6dc; --activeText: #11232f;
+  }
+}
+* { box-sizing: border-box }
+body { margin: 0; color: var(--ink); font: 14px/1.45 system-ui, sans-serif; background: var(--paper); }
+main { max-width: 1550px; margin: auto; padding: clamp(10px, 2vw, 28px) }
+header, nav, footer, .tools, .line, .legend { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
+header, footer, .line { justify-content: space-between }
+header { padding-bottom: 14px; border-bottom: 1px solid var(--rule) }
+h1 { display: flex; align-items: center; gap: 12px; font-size: 16px; margin: 0; font-weight: 570 }
+h1 b { font-size: 20px; font-weight: 800; letter-spacing: -.06em; display: flex; gap: 6px; align-items: center }
+small, footer, .legend, .line, .hint { font-size: 12px; color: var(--muted) }
+button, input {
+  background: transparent; color: var(--ink); font: 500 13px system-ui, sans-serif;
+  border: 1px solid var(--rule); padding: 6px 10px; border-radius: 6px;
+}
+input { min-width: 80px; width: 145px }
+input::placeholder { color: var(--muted) }
+button, g[role=button] { cursor: pointer }
+button:disabled { opacity: .6; cursor: default }
+button:hover, button:focus-visible { border-color: var(--focus) }
+button[aria-pressed=true] { background: var(--active); color: var(--activeText); border-color: var(--active) }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px }
+#periods { display: grid; grid-template-columns: 4fr 5fr 3fr; margin: 8px 0 4px; gap: 2px }
+#periods button { min-width: 0; text-align: left; padding: 0; font-weight: 600; overflow: hidden; border-radius: 3px }
+#periods span { display: flex; padding: 5px 9px 0; justify-content: space-between; gap: 5px; flex-wrap: wrap }
+time { font-weight: 400; font-size: 12px; font-variant-numeric: tabular-nums }
+#periods svg { width: 100%; height: 30px; display: block }
+#all { font-size: 12px; padding: 4px 9px }
+#story { margin: 12px 0; border-top: 1px solid var(--rule); padding-top: 12px }
+#story pre { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.65 }
+#finding { color: var(--focus); border-color: currentColor; font-size: 12px }
+#finding[aria-pressed=true] { color: var(--activeText) }
+#finding:hover { text-decoration: underline }
+#story strong { font-size: clamp(17px, 1.8vw, 22px); font-weight: 620; line-height: 1.32; letter-spacing: -.02em; display: block }
+#story p { margin: 4px 0 0; color: var(--muted) }
+#story, #inspect { overflow-wrap: anywhere }
+code { font: 0.94em ui-monospace, monospace }
+.tools { justify-content: space-between; margin-bottom: 6px }
+#plot { display: block; width: 100%; overflow: visible }
+#plot g:focus { outline: none }
+#plot g:focus-visible rect, #plot g:hover rect { stroke: var(--focus); stroke-width: 2 }
+#plot g:hover { opacity: 1 }
+.legend { gap: 5px 14px; padding-top: 6px }
+.legend i { display: inline-block; width: 10px; height: 10px; margin-right: 5px; border-radius: 2px }
+#inspect { font-size: 13px; margin: 6px 0 }
+#matches { font-size: 12px; color: var(--muted) }
+footer { gap: 8px 16px }
+details { max-width: 76ch; margin-top: 12px; color: var(--muted); font-size: 13px }
+summary { cursor: pointer; width: fit-content }
+@media(max-width: 585px) {
+  #periods button { display: flex; flex-direction: column; justify-content: space-between }
+  #periods span { flex-direction: column; gap: 0; padding-left: 5px }
+  header { padding-bottom: 7px }
+  button { padding: 7px 8px }
+  .tools nav { width: 100% }
+  input { flex: 1 }
+  .legend { gap: 4px 10px }
+  .line { margin-top: 5px }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1><b><svg aria-hidden="true" width="25" height="20" viewBox="0 0 25 20">
+    <path fill="#44baab" d="M0 14h25v5H0zM0 7h10v5H0zM12 7h7v5h-7z"/>
+    <path fill="#e69645" d="M4 0h6v5H4zM21 7h4v5h-4z"/>
+  </svg>Hotlap</b> Indexer CPU profile</h1>
+  <small id="summary"></small>
+</header>
+<div id="periods" aria-label="Select a time range"></div>
+<div class="line">Time runs left to right. Bars count CPU samples.<button id="all">Whole run</button></div>
+<div class="tools">
+  <nav aria-label="Change the flame graph">
+    <button id="unfold" aria-pressed="false">Show all calls</button>
+    <button id="self" aria-pressed="false">Self samples</button>
+    <button id="reset">Reset</button>
+  </nav>
+  <nav aria-label="Search functions">
+    <input type="search" id="query" placeholder="Find a function" aria-label="Find a function" autocomplete="off" spellcheck="false">
+    <span id="matches" aria-live="polite"></span><button id="next" hidden>Next</button>
+  </nav>
+</div>
+<div class="line">Read upward from the bottom. Wider frames contain more samples.</div>
+<svg id="plot" xmlns="http://www.w3.org/2000/svg" role="group" aria-label="Bottom-up flame graph"></svg>
+<div class="legend">
+  <span><i style="background:#54c6b5"></i>Workspace</span>
+  <span><i style="background:#f1ad5c"></i>Direct dependency</span>
+  <span><i style="background:#a3acdb"></i>Other calls</span>
+  <span id="foldKey">+ Folded calls</span>
+  <span id="edge" hidden>Pink edge · Self samples</span>
+  <button id="finding" hidden>◆ Buffer growth</button>
+</div>
+<section id="story" hidden>
+  <div id="plain" aria-live="polite"></div>
+  <details id="developer">
+    <summary>Developer details</summary>
+    <div id="inspect"></div>
+    <details id="raw">
+      <summary>Raw evidence</summary>
+      <pre id="stacks"></pre>
+    </details>
+  </details>
+</section>
+<footer>
+  <span>Select a frame to follow its path. <span id="foldHelp">Use + to reveal a branch.</span></span>
+  <span>Press / to search, S for self samples or Esc to reset.</span>
+</footer>
+<details>
+  <summary>How to read this profile</summary>
+  <p>Each CPU sample records a stack of functions. Start at the bottom and go up one row for each call. A tall stack has many calls. Its height says nothing about how long those calls took.</p>
+  <p>Each width is a share of the selected samples. A parent includes its children, so adding their percentages counts some samples twice. Self samples ended directly in that function.</p>
+  <p>Faint lines keep the depth of folded calls. If a library calls back into the workspace, that code stays visible. Search reveals every matching frame, including hidden ones.</p>
+  <p>This example uses invented CPU samples and named time ranges. The same function may appear under several different callers. Sample counts measure neither call counts nor elapsed time.</p>
+</details>
+</main>
+<script>
+"use strict";
+// Each row represents samples ending at one stack. Prefixes mark workspace,
+// direct dependency and external frames, respectively. Time ranges span 4, 5 and 3 s.
+const phases = [
+  ["Load input", "0–4 s", "load_index"],
+  ["Rank hits", "4–9 s", "rank_hits"],
+  ["Output", "9–12 s", "write_output"]
+];
+const paths = [
+  [1260, 150, 30, "wload_index/wparse_docs/dserde_json::from_slice/dserde_json::parse_str/xmemchr::find/xarch::search/xvector_scan"],
+  [340, 40, 20, "wload_index/wparse_docs/dserde_json::from_slice/dserde_json::parse_str/xmemcpy"],
+  [470, 100, 30, "wload_index/wparse_docs/dserde_json::from_slice/dserde_json::deserialize/xserde::visit/xseq::next/wparse_tag"],
+  [430, 70, 40, "wload_index/wparse_docs/dserde_json::from_slice/dserde_json::deserialize/xVec::push/xgrow_one/xrealloc"],
+  [240, 40, 20, "wload_index/wparse_docs/dserde_json::from_slice"],
+  [540, 30, 30, "wload_index/wread_file/xstd::fs::read/xread_to_end/xread/xcopyout"],
+  [320, 30, 10, "wload_index/wread_file/xstd::fs::read/xread_to_end/xVec::reserve/xrealloc"],
+  [80, 1060, 60, "wrank_hits/wscore/dregex::find/xregex_automata::search/xdfa::search/xmemchr::find"],
+  [50, 620, 50, "wrank_hits/wscore/dregex::find/xregex_automata::search/xprefilter/xmemcpy"],
+  [20, 700, 60, "wrank_hits/wscore/wdistance"],
+  [20, 350, 50, "wrank_hits/wscore"],
+  [50, 970, 60, "wrank_hits/wsort_hits/xslice::sort/xdriftsort/xmerge/wcompare"],
+  [20, 420, 40, "wrank_hits/wsort_hits/xslice::sort/xdriftsort/xmemcpy"],
+  [60, 130, 950, "wwrite_output/wencode/dzstd::encode/xzstd_safe::compress/xZSTD_fast/xmatch"],
+  [30, 90, 480, "wwrite_output/wencode/dzstd::encode/xzstd_safe::compress/xmemcpy"],
+  [30, 70, 440, "wwrite_output/wserialize/dserde_json::to_writer/xwrite_all/xwrite"],
+  [40, 30, 410, "wwrite_output/wflush/xstd::fs::write/xwrite/xcopyin"],
+  [0, 100, 220, "wwrite_output/wflush"]
+];
+const names = {
+  load_index: "Loading the index", rank_hits: "Ranking matches", write_output: "Writing output",
+  parse_docs: "Parsing documents", read_file: "Reading files", score: "Scoring matches",
+  sort_hits: "Sorting matches", encode: "Compressing results", serialize: "Serializing results",
+  flush: "Flushing the output", "serde_json::from_slice": "Decoding JSON",
+  "regex::find": "Matching regular expressions", distance: "Calculating distances"
+};
+const groups = { w: "Workspace", d: "Direct dependency", x: "Other calls" };
+const palette = {
+  w: ["#4fc2b5", "#65d5c1", "#8ce4cd", "#a5edd7"],
+  d: ["#f2ab5b", "#ffc477", "#ffda9c"],
+  x: ["#99a5d4", "#b2bce7", "#c8cef2"]
+};
+const fmt = n => n.toLocaleString("en-US");
+const pct = (a,b) => (100*a/b).toFixed(1).replace(/\.0$/, "")+"%";
+const sum = list => list.reduce((a,b) => a+b, 0);
+const totals = phases.map((_,i) => sum(paths.map(p => p[i])));
+const byId = id => document.getElementById(id);
+const plot = byId("plot");
+let period = -1, selected = null, showAll = false, selfMode = false;
+let finding = false, growth = [], growthSamples = 0;
+let expanded = new Set(), search = "", matchIndex = 0;
+let frames = [], matches = [], total = 0;
+function build() {
+  const root = { children: [], value: 0, depth: -1 };
+  for (const path of paths) {
+    const count = period < 0 ? sum(path.slice(0,3)) : path[period];
+    if (!count) continue;
+    let parent = root;
+    for (const label of ["windexer::run", ...path[3].split("/")]) {
+      let child = parent.children.find(c => c.label === label);
+      if (!child) {
+        child = { label, name: label.slice(1), group: label[0], depth: parent.depth+1,
+          value: 0, own: 0, children: [], parent, id: (parent.id||"")+"/"+label };
+        parent.children.push(child);
+      }
+      child.value += count;
+      parent = child;
+    }
+    parent.own += count;
+    root.value += count;
+  }
+  frames = [];
+  total = root.value;
+  function layOut(node, start, fold) {
+    node.start = start;
+    node.fold = node.group === "x" ? fold : null;
+    node.boundary = node.group === "x" && !node.fold && node.children.some(c => c.group === "x");
+    frames.push(node);
+    for (const child of node.children) {
+      layOut(child, start, node.boundary ? node.id : node.fold);
+      start += child.value;
+    }
+  }
+  layOut(root.children[0],0,null);
+  // Illustrative threshold for this fixture, using distinct terminal paths.
+  growth = frames.filter(f => f.name === "realloc" && ["grow_one", "Vec::reserve"].includes(f.parent.name));
+  growthSamples = sum(growth.map(f => f.own));
+  matches = finding ? growth : search ? frames.filter(f => f.name.toLowerCase().includes(search)) : [];
+}
+function isHidden(f) {
+  if (selfMode || (finding && growth.some(leaf => leaf.id.startsWith(f.id+"/")))) return false;
+  return f.fold && !showAll && !expanded.has(f.fold) && !matches.includes(f);
+}
+function labelFor(f, width, font, prefix) {
+  const cap = Math.floor((width-10)/(font*.62));
+  const short = f.name.split("::").pop();
+  const label = [f.name+"  "+pct(f.value,total), f.name, short]
+    .find(text => (prefix+text).length <= cap);
+  if (label) return prefix+label;
+  if (cap >= prefix.length+3) return prefix+short.slice(0,cap-prefix.length-1)+"…";
+  return width >= 15 && prefix ? prefix.trim() : "";
+}
+function graph(width, interactive) {
+  const step = width < 520 ? 26 : 30, font = width < 520 ? 10.5 : 12;
+  const height = (1+Math.max(...frames.map(f => f.depth)))*step;
+  const selectedFrame = frames.find(f => f.id === selected) || frames.find(f => f.name === selected);
+  const bars = frames.map((f,i) => {
+    const x = +(width*f.start/total).toFixed(2), y = height-(f.depth+1)*step;
+    const w = Math.max(.6, +(width*f.value/total-2).toFixed(2));
+    const hidden = isHidden(f), hit = matches.includes(f), active = f === selectedFrame;
+    const related = !selectedFrame || f.id.startsWith(selectedFrame.id) || selectedFrame.id.startsWith(f.id);
+    const alpha = finding ? (growth.some(leaf => leaf === f || leaf.id.startsWith(f.id+"/")) ? 1 : .4)
+      : search ? (hit ? 1 : .4) : selfMode ? (f.own ? 1 : .52) : related ? 1 : .78;
+    const color = palette[f.group][Math.min(palette[f.group].length-1,Math.max(0,f.depth-(f.group==="w"?0:3)))];
+    const prefix = interactive && f.boundary && !showAll && !selfMode ? (expanded.has(f.id) ? "− " : "+ ") : "";
+    const text = labelFor(f,w,font,prefix);
+    const title = f.name+" · "+groups[f.group]+" · "+fmt(f.value)+" samples · "+fmt(f.own)+" self";
+    if (hidden) return '<g aria-hidden="true" fill="'+color+'" opacity=".42"><rect x="'+(x+1)+'" y="'+(y+1)+'" width="'+w+'" height="'+(step-2)+'" rx="3" opacity=".36"/><rect x="'+(x+1)+'" y="'+(y+step/2)+'" width="'+w+'" height="1.5"/></g>';
+    const attrs = interactive ? 'role="button" tabindex="0" data-i="'+i+'" aria-label="'+title+'"'+(prefix?' aria-expanded="'+expanded.has(f.id)+'"':'') : "";
+    const stroke = active || hit ? (interactive ? "var(--focus)" : "#f9fcff") : "none";
+    const edge = selfMode && f.own ? '<rect x="'+(x+1+w*(1-f.own/f.value))+'" y="'+(y+1)+'" width="'+w*f.own/f.value+'" height="4" fill="#f52579"/>' : "";
+    return '<g '+attrs+' opacity="'+alpha+'"><title>'+title+'</title><rect x="'+(x+1)+'" y="'+(y+1)+'" width="'+w+'" height="'+(step-2)+'" rx="3" fill="'+color+'" stroke="'+stroke+'" stroke-width="2"/>'+edge+'<text x="'+(x+6)+'" y="'+(y+step/2+font*.34)+'" fill="#10202c" font-family="ui-monospace, Menlo, monospace" font-size="'+font+'">'+text+'</text></g>';
+  });
+  return { height, svg: bars.join("\n"), selectedFrame };
+}
+// Equal-duration buckets within each phase. Their sum exactly matches its samples.
+function buckets(i) {
+  const weights = [
+    [4,8,12,14,11,17,15,16,18,14,19,16,17,13,11,8],
+    [9,14,18,19,16,14,13,17,21,20,15,13,17,18,19,14,14,18,20,13],
+    [11,17,14,10,13,16,18,12,10,7,6,2]
+  ][i];
+  const scale = totals[i]/sum(weights);
+  let cumulative = 0;
+  return weights.map(w => {
+    const start = cumulative;
+    cumulative += w;
+    return Math.round(cumulative*scale)-Math.round(start*scale);
+  });
+}
+const peak = Math.max(...phases.flatMap((_,i) => buckets(i)));
+function wave(i) {
+  return buckets(i).map((count,j) => {
+    const h = Math.round(count/peak*26);
+    return '<rect x="'+(j*10+1)+'" y="'+(30-h)+'" width="8" height="'+h+'" fill="currentColor" opacity=".6"/>';
+  }).join("");
+}
+function sentence(f) {
+  const topic = names[f.name] || f.name;
+  const where = period < 0 ? "across the run" : "from "+phases[period][1];
+  const [first, second] = f.children.slice().sort((a,b) => b.value-a.value);
+  let detail;
+  if (!first) detail = "All "+fmt(f.value)+" samples on this path ended here.";
+  else {
+    const describe = child => fmt(child.value)+" included "+(names[child.name]?.toLowerCase() || child.name);
+    detail = "Of "+fmt(f.value)+" samples on this path, "+describe(first)+(second?" and "+describe(second):"")+".";
+  }
+  return [topic+" accounted for "+pct(f.value,total)+" of CPU samples "+where+".",detail];
+}
+function explain(f) {
+  const story = byId("story");
+  story.hidden = !f && !finding;
+  if (story.hidden) return;
+  const nodes = finding ? growth : [f];
+  const [headline, detail] = finding ? [
+    "Growing buffers accounts for "+pct(growthSamples,total)+" of the selected CPU samples.",
+    "Try reserving space before reading files and parsing documents. Compare the same input to see whether it helps."
+  ] : sentence(f);
+  byId("plain").innerHTML = "<strong>"+headline+"</strong><p>"+detail+"</p>";
+  const path = node => node.id.slice(1).split("/").map(label => label.slice(1)).join(" → ");
+  byId("inspect").innerText = nodes.map(node => {
+    const parent = node.parent.name ? " · "+pct(node.value,node.parent.value)+" of parent" : "";
+    return path(node)+"\n"+groups[node.group]+" · "+fmt(node.value)+" of "+fmt(total)+" samples"+parent+" · "+fmt(node.own)+" self";
+  }).join("\n\n") + (finding ? "\nThe two stacks end in realloc. Samples cannot tell us how often buffers grew." : "");
+  const raw = frames.filter(leaf => leaf.own && nodes.some(node => leaf === node || leaf.id.startsWith(node.id+"/")));
+  byId("stacks").textContent = "Synthetic CPU samples · "+(period < 0 ? "0–12 s" : phases[period][1])+"\n"+
+    raw.map(leaf => leaf.own+"  "+path(leaf)).join("\n");
+}
+function pick(f) {
+  if (finding && f.fold) expanded.add(f.fold);
+  finding = false;
+  selected = f.id;
+  if (f.boundary && !showAll && !selfMode) {
+    if (expanded.has(f.id)) expanded.delete(f.id);
+    else expanded.add(f.id);
+  }
+  render();
+}
+function render() {
+  const focusIndex = document.activeElement?.dataset.i;
+  build();
+  const width = plot.clientWidth;
+  const { height, svg, selectedFrame } = graph(width,true);
+  if (selected && (!selectedFrame || isHidden(selectedFrame))) {
+    selected = null;
+    return render();
+  }
+  plot.style.height = height+"px";
+  plot.innerHTML = svg;
+  byId("finding").hidden = growth.length < 2 || growthSamples / total < .05;
+  byId("finding").setAttribute("aria-pressed",finding);
+  explain(selectedFrame);
+  byId("summary").textContent = "Synthetic · "+fmt(total)+" samples · "+(period<0?"12 s":phases[period][1]);
+  byId("all").setAttribute("aria-pressed",period<0);
+  byId("unfold").setAttribute("aria-pressed",showAll || selfMode);
+  byId("unfold").disabled = selfMode;
+  byId("self").setAttribute("aria-pressed",selfMode);
+  byId("edge").hidden = !selfMode;
+  byId("foldKey").hidden = byId("foldHelp").hidden = selfMode || showAll;
+  byId("matches").textContent = search ? (matches.length ? (matchIndex+1)+" / "+matches.length : "No matches") : "";
+  byId("next").hidden = !search || matches.length < 2;
+  [...byId("periods").children].forEach((b,i) => b.setAttribute("aria-pressed",period===i));
+  for (const g of plot.querySelectorAll("g[data-i]")) {
+    const f = frames[g.dataset.i];
+    g.onclick = () => pick(f);
+    g.onkeydown = e => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(f); }
+    };
+    g.onpointerenter = g.onfocus = () => { if (!selected && !finding) explain(f); };
+    g.onpointerleave = g.onblur = () => explain(selectedFrame);
+    if (focusIndex === g.dataset.i) g.focus({preventScroll:true});
+  }
+}
+function choose(i) {
+  period = i;
+  finding = false;
+  selected = i < 0 ? null : phases[i][2];
+  byId("query").value = search = "";
+  matchIndex = 0;
+  render();
+}
+phases.forEach(([label,range],i) => {
+  const b = document.createElement("button");
+  b.innerHTML = '<span>'+label+'<time>'+range+'</time></span><svg aria-hidden="true" viewBox="0 0 '+buckets(i).length*10+' 30" preserveAspectRatio="none">'+wave(i)+'</svg>';
+  b.onclick = () => choose(i);
+  byId("periods").appendChild(b);
+});
+byId("self").onclick = () => { selfMode = !selfMode; render(); };
+byId("unfold").onclick = () => { showAll = !showAll; expanded.clear(); render(); };
+byId("all").onclick = () => choose(-1);
+byId("reset").onclick = () => {
+  expanded.clear();
+  showAll = selfMode = byId("developer").open = byId("raw").open = false;
+  choose(-1);
+};
+byId("finding").onclick = () => {
+  finding = !finding;
+  selected = null;
+  search = byId("query").value = "";
+  matchIndex = 0;
+  render();
+};
+byId("query").oninput = e => {
+  finding = false;
+  search = e.target.value.trim().toLowerCase();
+  matchIndex = 0;
+  build();
+  selected = matches[0]?.id || null;
+  render();
+};
+byId("next").onclick = () => {
+  matchIndex = (matchIndex+1)%matches.length;
+  selected = matches[matchIndex].id;
+  render();
+};
+window.addEventListener("keydown",e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "Escape") { byId("reset").click(); return; }
+  if (e.target === byId("query")) {
+    if (e.key === "Enter" && matches.length > 1) byId("next").click();
+    return;
+  }
+  if (e.key === "/") { e.preventDefault(); byId("query").focus(); }
+  if (e.key.toLowerCase() === "s") byId("self").click();
+});
+window.addEventListener("resize",render);
+render();
+</script>
+</body>
+</html>
