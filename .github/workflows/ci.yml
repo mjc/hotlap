@@ -63,9 +63,7 @@ jobs:
       - name: Format and pedantic Clippy
         run: |
           cargo fmt --check
-          cargo clippy --all-targets -- -D warnings -W clippy::pedantic \
-            -A clippy::map_unwrap_or -A clippy::manual_bit_width \
-            -A clippy::assert_is_empty
+          cargo clippy --all-targets -- -D warnings -W clippy::pedantic
       - name: Package and verify extracted crate
         run: |
           cargo package --locked

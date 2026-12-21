@@ -7,10 +7,7 @@ use crate::artifacts::ArtifactLayout;
 use crate::backends::{
     BackendResult, ProfileRequest, ProfileResult, ProfilerBackend, WorkloadOutcome,
 };
-use crate::cli::{
-    DEFAULT_PROFILE_DURATION_SECS, DEFAULT_SAMPLE_FREQUENCY, PerfCallGraph, PerfEvent, ProfileKind,
-    SymbolizerKind,
-};
+use crate::cli::ProfileKind;
 use crate::manifest::{BackendName, RunManifest};
 use crate::parsers::xctrace::{SampleLocation, XctraceCpuProfile, visit_cpu_profile};
 use crate::process::CommandRunner;
@@ -693,47 +690,10 @@ fn parse_integral_weight(raw: &str) -> Option<u64> {
 }
 
 fn validate_controls(request: &ProfileRequest, limit_launch: bool) -> BackendResult<()> {
-    if request.threads_of_pid.is_some() || !request.tids.is_empty() {
-        return Err("xctrace cannot attach to individual threads; use --pid".into());
-    }
-    if let Some(pid) = request.pid {
-        if !request.command.is_empty() || pid == 0 || i32::try_from(pid).is_err() {
-            return Err("xctrace attach requires a positive PID and no command".into());
-        }
-        if request.duration_secs == 0 {
-            return Err("--duration-secs must be positive for xctrace attach".into());
-        }
-    } else {
-        request.ensure_command_target("macos_xctrace")?;
-    }
-    if request.pid.is_some() && request.kind != ProfileKind::Cpu {
-        return Err("xctrace attach requires CPU profiling".into());
-    }
-    // Shared CLI defaults select the native template, not equivalent perf settings.
-    let unsupported = if request.frequency != DEFAULT_SAMPLE_FREQUENCY {
-        Some("--frequency")
-    } else if request.event != PerfEvent::Default {
-        Some("--event")
-    } else if request.call_graph != PerfCallGraph::Dwarf {
-        Some("--call-graph")
-    } else if request.kind == ProfileKind::Cpu && !request.symbols {
-        Some("--no-symbols")
-    } else if request.symbolizer != SymbolizerKind::RustAddr2line {
-        Some("--symbolizer")
-    } else if !limit_launch
-        && request.pid.is_none()
-        && request.duration_secs != DEFAULT_PROFILE_DURATION_SECS
-    {
-        Some("--duration-secs")
-    } else if request.offcpu_method.is_some() {
-        Some("--offcpu-method")
-    } else {
-        None
-    };
-    if let Some(control) = unsupported {
-        return Err(format!("macos_xctrace does not support overriding {control}; the selected template controls recording").into());
-    }
-    Ok(())
+    crate::backends::capabilities::validate_request_controls(
+        request,
+        crate::backends::capabilities::macos_xctrace_capabilities(request.kind, limit_launch),
+    )
 }
 
 fn unix_ms_now() -> u128 {

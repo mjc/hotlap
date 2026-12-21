@@ -793,6 +793,104 @@ pub fn render_deltas_string(deltas: &[FlamegraphDelta]) -> String {
     output
 }
 
+/// Explains an empty text-mode `top` listing without changing JSON output,
+/// which stays `[]`.
+///
+/// Distinguishes a zero limit, a profile with no recorded entries, and entries
+/// removed by the `--min-percent` display filter, naming the active filter and
+/// a concrete remedy.
+#[must_use]
+pub fn empty_top_notice(limit: usize, min_percent: f64, total_entries: usize) -> String {
+    if total_entries == 0 {
+        return "No entries recorded in this profile.\n".to_owned();
+    }
+    if limit == 0 {
+        return format!(
+            "No entries shown: --limit 0 hides all {total_entries} entries (pass --limit N to show them).\n"
+        );
+    }
+    if min_percent > 0.0 {
+        return format!(
+            "No entries shown: all {total_entries} entries are below --min-percent {min_percent} (try --min-percent 0 or a lower value).\n"
+        );
+    }
+    format!("No entries shown (limit {limit}, min-percent {min_percent}).\n")
+}
+
+/// Explains an empty text-mode symbol search without changing JSON output,
+/// which stays `[]`.
+///
+/// `pattern` is treated as external text and sanitized with
+/// `printable_field`. Distinguishes no matching symbol, a zero limit, and
+/// matches removed by the `--min-percent` display filter.
+#[must_use]
+pub fn empty_search_notice(
+    pattern: &str,
+    matches_before_filter: usize,
+    limit: usize,
+    min_percent: f64,
+) -> String {
+    if matches_before_filter == 0 {
+        return format!("No symbols match '{}'.\n", printable_field(pattern));
+    }
+    if limit == 0 {
+        return format!(
+            "No symbols shown: --limit 0 hides all {matches_before_filter} matches (pass --limit N to show them).\n"
+        );
+    }
+    if min_percent > 0.0 {
+        return format!(
+            "{matches_before_filter} matching symbols were filtered out by --min-percent {min_percent} (try --min-percent 0 or a lower value).\n"
+        );
+    }
+    format!("No symbols shown (limit {limit}, min-percent {min_percent}).\n")
+}
+
+/// Explains an empty text-mode syscall listing without changing JSON output,
+/// which stays `[]`.
+///
+/// Distinguishes a profile with no recognized syscall frames, a zero limit, and
+/// recognized syscalls removed by the `--min-percent` display filter.
+#[must_use]
+pub fn empty_syscalls_notice(any_syscall_samples: u64, limit: usize, min_percent: f64) -> String {
+    if any_syscall_samples == 0 {
+        return "No recognized syscall frames were found in this profile.\n".to_owned();
+    }
+    if limit == 0 {
+        return format!(
+            "No syscalls shown: --limit 0 hides the {any_syscall_samples} weighted syscall samples (pass --limit N to show them).\n"
+        );
+    }
+    if min_percent > 0.0 {
+        return format!(
+            "No syscalls shown: every syscall is below --min-percent {min_percent} (try --min-percent 0 or a lower value).\n"
+        );
+    }
+    format!("No syscalls shown (limit {limit}, min-percent {min_percent}).\n")
+}
+
+/// Explains an empty text-mode profile diff without changing JSON output,
+/// which stays `[]`.
+///
+/// Distinguishes identical profiles, a zero limit, and every delta falling
+/// below the `--min-percent` display filter.
+#[must_use]
+pub fn empty_diff_notice(limit: usize, min_percent: f64, identical_profiles: bool) -> String {
+    if identical_profiles {
+        return "No differences: the two profiles are identical.\n".to_owned();
+    }
+    if limit == 0 {
+        return "No differences shown: --limit 0 hides every change (pass --limit N to show them).\n"
+            .to_owned();
+    }
+    if min_percent > 0.0 {
+        return format!(
+            "No differences shown: every change is below --min-percent {min_percent} (try --min-percent 0 or a lower value).\n"
+        );
+    }
+    format!("No differences shown (limit {limit}, min-percent {min_percent}).\n")
+}
+
 fn render_entries_text(output: &mut String, entries: &[FlamegraphEntry]) {
     for entry in entries {
         let _ = writeln!(

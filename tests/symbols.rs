@@ -386,7 +386,7 @@ fn addr2line_resolver_does_not_spawn_for_missing_objects() {
         }])
         .expect("missing source is unresolved");
     assert_eq!(symbols, [None]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[cfg(target_os = "linux")]
@@ -554,7 +554,7 @@ fn rust_addr2line_resolver_reads_symbol_table_names() {
         .expect("symbols");
 
     let symbol_name = symbols[0].as_deref().expect("symbol name");
-    assert!(!symbol_name.is_empty());
+    assert_ne!(symbol_name, "");
 }
 
 #[test]
@@ -640,8 +640,8 @@ fn symbolizer_selector_can_use_rust_addr2line_without_process_runner() {
         .expect("symbols");
 
     let symbol_name = symbols[0].as_deref().expect("symbol name");
-    assert!(!symbol_name.is_empty());
-    assert!(runner.commands().is_empty());
+    assert_ne!(symbol_name, "");
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -1491,9 +1491,9 @@ fn addr2line_inline_resolver_requires_a_perf_base_symbol() {
     let results = resolver
         .resolve_frame_batch_with_metadata(&[request])
         .unwrap();
-    assert!(results[0].frames.is_empty());
+    assert_eq!(results[0].frames, [] as [std::string::String; 0]);
     assert!(!results[0].has_base_symbol);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -2404,7 +2404,7 @@ ffffffffc0e66200 t zpl_iter_read_next [zfs]
         }])
         .expect("another module address after core loading");
     assert_eq!(symbols, vec![None]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -2587,7 +2587,7 @@ ffffffff82000000 T later_kernel_symbol
 
     // The relocated address lands on the symbol start, so perf prints +0x0.
     assert_eq!(symbols, vec![Some("asm_exc_page_fault+0x0".to_string())]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -2621,7 +2621,7 @@ fn perf_symbol_resolver_loads_perfdata_kernel_build_id_cache() {
         .expect("symbols");
 
     assert_eq!(symbols, vec![Some("asm_exc_page_fault+0xf".to_string())]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -2659,7 +2659,7 @@ fn perf_symbol_resolver_loads_kernel_build_id_cache_from_delivered_maps() {
         .expect("symbols");
 
     assert_eq!(symbols, vec![Some("asm_exc_page_fault+0xf".to_string())]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -2695,7 +2695,7 @@ fn perf_symbol_resolver_loads_kernel_metadata_only_with_delivered_kernel_maps() 
         }])
         .unwrap();
     assert_eq!(symbols, vec![Some("asm_exc_page_fault+0xf".to_string())]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -2825,7 +2825,7 @@ fn perf_symbol_resolver_constructor_uses_perfdata_cache_before_system_kallsyms()
     // perf-script kernel frames carry +0x<off> (symbol_fprintf.c); folded
     // output strips it.
     assert_eq!(symbols, vec![Some("cached_kernel_symbol+0xf".to_string())]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -2865,7 +2865,7 @@ fn perf_symbol_resolver_does_not_use_system_map_for_recorded_kernel_build_id_wit
         .expect("symbols");
 
     assert_eq!(symbols, vec![None]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -2945,7 +2945,7 @@ fn check_live_module_build_id_without_cache(core_first: bool, canonical_tab: boo
             vec![None]
         );
     }
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -3010,7 +3010,7 @@ ffffffff914e8fa0 t mp_map_pin_to_irq
     // kallsyms__delta() relocates that table using the recorded reference
     // symbol before symbol_fprintf.c prints `name+0x<off>`.
     assert_eq!(symbols, vec![Some("mp_map_pin_to_irq+0x251".to_string())]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -3053,7 +3053,7 @@ fn perf_symbol_resolver_uses_perfdata_kallsyms_when_cached_kernel_elf_is_invalid
 
     // perf-script kernel frames carry +0x<off> (symbol_fprintf.c).
     assert_eq!(symbols, vec![Some("__pi_memcpy+0xf".to_string())]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -3088,7 +3088,7 @@ fn perf_symbol_resolver_rejects_invalid_kernel_build_id_elf_when_kallsyms_is_mis
         .expect("symbols");
 
     assert_eq!(symbols, vec![None]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -3191,7 +3191,7 @@ ffffffff846997a0 T __pi_memcpy
 
     // perf-script kernel frames carry +0x<off> (symbol_fprintf.c).
     assert_eq!(symbols, vec![Some("__pi_memcpy+0xc".to_string())]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -3318,7 +3318,7 @@ ffffffffc0e17dae t zfs_read [zfs]
             .expect("retry after core loading");
         assert_eq!(symbols, vec![None]);
     }
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -3404,7 +3404,7 @@ fn check_live_module_owners(canonical_tab: bool) {
         actual,
         vec![canonical_tab.then(|| "alpha_entry+0x8".into()), None, None]
     );
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -3499,7 +3499,7 @@ fn module_projection_metadata_is_scoped_to_its_resolver_owner() {
     let foreign = resolver_b
         .resolve_base_frame_batch_with_metadata(std::slice::from_ref(&foreign_request))
         .expect("foreign projection lookup is nonfatal");
-    assert!(foreign[0].frames.is_empty());
+    assert_eq!(foreign[0].frames, [] as [std::string::String; 0]);
     assert!(!foreign[0].has_base_symbol);
 
     let metadata_b = resolver_b
@@ -3602,7 +3602,7 @@ ffffffffc1800000 T later_nf_tables_symbol [nf_tables]
             vec![None]
         );
     }
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -3715,7 +3715,7 @@ ffffffffc2e17dae t unrelated_module_symbol [mlx5]
             canonical_tab.then(|| "igb_clean_rx_irq+0x0".to_string())
         ]
     );
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -3842,7 +3842,7 @@ ffffffff846997a0 T memcpy
     // equal-address kallsyms alias the extent; symbols__fixup_duplicate() then
     // keeps that nonzero-length alias. perf-script prints +0x<off>.
     assert_eq!(symbols, vec![Some("memcpy+0xc".to_string())]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -3945,7 +3945,7 @@ fn check_module_build_id_elf(has_symtab: bool) {
 
     assert_eq!(symbols, vec![has_symtab.then(|| "igb_clean_rx_irq".into())]);
     // Kernel DSOs require SYMTAB even if DYNSYM contains an eligible symbol.
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]
@@ -4294,7 +4294,7 @@ fn perf_symbol_resolver_uses_system_map_candidates_when_cache_is_missing() {
     // perf-script kernel frames carry +0x<off> (symbol_fprintf.c); the
     // relocated address lands on the symbol start.
     assert_eq!(symbols, vec![Some("asm_exc_page_fault+0x0".to_string())]);
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), [] as [hotlap::process::CommandSpec; 0]);
 }
 
 #[test]

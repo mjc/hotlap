@@ -2401,11 +2401,11 @@ mod tests {
 
         assert_eq!(result.manifest.exit_status, None);
         assert_eq!(result.completion.exit_code().unwrap(), 1);
-        assert!(
-            !std::fs::read_to_string(result.layout.tool_errors_log())
+        assert_ne!(
+            std::fs::read_to_string(result.layout.tool_errors_log())
                 .unwrap()
-                .trim()
-                .is_empty()
+                .trim(),
+            ""
         );
     }
 

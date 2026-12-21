@@ -275,7 +275,8 @@ fn run_dir_with_pruned_svg_still_preserves_nf_hook_slow_from_source_stacks() {
     let svg_report: serde_json::Value = serde_json::from_str(&svg_out.stdout).unwrap();
     assert_eq!(svg_report["source"]["kind"], "legacy_svg");
     assert_eq!(svg_report["capabilities"]["is_legacy_svg_import"], true);
-    assert!(!svg_report["warnings"].as_array().unwrap().is_empty());
+    let warnings = svg_report["warnings"].as_array().unwrap();
+    assert_ne!(warnings, &[] as &[serde_json::Value]);
     assert!(
         !svg_report["self_samples"]
             .as_array()

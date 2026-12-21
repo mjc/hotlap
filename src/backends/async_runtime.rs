@@ -233,6 +233,28 @@ pub struct AsyncTaskSummary {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// Scheduled-time aggregates that keep unreliable `block_on` root time separate
+/// from executor queue delay. Raw per-task `scheduled_ns` counters are untouched.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ScheduledAggregates {
+    /// Sum of `scheduled_ns` over tasks with reliable scheduled time, or `None`
+    /// when no task is eligible or the sum overflows `u64`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reliable_scheduled_ns: Option<u64>,
+    /// Number of tasks whose `scheduled_ns` is flagged unreliable.
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub unreliable_scheduled_tasks: usize,
+    /// Sum of `scheduled_ns` over the excluded unreliable tasks, or `None` when
+    /// nothing was excluded or the sum overflows `u64`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreliable_scheduled_ns: Option<u64>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 impl AsyncTaskSummary {
     /// Sorts tasks deterministically, refreshes aggregate counts, and computes lint warnings.
     pub fn finalize(&mut self) {
@@ -294,6 +316,42 @@ impl AsyncTaskSummary {
             && !self.diagnostics.iter().any(|d| d == block_on_note)
         {
             self.diagnostics.push(block_on_note.to_owned());
+        }
+        for key in [
+            "reliable_scheduled_ns",
+            "unreliable_scheduled_tasks",
+            "unreliable_scheduled_ns",
+        ] {
+            self.extra.remove(key);
+        }
+        if let Ok(serde_json::Value::Object(aggregates)) =
+            serde_json::to_value(self.scheduled_aggregates())
+        {
+            self.extra.extend(aggregates);
+        }
+    }
+
+    /// Separates reliable executor `scheduled_ns` from unreliable `block_on`
+    /// root time, using checked addition so huge counters never wrap.
+    #[must_use]
+    pub fn scheduled_aggregates(&self) -> ScheduledAggregates {
+        let mut reliable_sum = Some(0_u64);
+        let mut reliable_tasks = 0_usize;
+        let mut unreliable_sum = Some(0_u64);
+        let mut unreliable_tasks = 0_usize;
+        for task in &self.tasks {
+            if task.has_unreliable_scheduled_time() {
+                unreliable_tasks = unreliable_tasks.saturating_add(1);
+                unreliable_sum = unreliable_sum.and_then(|sum| sum.checked_add(task.scheduled_ns));
+            } else {
+                reliable_tasks = reliable_tasks.saturating_add(1);
+                reliable_sum = reliable_sum.and_then(|sum| sum.checked_add(task.scheduled_ns));
+            }
+        }
+        ScheduledAggregates {
+            reliable_scheduled_ns: reliable_sum.filter(|_| reliable_tasks > 0),
+            unreliable_scheduled_tasks: unreliable_tasks,
+            unreliable_scheduled_ns: unreliable_sum.filter(|_| unreliable_tasks > 0),
         }
     }
 
@@ -366,6 +424,7 @@ impl AsyncTaskSummary {
             "tasks observed: {} (active: {}, completed: {})",
             self.total_tasks_observed, self.active_tasks, self.completed_tasks
         );
+        self.write_scheduled_aggregate_line(&mut out);
         if !self.tasks.is_empty() {
             out.push_str("\nTop tasks by busy + scheduled duration\n");
             for task in self.tasks.iter().take(25) {
@@ -431,6 +490,24 @@ impl AsyncTaskSummary {
             }
         }
         out
+    }
+
+    fn write_scheduled_aggregate_line(&self, out: &mut String) {
+        let aggregates = self.scheduled_aggregates();
+        if aggregates.unreliable_scheduled_tasks == 0 {
+            return;
+        }
+        let excluded = aggregates
+            .unreliable_scheduled_ns
+            .map_or_else(|| "overflow".to_owned(), |ns| format!("{ns}ns"));
+        let reliable = aggregates
+            .reliable_scheduled_ns
+            .map_or_else(|| "unavailable".to_owned(), |ns| format!("{ns}ns"));
+        let _ = writeln!(
+            out,
+            "scheduled aggregate: {} task(s) excluded as unreliable ({excluded}); reliable scheduled total: {reliable}",
+            aggregates.unreliable_scheduled_tasks
+        );
     }
 }
 

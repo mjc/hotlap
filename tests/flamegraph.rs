@@ -15,7 +15,7 @@ fn builtin_renderer_writes_analyzable_interactive_svg() {
             output: output.clone(),
         })
         .expect("builtin render");
-    assert!(result.stderr.is_empty());
+    assert_eq!(result.stderr, [] as [u8; 0]);
 
     let svg = std::fs::read_to_string(&output).expect("read svg");
     assert!(svg.contains("<text id=\"title\""));

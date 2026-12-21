@@ -139,7 +139,7 @@ fn unsupported_attach_is_rejected_before_launching_a_command() {
         let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, platform)
             .expect_err("unsupported target");
         assert!(error.to_string().contains("attach"), "{error}");
-        assert!(runner.programs().is_empty());
+        assert_eq!(runner.programs(), [] as [std::string::String; 0]);
     }
 }
 
@@ -283,7 +283,7 @@ fn json_parse_error_envelope_for_hotlap_and_cargo_hotlap() {
             .unwrap()
             .contains("--unknown-flag")
     );
-    assert!(!hotlap_err.stderr.is_empty());
+    assert_ne!(hotlap_err.stderr, [] as [u8; 0]);
 
     let cargo_err = std::process::Command::new(env!("CARGO_BIN_EXE_cargo-hotlap"))
         .args(["cpu", "--json", "--unknown-flag"])
@@ -299,7 +299,7 @@ fn json_parse_error_envelope_for_hotlap_and_cargo_hotlap() {
             .unwrap()
             .contains("--unknown-flag")
     );
-    assert!(!cargo_err.stderr.is_empty());
+    assert_ne!(cargo_err.stderr, [] as [u8; 0]);
 
     let help = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"))
         .args(["cpu", "--json", "--help"])
@@ -313,7 +313,7 @@ fn json_parse_error_envelope_for_hotlap_and_cargo_hotlap() {
         .output()
         .unwrap();
     assert_eq!(after_separator.status.code(), Some(2));
-    assert!(after_separator.stdout.is_empty());
+    assert_eq!(after_separator.stdout, [] as [u8; 0]);
 }
 
 #[test]
@@ -391,7 +391,7 @@ fn fold_command_no_count_periods_counts_each_sample_as_one() {
     .expect("streaming unweighted fold");
     assert_eq!(exit_code, 0);
     assert_eq!(String::from_utf8(stdout).unwrap(), "app;[app] 1\n");
-    assert!(stderr.is_empty());
+    assert_eq!(stderr, [] as [u8; 0]);
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn cargo_json_build_failure_returns_machine_readable_error() {
     assert!(!output.status.success());
     let error: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON failure");
     assert_eq!(error["status"], "failed");
-    assert!(!error["error"].as_str().unwrap().is_empty());
+    assert_ne!(error["error"].as_str().unwrap(), "");
     assert_eq!(
         std::fs::read_to_string(out.join("run.json")).unwrap(),
         "old success"
@@ -482,10 +482,9 @@ fn blocked_and_async_profiles_choose_available_native_tracing_automatically() {
             serde_json::from_slice(&std::fs::read(root.path().join("summary.json")).unwrap())
                 .unwrap();
         assert_eq!(summary["method"], "bpftrace");
-        assert!(
-            !std::fs::read_to_string(root.path().join("stacks.folded"))
-                .unwrap()
-                .is_empty()
+        assert_ne!(
+            std::fs::read_to_string(root.path().join("stacks.folded")).unwrap(),
+            ""
         );
     }
 }
@@ -928,7 +927,7 @@ fn perf_script_command_returns_empty_failure_for_zero_data_size_like_perf_script
     ])
     .expect_err("perf script cannot process a zero-sized event section");
 
-    assert!(!error.to_string().is_empty());
+    assert_ne!(error.to_string(), "");
 }
 
 #[test]
@@ -999,8 +998,11 @@ fn perf_script_command_keeps_unreadable_objects_unknown_and_zero_default_period_
             missing_object.display()
         )
     );
-    assert!(runner.programs().is_empty());
-    assert!(runner.stdins().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
+    assert_eq!(
+        runner.stdins(),
+        [] as [std::option::Option<std::vec::Vec<u8>>; 0]
+    );
 }
 
 #[test]
@@ -1479,8 +1481,11 @@ fn fold_command_uses_module_fallback_without_a_perf_base_symbol() {
     let output = hotlap::run_parsed_cli_with_runner(cli, &runner).expect("fold command");
 
     assert_eq!(output.stdout, "app;[app] 1\n");
-    assert!(runner.programs().is_empty());
-    assert!(runner.stdins().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
+    assert_eq!(
+        runner.stdins(),
+        [] as [std::option::Option<std::vec::Vec<u8>>; 0]
+    );
 }
 
 #[test]
@@ -1556,7 +1561,7 @@ fn fold_command_can_use_rust_symbolizer_without_addr2line() {
         "{}",
         output.stdout
     );
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -1580,7 +1585,7 @@ fn flamegraph_command_folds_perfdata_without_perf_script() {
 
     hotlap::run_parsed_cli_with_runner(cli, &runner).expect("flamegraph command");
 
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
     let svg = std::fs::read_to_string(output_svg).expect("svg");
     assert!(svg.contains("sftp-s3 CPU"));
     let entries = hotlap::flamegraph::analysis::parse_flamegraph(&svg)
@@ -1612,7 +1617,7 @@ fn flamegraph_command_uses_infernos_unit_weight_for_untimed_period_samples() {
 
     hotlap::run_parsed_cli_with_runner(cli, &runner).expect("flamegraph command");
 
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
     let entries = hotlap::flamegraph::analysis::parse_flamegraph(
         &std::fs::read_to_string(output_svg).unwrap(),
     )
@@ -1695,7 +1700,7 @@ fn flamegraph_command_keeps_module_fallback_without_a_perf_base_symbol() {
 
     hotlap::run_parsed_cli_with_runner(cli, &runner).expect("flamegraph command");
 
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
     let entries = hotlap::flamegraph::analysis::parse_flamegraph(
         &std::fs::read_to_string(output_svg).unwrap(),
     )
@@ -2387,7 +2392,7 @@ fn top_level_offcpu_command_rejects_attach_workflows() {
         error.to_string(),
         "off-cpu profiling does not support attach targets on linux"
     );
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 #[derive(Default)]

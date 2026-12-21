@@ -3451,7 +3451,7 @@ mod backend_emission_tests {
                 .iter()
                 .any(|n| n.contains("peak_heap_bytes=4096"))
         );
-        assert!(heap.series[0].stack.notes.is_empty());
+        assert_eq!(heap.series[0].stack.notes, [] as [String; 0]);
     }
 
     #[test]
@@ -3495,7 +3495,7 @@ mod backend_emission_tests {
         );
         assert_eq!(perf.series[0].coverage.status, CoverageStatus::Partial);
         assert_eq!(perf.series[0].coverage.dropped_records, None);
-        assert!(perf.series[0].stack.notes.is_empty());
+        assert_eq!(perf.series[0].stack.notes, [] as [String; 0]);
 
         // Empty perf-sched target intervals stay Unknown with absent total_value.
         let offcpu_manifest = base_manifest(BackendName::Offcpu, ProfileKind::Offcpu);

@@ -135,6 +135,10 @@ where
     F: FlamegraphRenderer,
 {
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
+        crate::backends::capabilities::validate_request_controls(
+            request,
+            crate::backends::capabilities::LINUX_PERF_CAPABILITIES,
+        )?;
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
         let target = self.perf_record_target(request)?;
@@ -195,30 +199,15 @@ where
         write_profile_summary(&layout, &profile_summary, &folded_summary)?;
         write_tool_errors(&layout, output.status_code, &stderr, recorder_failed)?;
 
-        let mut manifest = RunManifest {
-            name: request.name.clone(),
-            command: request.command.clone(),
-            cwd: std::env::current_dir()?,
-            profile_kind: request.kind,
-            requested_backend: BackendName::LinuxPerf,
-            actual_backend: BackendName::LinuxPerf,
-            fallback_reason: None,
-            platform: std::env::consts::OS.to_string(),
+        let mut manifest = build_perf_manifest(
+            request,
+            &layout,
+            perf_data,
             started_at_unix_ms,
-            ended_at_unix_ms: Some(unix_ms_now()),
-            exit_status: output.status_code,
-            requested_controls: request.requested_controls(),
-            measurement: Some(crate::manifest::NativeMeasurement::Perf {
-                frequency: request.frequency,
-                event: request.event,
-                call_graph: request.call_graph,
-            }),
-            record_target: record_target_label(request).to_string(),
-            duration_secs: attach_duration(request),
+            output.status_code,
             tool_versions,
-            artifacts: perf_artifacts(&layout, perf_data),
-            diagnostics: perf_diagnostics(output.status_code, recorder_failed),
-        };
+            recorder_failed,
+        )?;
         let completion = super::ProfileCompletion::from_recorder(
             output.status_code,
             self.runner.cancellation_signal(),
@@ -238,6 +227,41 @@ where
             completion,
         })
     }
+}
+
+fn build_perf_manifest(
+    request: &ProfileRequest,
+    layout: &ArtifactLayout,
+    perf_data: std::path::PathBuf,
+    started_at_unix_ms: u128,
+    exit_status: Option<i32>,
+    tool_versions: Vec<crate::tools::ToolVersion>,
+    recorder_failed: bool,
+) -> BackendResult<RunManifest> {
+    Ok(RunManifest {
+        name: request.name.clone(),
+        command: request.command.clone(),
+        cwd: std::env::current_dir()?,
+        profile_kind: request.kind,
+        requested_backend: BackendName::LinuxPerf,
+        actual_backend: BackendName::LinuxPerf,
+        fallback_reason: None,
+        platform: std::env::consts::OS.to_string(),
+        started_at_unix_ms,
+        ended_at_unix_ms: Some(unix_ms_now()),
+        exit_status,
+        requested_controls: request.requested_controls(),
+        measurement: Some(crate::manifest::NativeMeasurement::Perf {
+            frequency: request.frequency,
+            event: request.event,
+            call_graph: request.call_graph,
+        }),
+        record_target: record_target_label(request).to_string(),
+        duration_secs: attach_duration(request),
+        tool_versions,
+        artifacts: perf_artifacts(layout, perf_data),
+        diagnostics: perf_diagnostics(exit_status, recorder_failed),
+    })
 }
 
 fn perf_artifacts(
@@ -586,7 +610,7 @@ mod tests {
                 pid: None,
                 tids: Vec::new(),
                 threads_of_pid: None,
-                duration_secs: 1,
+                duration_secs: crate::cli::DEFAULT_PROFILE_DURATION_SECS,
                 offcpu_method: None,
                 async_backend: None,
                 tokio_console_addr: None,
@@ -660,7 +684,7 @@ mod tests {
                 pid: None,
                 tids: Vec::new(),
                 threads_of_pid: None,
-                duration_secs: 1,
+                duration_secs: crate::cli::DEFAULT_PROFILE_DURATION_SECS,
                 offcpu_method: None,
                 async_backend: None,
                 tokio_console_addr: None,
@@ -711,10 +735,16 @@ mod tests {
             .expect("standalone profile summary");
         profile.threads[0].cpus = vec![0, 2];
         let folded = summarize_folded_stacks("sample;frame 11\n");
-        assert!(!profile.threads.is_empty());
-        assert!(!profile.threads[0].comm.is_empty());
-        assert!(!profile.threads[0].cpus.is_empty());
-        assert!(!profile.timeline.buckets.is_empty());
+        assert_ne!(
+            profile.threads,
+            [] as [crate::summary::threads::ThreadProfileSummary; 0]
+        );
+        assert_ne!(profile.threads[0].comm, "");
+        assert_ne!(profile.threads[0].cpus, [] as [u32; 0]);
+        assert_ne!(
+            profile.timeline.buckets,
+            [] as [crate::summary::timeline::TimelineBucket; 0]
+        );
 
         let summary = CpuProfileSummary::new(&folded, &profile);
         let mut expected = serde_json::to_value(&folded).expect("folded JSON");

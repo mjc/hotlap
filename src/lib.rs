@@ -68,11 +68,41 @@ where
 /// Formats a CLI error as a single-line JSON failure envelope.
 #[must_use]
 pub fn json_error_envelope(error: impl std::fmt::Display) -> String {
+    let message = error.to_string();
+    let reason = output::ErrorReason::from_message(&message);
+    render_json_error(&message, reason, reason.default_stage(), 1)
+}
+
+/// Formats a CLI error as a JSON failure envelope with an explicit stage and
+/// exit status.
+#[must_use]
+pub fn json_error_envelope_for(
+    error: &(dyn std::error::Error + 'static),
+    stage: output::ErrorStage,
+    exit_code: u8,
+) -> String {
+    render_json_error(
+        &error.to_string(),
+        output::ErrorReason::from_error(error),
+        stage,
+        exit_code,
+    )
+}
+
+fn render_json_error(
+    message: &str,
+    reason: output::ErrorReason,
+    stage: output::ErrorStage,
+    exit_code: u8,
+) -> String {
     format!(
         "{}\n",
         serde_json::json!({
             "status": "failed",
-            "error": error.to_string(),
+            "error": message,
+            "reason": reason.as_str(),
+            "stage": stage.as_str(),
+            "exit_code": exit_code,
         })
     )
 }
@@ -137,7 +167,8 @@ where
         Err(error) => {
             let mut output = cli_parse_output(&error);
             if error.use_stderr() && raw_args_request_json(&args) {
-                output.stdout = json_error_envelope(&error);
+                output.stdout =
+                    json_error_envelope_for(&error, output::ErrorStage::CliParse, output.exit_code);
             }
             let mut stream = output::PipeWriter::new(&mut stdout);
             let written = write_cli_output(&output, &mut stream, &mut stderr)
@@ -154,6 +185,7 @@ where
     };
     let runner = RealCommandRunner::default();
     let json_output = cli.command.requests_json();
+    let stage_hint = stage_for_command(&cli.command);
     let mut stream = output::PipeWriter::new(&mut stdout);
     let result = match cli.command {
         CliCommand::Plumbing {
@@ -194,7 +226,12 @@ where
                 if json_output
                     && let Err(write_error) = std::io::Write::write_all(
                         &mut stream,
-                        json_error_envelope(&error).as_bytes(),
+                        json_error_envelope_for(
+                            &*error,
+                            runtime_error_stage(stage_hint, &*error),
+                            1,
+                        )
+                        .as_bytes(),
                     )
                     && write_error.kind() != std::io::ErrorKind::BrokenPipe
                 {
@@ -221,6 +258,30 @@ where
         return Ok(exit_code);
     }
     result
+}
+
+fn stage_for_command(command: &CliCommand) -> output::ErrorStage {
+    match command {
+        CliCommand::Analyze(_) => output::ErrorStage::Analyze,
+        CliCommand::Plumbing { .. } => output::ErrorStage::Plumbing,
+        CliCommand::Memory(_)
+        | CliCommand::Cpu(_)
+        | CliCommand::Offcpu(_)
+        | CliCommand::Latency(_)
+        | CliCommand::Async(_)
+        | CliCommand::Profile(_) => output::ErrorStage::Capture,
+    }
+}
+
+fn runtime_error_stage(
+    command_stage: output::ErrorStage,
+    error: &(dyn std::error::Error + 'static),
+) -> output::ErrorStage {
+    if command_stage == output::ErrorStage::Capture {
+        output::ErrorReason::from_error(error).default_stage()
+    } else {
+        command_stage
+    }
 }
 
 /// Parses cargo-subcommand arguments and runs the requested Hot Lap profile.
@@ -432,10 +493,15 @@ where
     R: CommandRunner,
     F: FlamegraphRenderer,
 {
-    let invocation = cli
-        .command
-        .hotlap_command()
-        .into_profile_invocation(runner)?;
+    let hotlap_command = cli.command.hotlap_command();
+    let attach_only = hotlap_command.is_attach_only();
+    let preview = hotlap_command.preview_profile_invocation();
+    backends::capabilities::validate_static_invocation(
+        &preview,
+        platform,
+        backends::capabilities::ValidationMode::CargoPreBuild { attach_only },
+    )?;
+    let invocation = hotlap_command.into_profile_invocation(runner)?;
     run_profile_invocation(invocation, runner, flamegraph_renderer, platform)
 }
 
@@ -453,7 +519,11 @@ where
         .out
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from("hotlap-runs/latest"));
-    validate_profile_target(&invocation, platform)?;
+    backends::capabilities::validate_static_invocation(
+        &invocation,
+        platform,
+        backends::capabilities::ValidationMode::Direct,
+    )?;
     let offcpu_method = if invocation.kind == cli::ProfileKind::Offcpu && platform == "linux" {
         Some(select_linux_offcpu_method(
             invocation.offcpu_method,
@@ -512,21 +582,100 @@ where
         kind => {
             return Err(format!(
                 "{} profiling is not supported on {platform}",
-                profile_kind_name(kind)
+                backends::capabilities::profile_kind_name(kind)
             )
             .into());
         }
     };
     let exit_code = result.completion.exit_code()?;
+    let stderr = if request.json {
+        String::new()
+    } else {
+        completion_summary(&request, &result, exit_code)
+    };
     Ok(CliOutput {
         stdout: if request.json {
             format!("{}\n", serde_json::to_string_pretty(&result.manifest)?)
         } else {
             String::new()
         },
-        stderr: String::new(),
+        stderr,
         exit_code,
     })
+}
+
+fn completion_summary(
+    request: &ProfileRequest,
+    result: &backends::ProfileResult,
+    exit_code: u8,
+) -> String {
+    let layout = &result.layout;
+    let lane = [
+        ("tasks_busy", layout.stacks_tasks_busy_folded()),
+        ("tasks_scheduled", layout.stacks_tasks_scheduled_folded()),
+        ("stitched_os_threads", layout.stacks_stitched_folded()),
+    ]
+    .into_iter()
+    .find(|(_, path)| path.is_file())
+    .map(|(id, _)| id.to_owned());
+    output::CompletionSummary {
+        kind: backends::capabilities::profile_kind_name(request.kind).to_owned(),
+        backend: backend_label(result.manifest.actual_backend).to_owned(),
+        artifact_dir: layout.root().to_path_buf(),
+        exit_code,
+        workload_outcome: Some(result.completion.workload),
+        duration_limited: result.completion.workload == backends::WorkloadOutcome::DurationLimited,
+        duration_secs: (request.duration_secs > 0).then_some(request.duration_secs),
+        loss_reported: loss_reported(layout),
+        flamegraph_available: layout.stacks_folded().is_file() || layout.flamegraph_svg().is_file(),
+        lane,
+    }
+    .render()
+}
+
+const fn backend_label(backend: manifest::BackendName) -> &'static str {
+    match backend {
+        manifest::BackendName::Fake => "fake",
+        manifest::BackendName::LinuxPerf => "linux_perf",
+        manifest::BackendName::MacosXctrace => "macos_xctrace",
+        manifest::BackendName::MacosMallocHistory => "macos_malloc_history",
+        manifest::BackendName::Heaptrack => "heaptrack",
+        manifest::BackendName::Strace => "strace",
+        manifest::BackendName::Offcpu => "offcpu",
+        manifest::BackendName::TokioConsole => "tokio_console",
+    }
+}
+
+/// Reports loss-counter presence without summing overlapping counters.
+fn loss_reported(layout: &ArtifactLayout) -> bool {
+    let summary_loss = std::fs::read_to_string(layout.summary_json())
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .is_some_and(|value| {
+            [
+                "lost_records",
+                "lost_samples",
+                "dropped_samples",
+                "dropped_events",
+            ]
+            .iter()
+            .any(|key| {
+                value
+                    .get(*key)
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|count| count > 0)
+            })
+        });
+    let capture_loss =
+        capture::CaptureRecord::read_from_path(&layout.capture_json()).is_ok_and(|record| {
+            record.series.iter().any(|series| {
+                series
+                    .coverage
+                    .dropped_records
+                    .is_some_and(|dropped| dropped > 0)
+            })
+        });
+    summary_loss || capture_loss
 }
 
 fn dispatch_async_profile(
@@ -1136,75 +1285,6 @@ fn combined_completion(
     ))
 }
 
-fn validate_profile_target(
-    invocation: &cli::ProfileInvocation,
-    platform: &str,
-) -> backends::BackendResult<()> {
-    let attaching = invocation.pid.is_some()
-        || !invocation.tids.is_empty()
-        || invocation.threads_of_pid.is_some();
-    if attaching
-        && !(invocation.kind == cli::ProfileKind::Cpu && matches!(platform, "linux" | "macos"))
-    {
-        return Err(format!(
-            "{} profiling does not support attach targets on {platform}",
-            profile_kind_name(invocation.kind)
-        )
-        .into());
-    }
-    if invocation.offcpu_method.is_some()
-        && !matches!(
-            invocation.kind,
-            cli::ProfileKind::Offcpu | cli::ProfileKind::Async
-        )
-    {
-        return Err("--offcpu-method is only available for offcpu and async profiles".into());
-    }
-    if invocation.async_backend.is_some() && invocation.kind != cli::ProfileKind::Async {
-        return Err("--async-backend is only available for async profiles".into());
-    }
-    if invocation.tokio_console_addr.is_some() {
-        if invocation.kind != cli::ProfileKind::Async {
-            return Err("--tokio-console-addr is only available for async profiles".into());
-        }
-        if invocation.async_backend == Some(cli::AsyncBackendChoice::OsThreads) {
-            return Err(
-                "--tokio-console-addr cannot be combined with --async-backend os-threads".into(),
-            );
-        }
-        if let Some(raw_addr) = invocation.tokio_console_addr.as_deref() {
-            let endpoint = backends::async_runtime::AsyncEndpoint::parse(raw_addr)?;
-            if !invocation.command.is_empty()
-                && matches!(
-                    endpoint,
-                    backends::async_runtime::AsyncEndpoint::UnixSocket(_)
-                )
-            {
-                return Err(
-                    "Unix socket endpoints are supported for attach mode only; use http://host:port when launching a command"
-                        .into(),
-                );
-            }
-        }
-    }
-    if invocation.with_os_threads && invocation.kind != cli::ProfileKind::Async {
-        return Err("--with-os-threads is only available for async profiles".into());
-    }
-    if invocation.with_os_threads && invocation.command.is_empty() {
-        return Err("--with-os-threads requires a workload command (`-- <command>`)".into());
-    }
-    if invocation.async_backend == Some(cli::AsyncBackendChoice::TokioConsole)
-        && !invocation.with_os_threads
-        && invocation.offcpu_method.is_some()
-    {
-        return Err("--offcpu-method cannot be combined with --async-backend tokio-console".into());
-    }
-    if platform == "macos" && invocation.offcpu_method.is_some() {
-        return Err("--offcpu-method selects Linux recorders only. macOS uses System Trace".into());
-    }
-    Ok(())
-}
-
 fn select_linux_offcpu_method(
     choice: Option<cli::OffcpuChoice>,
     runner: &impl CommandRunner,
@@ -1305,16 +1385,6 @@ fn check_recorder_probe(
             output.status_code,
             String::from_utf8_lossy(&output.stderr).trim(),
         ))
-    }
-}
-
-fn profile_kind_name(kind: cli::ProfileKind) -> &'static str {
-    match kind {
-        cli::ProfileKind::Cpu => "cpu",
-        cli::ProfileKind::Memory => "memory",
-        cli::ProfileKind::Offcpu => "off-cpu",
-        cli::ProfileKind::Latency => "latency",
-        cli::ProfileKind::Async => "async",
     }
 }
 
@@ -1601,7 +1671,9 @@ fn analyze_report_for_cli(command: &FlamegraphReportArgs) -> backends::BackendRe
         .categories
         .as_ref()
         .map(|path| {
-            let json = std::fs::read_to_string(path)?;
+            let json = std::fs::read_to_string(path).map_err(|error| {
+                output::with_path_context("failed to read --categories file", path, &error)
+            })?;
             parse_category_rules(&json)
         })
         .transpose()?
@@ -1656,14 +1728,39 @@ fn dispatch_report_mode(
     };
     match mode {
         FlamegraphReportCommand::Top { .. } => {
-            render_flamegraph_entries(&top_entries(entries, limit, min_percent), json)
+            let selected = top_entries(entries, limit, min_percent);
+            if !json && selected.is_empty() {
+                return Ok(analysis::empty_top_notice(
+                    limit,
+                    min_percent,
+                    entries.len(),
+                ));
+            }
+            render_flamegraph_entries(&selected, json)
         }
         FlamegraphReportCommand::Search { pattern, .. } => {
             let found = search_entries(entries, pattern);
-            render_flamegraph_entries(&top_entries(&found, limit, min_percent), json)
+            let selected = top_entries(&found, limit, min_percent);
+            if !json && selected.is_empty() {
+                return Ok(analysis::empty_search_notice(
+                    pattern,
+                    found.len(),
+                    limit,
+                    min_percent,
+                ));
+            }
+            render_flamegraph_entries(&selected, json)
         }
         FlamegraphReportCommand::Syscalls => {
-            render_flamegraph_entries(&top_entries(&report.syscalls, limit, min_percent), json)
+            let selected = top_entries(&report.syscalls, limit, min_percent);
+            if !json && selected.is_empty() {
+                return Ok(analysis::empty_syscalls_notice(
+                    report.any_syscall_samples,
+                    limit,
+                    min_percent,
+                ));
+            }
+            render_flamegraph_entries(&selected, json)
         }
         FlamegraphReportCommand::Summary => render_flamegraph_categories(&report.categories, json),
         FlamegraphReportCommand::Diff { other, .. } => {
@@ -1690,7 +1787,9 @@ fn dispatch_report_mode(
 
 fn analyze_flamegraph_for_cli(command: &AnalyzeFlamegraphArgs) -> backends::BackendResult<String> {
     let input_path = resolve_flamegraph_input_path(&command.input)?;
-    let svg = std::fs::read_to_string(&input_path)?;
+    let svg = std::fs::read_to_string(&input_path).map_err(|error| {
+        output::with_path_context("failed to read flamegraph input", &input_path, &error)
+    })?;
     let mut report = analysis::ProfileAnalysis::from_legacy_svg(
         parse_report_lane_with_metadata(&svg, None)?,
         &input_path,
@@ -1747,7 +1846,13 @@ fn analyze_flamegraph_for_cli(command: &AnalyzeFlamegraphArgs) -> backends::Back
                 .as_deref()
                 .ok_or("other SVG is required for flamegraph diff")?;
             let other_path = resolve_flamegraph_input_path(other)?;
-            let other_svg = std::fs::read_to_string(&other_path)?;
+            let other_svg = std::fs::read_to_string(&other_path).map_err(|error| {
+                output::with_path_context(
+                    "failed to read flamegraph diff input",
+                    &other_path,
+                    &error,
+                )
+            })?;
             let other_report = analysis::ProfileAnalysis::from_legacy_svg(
                 parse_report_lane_with_metadata(&other_svg, None)?,
                 &other_path,
@@ -1785,6 +1890,10 @@ fn diff_reports(
     };
     let mut deltas = diff_flamegraphs(before_entries, after_entries, min_percent);
     deltas.truncate(limit);
+    if !json && deltas.is_empty() {
+        let identical = before_entries == after_entries;
+        return Ok(analysis::empty_diff_notice(limit, min_percent, identical));
+    }
     render_flamegraph_deltas(&deltas, json)
 }
 
@@ -1858,10 +1967,16 @@ fn summarize_artifact_dir(path: &std::path::Path, json: bool) -> backends::Backe
         } else {
             layout.summary_txt()
         };
-        return Ok(std::fs::read_to_string(summary_path)?);
+        let summary = std::fs::read_to_string(&summary_path).map_err(|error| {
+            output::with_path_context("failed to read capture summary", &summary_path, &error)
+        })?;
+        return Ok(summary);
     }
     if has_capture {
-        let capture_json = std::fs::read_to_string(layout.capture_json())?;
+        let capture_path = layout.capture_json();
+        let capture_json = std::fs::read_to_string(&capture_path).map_err(|error| {
+            output::with_path_context("failed to read capture metadata", &capture_path, &error)
+        })?;
         let record = capture::CaptureRecord::from_json_str(&capture_json)?;
         let summary = record.summarize()?;
         return if json {
@@ -1880,7 +1995,12 @@ fn summarize_artifact_dir(path: &std::path::Path, json: bool) -> backends::Backe
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             summarize_folded_artifact(&layout, json)
         }
-        Err(error) => Err(error.into()),
+        Err(error) => {
+            Err(
+                output::with_path_context("failed to read capture summary", &summary_path, &error)
+                    .into(),
+            )
+        }
     }
 }
 
@@ -1888,30 +2008,48 @@ fn summarize_folded_artifact(
     layout: &ArtifactLayout,
     json: bool,
 ) -> backends::BackendResult<String> {
-    let folded_stacks = match std::fs::read_to_string(layout.stacks_folded()) {
+    let folded_path = layout.stacks_folded();
+    let folded_stacks = match std::fs::read_to_string(&folded_path) {
         Ok(folded_stacks) => folded_stacks,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let perf_path = layout.raw_profile("perf.data");
             if perf_path.is_file() {
-                fold_perfdata_file(&perf_path)?
-            } else {
-                for raw_name in ["task-stitch.hstl", "task-stitch.jsonl"] {
-                    let stitch_path = layout.raw_profile(raw_name);
-                    if stitch_path.is_file() {
-                        return summarize_stitch_log_file(
-                            &stitch_path,
-                            &backends::task_stitch::DEFAULT_LONG_POLL_THRESHOLDS_NS,
-                            25,
-                            json,
-                        );
-                    }
-                }
-                fold_perfdata_file(&perf_path)?
+                let folded = fold_perfdata_file(&perf_path).map_err(|error| {
+                    format!("failed to fold '{}': {error}", perf_path.display())
+                })?;
+                return render_folded_summary(&folded, json);
             }
+            for raw_name in ["task-stitch.hstl", "task-stitch.jsonl"] {
+                let stitch_path = layout.raw_profile(raw_name);
+                if stitch_path.is_file() {
+                    return summarize_stitch_log_file(
+                        &stitch_path,
+                        &backends::task_stitch::DEFAULT_LONG_POLL_THRESHOLDS_NS,
+                        25,
+                        json,
+                    );
+                }
+            }
+            return Err(format!(
+                "artifact directory '{}' not found or empty: no summary, capture metadata, folded stacks, perf.data, or task stitch log to summarize",
+                layout.root().display()
+            )
+            .into());
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            return Err(output::with_path_context(
+                "failed to read folded stacks",
+                &folded_path,
+                &error,
+            )
+            .into());
+        }
     };
-    let summary = summarize_folded_stacks(&folded_stacks);
+    render_folded_summary(&folded_stacks, json)
+}
+
+fn render_folded_summary(folded_stacks: &str, json: bool) -> backends::BackendResult<String> {
+    let summary = summarize_folded_stacks(folded_stacks);
     if json {
         Ok(format!("{}\n", serde_json::to_string_pretty(&summary)?))
     } else {

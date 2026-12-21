@@ -9063,12 +9063,12 @@ mod tests {
                 let runner = NoCommands;
                 let resolver = super::SelectedObjectResolver::new(&runner, kind);
                 let request = test_request(path.to_str().unwrap(), 0x1001);
-                assert!(
-                    !resolver
+                assert_ne!(
+                    resolver
                         .resolve_base_frame_batch_with_metadata(std::slice::from_ref(&request))
                         .unwrap()[0]
-                        .frames
-                        .is_empty()
+                        .frames,
+                    [] as [String; 0]
                 );
                 assert_eq!(
                     resolver
@@ -10021,7 +10021,7 @@ mod tests {
             let snapshot = super::read_snapshot_with_size(&mut reader, bytes.len() as u64).unwrap();
             assert_eq!(snapshot, bytes);
             assert_eq!(snapshot.capacity(), bytes.len());
-            assert!(reader.bytes.is_empty());
+            assert_eq!(reader.bytes, [] as [u8; 0]);
         }
     }
 
@@ -10034,7 +10034,7 @@ mod tests {
             }
         }
         let empty = super::read_snapshot_with_size(MustNotRead, 0).unwrap();
-        assert!(empty.is_empty());
+        assert_eq!(empty, [] as [u8; 0]);
         assert_eq!(empty.capacity(), 0);
         for len in [u64::MAX, isize::MAX as u64 + 1] {
             assert!(super::read_snapshot_with_size(MustNotRead, len).is_none());
@@ -12143,8 +12143,8 @@ mod tests {
         let (metadata, _) = super::kernel_module_object_metadata(&bytes, &bytes);
         assert_eq!(metadata.text_address, None);
         assert_eq!(metadata.text_section, None);
-        assert!(metadata.maps.is_empty());
-        assert!(metadata.table_map_counts.is_empty());
+        assert_eq!(metadata.maps, [] as [super::KernelModuleSectionMap; 0]);
+        assert_eq!(metadata.table_map_counts, [] as [usize; 0]);
     }
 
     #[test]
@@ -13580,7 +13580,7 @@ mod tests {
             .resolve_frame_batch_with_metadata(&[request])
             .unwrap();
         assert_eq!(frames[0].kernel_dso, super::SymbolDsoName::Unmapped);
-        assert!(frames[0].frames.is_empty());
+        assert_eq!(frames[0].frames, [] as [String; 0]);
     }
 
     #[test]
@@ -14679,10 +14679,9 @@ mod tests {
             16,
             (elf::SymbolType(elf::STT_LOOS + 1), elf::STV_DEFAULT, false),
         );
-        assert!(
-            PerfObjectSymbolIndex::from_object_bytes(&bytes)
-                .candidates
-                .is_empty()
+        assert_eq!(
+            PerfObjectSymbolIndex::from_object_bytes(&bytes).candidates,
+            [] as [super::PerfSymbolCandidate; 0]
         );
     }
 
@@ -14717,10 +14716,9 @@ mod tests {
             b".gnu.warning",
             elf::SectionFlags(0),
         );
-        assert!(
-            PerfObjectSymbolIndex::from_object_bytes(&bytes)
-                .candidates
-                .is_empty()
+        assert_eq!(
+            PerfObjectSymbolIndex::from_object_bytes(&bytes).candidates,
+            [] as [super::PerfSymbolCandidate; 0]
         );
     }
 
@@ -14992,7 +14990,7 @@ mod tests {
             &mut names,
             vec![test_range(0, 100)],
         );
-        assert!(frame_names(&names, &isolated, 15).is_empty());
+        assert_eq!(frame_names(&names, &isolated, 15), [] as [String; 0]);
     }
 
     #[test]
@@ -15010,7 +15008,7 @@ mod tests {
         );
         assert!(!index.nodes.is_empty());
         assert!(index.nodes.iter().all(|node| !node.defining_root));
-        assert!(frame_names(&names, &index, 15).is_empty());
+        assert_eq!(frame_names(&names, &index, 15), [] as [String; 0]);
     }
 
     #[test]
@@ -15906,7 +15904,7 @@ mod tests {
                 .map(|unit| {
                     assert!(unit.frame_index.is_none());
                     let rows = unit.source_line_ranges.as_ref().unwrap();
-                    assert!(!rows.is_empty());
+                    assert_ne!(rows, &[] as &[super::PerfAddressRange]);
                     (rows.as_ptr(), rows.len(), rows.capacity())
                 })
                 .collect::<Vec<_>>()
@@ -17308,7 +17306,7 @@ mod tests {
             ]
         );
         assert_eq!(frame_names(&names, &segments, 45), ["outer", "leaf"]);
-        assert!(frame_names(&names, &segments, 115).is_empty());
+        assert_eq!(frame_names(&names, &segments, 115), [] as [String; 0]);
     }
 
     #[test]
@@ -17930,7 +17928,10 @@ mod tests {
             let resolver = CountingFrameResolver::new(vec![Vec::new()]);
             let mut cache = SymbolFrameCache::new(&resolver);
             let mapping = test_mapping_ref(path, address);
-            assert!(cache.resolve_mapping_ref(&mapping).unwrap().is_empty());
+            assert_eq!(
+                cache.resolve_mapping_ref(&mapping).unwrap(),
+                [] as [String; 0]
+            );
             assert!(cache.mapping_ref_cached(&mapping, true));
             assert_eq!(resolver.calls.get(), 1);
             assert_eq!(cache.resolved_by_mapping.frames.capacity(), 0);
@@ -17944,7 +17945,10 @@ mod tests {
                     .unwrap(),
                 None
             );
-            assert!(cache.resolve_base_mapping_ref(&mapping).unwrap().is_empty());
+            assert_eq!(
+                cache.resolve_base_mapping_ref(&mapping).unwrap(),
+                [] as [String; 0]
+            );
             assert_eq!(cache.resolved_base_by_mapping.frames.capacity(), 0);
             assert_eq!(resolver.calls.get(), 2);
         }
@@ -18208,7 +18212,7 @@ mod tests {
                     .cached_mapping_frames_with_identity(&mapping, inline)
                     .unwrap();
                 assert!(identity.is_some());
-                assert!(frames.frames.is_empty());
+                assert_eq!(frames.frames, [] as [String; 0]);
                 assert!(!std::ptr::eq(
                     frames,
                     &raw const super::UNRESOLVED_MAPPING_FRAMES
@@ -18341,7 +18345,10 @@ mod tests {
             );
         }
         assert_eq!(resolver.calls.get(), 2);
-        assert!(super::UNRESOLVED_MAPPING_FRAMES.literal_ends.is_empty());
+        assert_eq!(
+            super::UNRESOLVED_MAPPING_FRAMES.literal_ends,
+            [] as [Option<usize>; 0]
+        );
     }
 
     #[test]
@@ -18355,7 +18362,7 @@ mod tests {
                     kernel_mapping_range,
                 };
                 table.insert(key, empty_cached_table_frames());
-                assert!(table.get(&key).unwrap().frames.is_empty());
+                assert_eq!(table.get(&key).unwrap().frames, [] as [String; 0]);
                 assert!(!table.get(&key).unwrap().has_base_symbol);
             }
         }
@@ -18380,14 +18387,14 @@ mod tests {
         metadata.base_offset = Some(0);
         table.insert(key, metadata);
         let cached = table.get(&key).unwrap();
-        assert!(cached.frames.is_empty());
+        assert_eq!(cached.frames, [] as [String; 0]);
         assert!(cached.has_base_symbol);
         assert!(cached.has_inline_frames);
         assert_eq!(cached.base_offset, Some(0));
         table.insert(key, cached_table_frames("live".into(), 9));
         assert_eq!(table.get(&key).unwrap().frames, ["live"]);
         table.insert(key, empty_cached_table_frames());
-        assert!(table.get(&key).unwrap().frames.is_empty());
+        assert_eq!(table.get(&key).unwrap().frames, [] as [String; 0]);
         assert!(!table.get(&key).unwrap().has_base_symbol);
         assert_eq!(table.get(&key).unwrap().base_offset, None);
         assert!(table.frames.iter().all(|entry| entry.frames.is_empty()));
@@ -18807,7 +18814,7 @@ mod tests {
             .cached_mapping_frames_with_identity(&negative, true)
             .unwrap();
         assert!(identity.is_some());
-        assert!(frames.frames.is_empty());
+        assert_eq!(frames.frames, [] as [String; 0]);
         assert!(frames.has_inline_frames);
         assert_eq!(frames.base_offset, Some(0));
         assert!(
@@ -18839,10 +18846,10 @@ mod tests {
         };
         table.insert(user, empty_cached_table_frames());
         table.insert(kernel, cached_table_frames("kernel".into(), 2));
-        assert!(table.get(&user).unwrap().frames.is_empty());
+        assert_eq!(table.get(&user).unwrap().frames, [] as [String; 0]);
         let searches = table.user.address_searches.get();
         for _ in 0..256 {
-            assert!(table.get(&user).unwrap().frames.is_empty());
+            assert_eq!(table.get(&user).unwrap().frames, [] as [String; 0]);
             assert_eq!(table.get(&kernel).unwrap().frames, ["kernel"]);
         }
         assert_eq!(table.user.address_searches.get(), searches);
@@ -18853,8 +18860,11 @@ mod tests {
         assert_eq!(table.get(&user).unwrap().frames, ["replacement"]);
         assert_eq!(table.get(&user).unwrap().literal_ends, [Some(11)]);
         table.insert(user, empty_cached_table_frames());
-        assert!(table.get(&user).unwrap().frames.is_empty());
-        assert!(table.get(&user).unwrap().literal_ends.is_empty());
+        assert_eq!(table.get(&user).unwrap().frames, [] as [String; 0]);
+        assert_eq!(
+            table.get(&user).unwrap().literal_ends,
+            [] as [Option<usize>; 0]
+        );
         table.user.mark_unavailable(usize::MAX);
         assert_eq!(table.get(&kernel).unwrap().frames, ["kernel"]);
         table.insert(user, cached_table_frames("revived".into(), 5));
@@ -19354,7 +19364,7 @@ mod tests {
         for address in [15, 20, 35] {
             assert_eq!(frame_names(&names, &index, address), ["outer", "inline"]);
         }
-        assert!(frame_names(&names, &index, 100).is_empty());
+        assert_eq!(frame_names(&names, &index, 100), [] as [String; 0]);
     }
 
     fn assert_dwarf_legacy_offset_fault(ranges: &[u8], offset: u32) {
@@ -19392,7 +19402,7 @@ mod tests {
         for address in [6, 12] {
             assert_eq!(frame_names(&names, &index, address), ["outer", "inline"]);
         }
-        assert!(frame_names(&names, &index, 100).is_empty());
+        assert_eq!(frame_names(&names, &index, 100), [] as [String; 0]);
     }
 
     #[test]
@@ -19481,7 +19491,7 @@ mod tests {
             index.nodes[3].range_status,
             super::PerfDwarfRangeStatus::InitializationError
         );
-        assert!(index.range_errors.is_empty());
+        assert_eq!(index.range_errors, [] as [usize; 0]);
         for address in [0, 20, 99] {
             assert_eq!(frame_names(&names, &index, address), ["outer"]);
         }
@@ -19523,7 +19533,7 @@ mod tests {
                 ["outer", "bad_ranges"]
             );
         }
-        assert!(frame_names(&names, &index, 100).is_empty());
+        assert_eq!(frame_names(&names, &index, 100), [] as [String; 0]);
     }
 
     #[test]
@@ -19581,7 +19591,7 @@ mod tests {
                 "{form:?}"
             );
             assert_eq!(frame_names(&names, &index, 20), ["outer"], "{form:?}");
-            assert!(index.range_errors.is_empty());
+            assert_eq!(index.range_errors, [] as [usize; 0]);
         }
     }
 
@@ -19653,7 +19663,7 @@ mod tests {
         assert_eq!(index.nodes.len(), 2);
         assert_eq!(index.segments.len(), 1);
         assert_eq!(index.segments[0].range, test_range(10, 20));
-        assert!(frame_names(&names, &index, 15).is_empty());
+        assert_eq!(frame_names(&names, &index, 15), [] as [String; 0]);
         assert!(perf_dwarf_frame_names_from_index(&index, &names.names, 20, None).is_none());
     }
 
@@ -20465,7 +20475,7 @@ mod tests {
                 .resolve_base_frame_batch_with_metadata(std::slice::from_ref(&request))
                 .unwrap(),
         ] {
-            assert!(frames[0].frames.is_empty());
+            assert_eq!(frames[0].frames, [] as [String; 0]);
             assert_eq!(frames[0].kernel_dso, super::SymbolDsoName::Unmapped);
         }
         assert_eq!(backend_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
@@ -20514,7 +20524,7 @@ mod tests {
                 .resolve_base_frame_batch_with_metadata(&[request])
                 .unwrap(),
         ] {
-            assert!(frames[0].frames.is_empty());
+            assert_eq!(frames[0].frames, [] as [String; 0]);
             assert_eq!(frames[0].kernel_dso, super::SymbolDsoName::Unmapped);
         }
     }
@@ -20533,7 +20543,7 @@ mod tests {
                 resolver.resolve_base_frame_batch_with_metadata(std::slice::from_ref(&request))
             }
             .unwrap();
-            assert!(frames[0].frames.is_empty());
+            assert_eq!(frames[0].frames, [] as [String; 0]);
         }
     }
 
@@ -20554,7 +20564,10 @@ mod tests {
         let resolver = GapResolver;
         let mut cache = SymbolFrameCache::new(&resolver);
         let first = test_mapping_ref("/bin/gap", 0x10);
-        assert!(cache.resolve_mapping_ref(&first).unwrap().is_empty());
+        assert_eq!(
+            cache.resolve_mapping_ref(&first).unwrap(),
+            [] as [String; 0]
+        );
         let second = ResolvedMappingRef {
             relative_address: 0x20,
             ..first.clone()
@@ -20645,12 +20658,9 @@ mod tests {
             let mut cache = SymbolFrameCache::new(&resolver);
             let mut first = test_mapping_ref("[demo]", 0x10);
             first.build_id = Some(&[1, 2]);
-            assert!(
-                cache
-                    .resolve_cached_mapping(&first, inline)
-                    .unwrap()
-                    .frames
-                    .is_empty()
+            assert_eq!(
+                cache.resolve_cached_mapping(&first, inline).unwrap().frames,
+                [] as [String; 0]
             );
             let second = ResolvedMappingRef {
                 relative_address: 0x1010,
@@ -20662,12 +20672,12 @@ mod tests {
                     inline,
                 )
                 .unwrap();
-            assert!(
+            assert_eq!(
                 cache
                     .resolve_cached_mapping(&second, inline)
                     .unwrap()
-                    .frames
-                    .is_empty()
+                    .frames,
+                [] as [String; 0]
             );
         }
     }
@@ -20681,15 +20691,24 @@ mod tests {
         let resolver = super::RustAddr2lineResolver::new();
         let mut cache = SymbolFrameCache::new(&resolver);
         let mapping = test_mapping_ref(&path, 0x10);
-        assert!(cache.resolve_mapping_ref(&mapping).unwrap().is_empty());
+        assert_eq!(
+            cache.resolve_mapping_ref(&mapping).unwrap(),
+            [] as [String; 0]
+        );
         let unseen = ResolvedMappingRef {
             relative_address: 0x20,
             ..mapping
         };
         assert!(cache.mapping_ref_cached(&unseen, true));
         assert!(cache.mapping_ref_cached(&unseen, false));
-        assert!(cache.resolve_mapping_ref(&unseen).unwrap().is_empty());
-        assert!(cache.resolve_base_mapping_ref(&unseen).unwrap().is_empty());
+        assert_eq!(
+            cache.resolve_mapping_ref(&unseen).unwrap(),
+            [] as [String; 0]
+        );
+        assert_eq!(
+            cache.resolve_base_mapping_ref(&unseen).unwrap(),
+            [] as [String; 0]
+        );
         assert_eq!(cache.resolved_by_mapping.user.len(), 0);
         assert_eq!(cache.resolved_base_by_mapping.user.len(), 0);
         assert_eq!(cache.resolved_by_mapping.frames.capacity(), 0);
@@ -20834,12 +20853,12 @@ mod tests {
             assert!(resolver.core_ready.get());
             assert!(cache.kernel_cursor_hint.is_none());
             assert!(cache.replaced_kernel_entries.is_empty());
-            assert!(
+            assert_eq!(
                 cache
                     .resolve_cached_mapping(&module, inline)
                     .unwrap()
-                    .frames
-                    .is_empty()
+                    .frames,
+                [] as [String; 0]
             );
             let positive_ptr = cache
                 .resolve_cached_mapping(&positive, inline)
@@ -20887,12 +20906,12 @@ mod tests {
             cache.finish_kernel_cursor();
             cache.finish_kernel_sample();
             for inline in [false, true] {
-                assert!(
+                assert_eq!(
                     cache
                         .resolve_cached_mapping(&module, inline)
                         .unwrap()
-                        .frames
-                        .is_empty()
+                        .frames,
+                    [] as [String; 0]
                 );
             }
         }

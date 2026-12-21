@@ -219,10 +219,9 @@ fn offcpu_workload_preserves_native_shell_missing_executable_failure() {
         .profile(&request)
         .unwrap();
     assert_eq!(result.manifest.exit_status, native.status.code());
-    assert!(
-        !std::fs::read(result.layout.stderr_log())
-            .unwrap()
-            .is_empty()
+    assert_ne!(
+        std::fs::read(result.layout.stderr_log()).unwrap(),
+        [] as [u8; 0]
     );
 }
 

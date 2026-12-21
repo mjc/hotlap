@@ -14,7 +14,8 @@ fn main() {
         Ok(exit_code) => exit_code,
         Err(error) => {
             if let Ok(mut stderr) = CliWriter::stderr() {
-                let _ = writeln!(stderr, "error: {error}");
+                let _ = stderr.write_all(hotlap::output::format_cli_error(&*error).as_bytes());
+                let _ = stderr.flush();
             }
             1
         }

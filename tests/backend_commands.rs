@@ -278,7 +278,10 @@ fn builds_macos_xctrace_record_command() {
             "--serve"
         ]
     );
-    assert!(command.env.is_empty());
+    assert_eq!(
+        command.env,
+        [] as [(std::string::String, std::string::String); 0]
+    );
     assert!(command.interactive);
 }
 
