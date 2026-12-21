@@ -892,7 +892,6 @@ fn resolve_directory_input(dir: &Path, lane: Option<&str>) -> io::Result<Resolve
         Some(value) => Some(validate_manifest_header(&layout.run_json(), value)?),
         None => None,
     };
-    let summary_json = read_optional_json(&layout.summary_json())?;
     let (missing_declared, unrecognized_declared) =
         collect_declared_folded(dir, manifest_header.as_ref())?;
 
@@ -909,11 +908,11 @@ fn resolve_directory_input(dir: &Path, lane: Option<&str>) -> io::Result<Resolve
         {
             return build_folded_resolution(
                 dir,
+                &layout,
                 path,
                 Some(lane_id),
                 lane_id,
                 run_json.as_ref(),
-                summary_json.as_ref(),
             );
         }
         if !missing_declared.is_empty() {
@@ -950,11 +949,11 @@ fn resolve_directory_input(dir: &Path, lane: Option<&str>) -> io::Result<Resolve
             let expose_lane = is_multi_lane || lane_id != "os_threads";
             return build_folded_resolution(
                 dir,
+                &layout,
                 path,
                 expose_lane.then_some(lane_id),
                 lane_id,
                 run_json.as_ref(),
-                summary_json.as_ref(),
             );
         }
     }
@@ -980,14 +979,21 @@ fn resolve_directory_input(dir: &Path, lane: Option<&str>) -> io::Result<Resolve
 
 fn build_folded_resolution(
     dir: &Path,
+    layout: &ArtifactLayout,
     path: &Path,
     reported_lane: Option<&str>,
     lane_id: &str,
     run_json: Option<&serde_json::Value>,
-    summary_json: Option<&serde_json::Value>,
 ) -> io::Result<ResolvedAnalysisInput> {
-    let (source, capabilities, warnings) =
-        build_dir_metadata(dir, path, reported_lane, lane_id, run_json, summary_json)?;
+    let summary_json = read_optional_json(&layout.summary_json())?;
+    let (source, capabilities, warnings) = build_dir_metadata(
+        dir,
+        path,
+        reported_lane,
+        lane_id,
+        run_json,
+        summary_json.as_ref(),
+    )?;
     Ok(ResolvedAnalysisInput::FoldedStacks {
         path: path.to_path_buf(),
         source,
@@ -1186,9 +1192,18 @@ fn looks_like_svg(path: &Path) -> io::Result<bool> {
     let read = file.read(&mut buffer)?;
     let prefix = String::from_utf8_lossy(&buffer[..read]);
     let trimmed = prefix.trim_start_matches('\u{feff}').trim_start();
-    Ok(trimmed.starts_with("<svg")
-        || trimmed.starts_with("<?xml")
-        || trimmed.starts_with("<!DOCTYPE svg"))
+    let has_tag_boundary = |rest: &str, allow_close: bool| {
+        rest.starts_with([' ', '\t', '\r', '\n', '>']) || (allow_close && rest.starts_with('/'))
+    };
+    Ok(trimmed
+        .strip_prefix("<svg")
+        .is_some_and(|rest| has_tag_boundary(rest, true))
+        || trimmed
+            .strip_prefix("<?xml")
+            .is_some_and(|rest| rest.starts_with([' ', '\t', '\r', '\n', '?']))
+        || trimmed
+            .strip_prefix("<!DOCTYPE svg")
+            .is_some_and(|rest| has_tag_boundary(rest, false)))
 }
 
 fn build_dir_metadata(

@@ -906,3 +906,26 @@ fn round_two_quantity_dual_isolation_and_standalone_deannotate() {
     let blank_report = analyze_input(blank_unit_dir.path(), None).unwrap();
     assert_eq!(blank_report.source.unit, "nanoseconds");
 }
+
+#[test]
+fn extensionless_svg_sniff_and_svg_only_summary_sidecar() {
+    let native_dir = tempfile::tempdir().unwrap();
+    // Extensionless folded file starting with `<svg::` stays folded, not SVG.
+    let svg_symbol = native_dir.path().join("extensionless_folded");
+    std::fs::write(&svg_symbol, "<svg::Node as core::fmt::Display>::fmt 1\n").unwrap();
+    assert!(matches!(
+        hotlap::analysis::resolve_analysis_input(&svg_symbol, None).unwrap(),
+        hotlap::analysis::ResolvedAnalysisInput::FoldedStacks { .. }
+    ));
+    // Corrupt summary.json does not block SVG-only directory fallback.
+    let svg_only_dir = tempfile::tempdir().unwrap();
+    write_svg(
+        &svg_only_dir.path().join("flamegraph.svg"),
+        &["app;work 10"],
+    );
+    std::fs::write(svg_only_dir.path().join("summary.json"), "{broken json").unwrap();
+    assert!(matches!(
+        hotlap::analysis::resolve_analysis_input(svg_only_dir.path(), None).unwrap(),
+        hotlap::analysis::ResolvedAnalysisInput::LegacySvg { .. }
+    ));
+}
