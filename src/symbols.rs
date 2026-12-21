@@ -1181,6 +1181,7 @@ struct CoreLoadContext {
 struct NativeOrdinary {
     core: FrozenCoreTable,
     modules: FxHashMap<String, ModuleSymbols>,
+    bpf: ModuleSymbols,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1397,12 +1398,20 @@ impl NativePrepared {
         context: Option<&CoreLoadContext>,
     ) -> NativeOrdinary {
         let mut modules = FxHashMap::<String, ModuleSymbols>::default();
+        let mut bpf = ModuleSymbols::default();
         // symbol.c:986-1150 keeps the current destination across discarded
         // rows. A later core child has end zero and supplies no MAIN symbols.
         let mut destination = NativeDestination::Main;
         for id in self.tree.indices_in_order() {
             let row = Self::borrow_row(&self.rows[id], source);
             if let Some(module) = row.module {
+                // Retain [bpf] symbols separately for unmapped kernel-mode
+                // fallback even when `context.modules` only lists MMAP2
+                // modules, without altering perf's destination state machine.
+                if module == "[bpf]" {
+                    bpf.index
+                        .insert_ascending(row.address, row.end, Arc::from(row.name));
+                }
                 if destination != NativeDestination::Module(module) {
                     if let Some(context) = context {
                         if context
@@ -1445,6 +1454,7 @@ impl NativePrepared {
         NativeOrdinary {
             core: self.freeze(),
             modules,
+            bpf,
         }
     }
 }
@@ -1568,8 +1578,7 @@ impl LiveKallsymsSnapshot {
     fn resolve_bpf_symbol(&self, address: u64) -> Option<String> {
         if let Some(ordinary) = self.ordinary.get() {
             return ordinary
-                .modules
-                .get("[bpf]")?
+                .bpf
                 .resolve_module_with_offset_in_range(address, None);
         }
         // Inspect prepared rows without finalizing `ordinary` before the core
@@ -13732,6 +13741,24 @@ mod tests {
         assert_eq!(
             matching.resolve_unmapped_kernel_bpf_symbol(0xffff_ffff_bb60_0010),
             None
+        );
+        // Even after ordinary() is finalized with context.modules excluding
+        // "[bpf]" (as happens after earlier kernel/module frames on real
+        // perf.data), unmapped [bpf] lookup must keep working.
+        let mut context_modules = super::FxHashSet::default();
+        context_modules.insert("[autofs4]".to_string());
+        let context = super::CoreLoadContext {
+            modules: Some(context_modules),
+            ..super::CoreLoadContext::default()
+        };
+        let ordinary = matching
+            .live_kallsyms_snapshot()
+            .unwrap()
+            .ordinary(Some(&context));
+        assert!(!ordinary.modules.contains_key("[bpf]"));
+        assert_eq!(
+            matching.resolve_unmapped_kernel_bpf_symbol(bpf_ip),
+            Some("bpf_prog_6144bc3db46d80b4_sd_fw_egress+0x24".to_string())
         );
 
         let mismatched = super::PerfSymbolResolver::from_object_resolver(UnavailableObjectResolver)
