@@ -353,6 +353,477 @@ struct MergedStacks<'a> {
     delta_max: u128,
 }
 
+/// One independent flamegraph lane rendered inside a multi-lane SVG.
+///
+/// Each lane keeps its own scope, unit label, and 0–100% width scale so
+/// incompatible measurements (for example, OS-thread samples and task poll
+/// nanoseconds) are never summed together.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FlamegraphLane {
+    pub id: String,
+    pub title: String,
+    pub scope: String,
+    pub unit: String,
+    pub count_name: String,
+    pub folded_stacks: String,
+}
+
+const MULTI_LANE_VIEWER_JS: &str = r#"
+"use strict";
+var detailsEl, searchEl, matchedEl;
+var lanes = [];
+var currentSearch = null;
+var isSearching = false;
+
+function init(evt) {
+    detailsEl = document.getElementById("details");
+    searchEl = document.getElementById("search");
+    matchedEl = document.getElementById("matched");
+    var els = document.getElementsByClassName("lane-frames");
+    for (var l = 0; l < els.length; l++) {
+        var laneEl = els[l];
+        var laneId = laneEl.getAttribute("data-lane-id") || ("lane-" + l);
+        var unzoomEl = document.getElementById("unzoom-" + laneId);
+        var lane = {
+            id: laneId,
+            el: laneEl,
+            scope: laneEl.getAttribute("data-scope") || laneId,
+            countName: laneEl.getAttribute("data-count-name") || "samples",
+            unzoomEl: unzoomEl,
+            groups: []
+        };
+        var children = laneEl.children;
+        for (var i = 0; i < children.length; i++) {
+            var g = children[i];
+            var rect = g.getElementsByTagName("rect")[0];
+            var text = g.getElementsByTagName("text")[0];
+            var title = g.getElementsByTagName("title")[0];
+            if (!rect) continue;
+            g.setAttribute("data-orig-x", rect.getAttribute("x") || "0%");
+            g.setAttribute("data-orig-w", rect.getAttribute("width") || "0%");
+            g.setAttribute("data-orig-fill", rect.getAttribute("fill") || "");
+            if (text) {
+                g.setAttribute("data-orig-tx", text.getAttribute("x") || "0%");
+                g.setAttribute("data-orig-text", text.textContent || "");
+            }
+            if (title) g.setAttribute("data-title", title.textContent || "");
+            (function(activeLane) {
+                g.addEventListener("mouseover", function(e) { onFrameOver(activeLane, e.currentTarget); });
+                g.addEventListener("mouseout", onFrameOut);
+                g.addEventListener("click", function(e) { onFrameClick(activeLane, e.currentTarget); });
+            })(lane);
+            lane.groups.push(g);
+        }
+        if (unzoomEl) {
+            (function(activeLane) {
+                unzoomEl.addEventListener("click", function() { resetLaneZoom(activeLane); });
+            })(lane);
+        }
+        lanes.push(lane);
+    }
+    if (searchEl) searchEl.addEventListener("click", toggleSearch);
+    window.addEventListener("keydown", function(e) {
+        if (e.key === "/" || (e.key === "f" && (e.ctrlKey || e.metaKey))) {
+            e.preventDefault();
+            promptSearch();
+        } else if (e.key === "Escape") {
+            if (isSearching) {
+                clearSearch();
+            } else {
+                for (var k = 0; k < lanes.length; k++) resetLaneZoom(lanes[k]);
+            }
+        }
+    });
+}
+
+function frameTitle(g) { return g.getAttribute("data-title") || ""; }
+function frameName(g) {
+    var title = frameTitle(g);
+    var idx = title.lastIndexOf(" (");
+    return idx >= 0 ? title.slice(0, idx) : title;
+}
+
+function onFrameOver(lane, g) {
+    if (detailsEl) detailsEl.textContent = "[" + lane.scope + "] " + frameTitle(g);
+}
+function onFrameOut() {
+    if (detailsEl) detailsEl.textContent = " ";
+}
+
+function updateLabel(lane, g, widthPct) {
+    var text = g.getElementsByTagName("text")[0];
+    if (!text) return;
+    var name = frameName(g);
+    if (name === "all") { text.textContent = ""; return; }
+    var frameAreaWidth = parseFloat(lane.el.getAttribute("width")) || 1180;
+    var charWidthPct = 100.0 * fontsize * fontwidth / frameAreaWidth;
+    var fit = Math.floor(widthPct / charWidthPct);
+    if (fit < 3) text.textContent = "";
+    else if (name.length <= fit) text.textContent = name;
+    else text.textContent = name.slice(0, fit - 2) + "..";
+}
+
+function onFrameClick(lane, target) {
+    var rect = target.getElementsByTagName("rect")[0];
+    if (!rect) return;
+    var zStart = parseFloat(rect.getAttribute("fg:x"));
+    var zWidth = parseFloat(rect.getAttribute("fg:w"));
+    var zY = parseFloat(rect.getAttribute("y"));
+    if (!isFinite(zStart) || !isFinite(zWidth) || zWidth <= 0) return;
+    var zEnd = zStart + zWidth;
+    var total = parseFloat(lane.el.getAttribute("total_samples"));
+    if (zStart === 0 && zWidth === total) { resetLaneZoom(lane); return; }
+    var textOffsetPct = 100.0 * 3.0 / (parseFloat(lane.el.getAttribute("width")) || 1180);
+    for (var i = 0; i < lane.groups.length; i++) {
+        var g = lane.groups[i];
+        var r = g.getElementsByTagName("rect")[0];
+        var t = g.getElementsByTagName("text")[0];
+        var x = parseFloat(r.getAttribute("fg:x"));
+        var w = parseFloat(r.getAttribute("fg:w"));
+        var y = parseFloat(r.getAttribute("y"));
+        var end = x + w;
+        g.classList.remove("hide", "parent");
+        var isAncestor = y > zY;
+        if (isAncestor && x <= zStart && end >= zEnd) {
+            g.classList.add("parent");
+            r.setAttribute("x", "0.0000%");
+            r.setAttribute("width", "100.0000%");
+            if (t) t.setAttribute("x", textOffsetPct.toFixed(4) + "%");
+            updateLabel(lane, g, 100.0);
+        } else if (!isAncestor && end > zStart && x < zEnd) {
+            var nx1 = Math.max(0.0, (x - zStart) / zWidth * 100.0);
+            var nx2 = Math.min(100.0, (end - zStart) / zWidth * 100.0);
+            var nw = Math.max(0.0, nx2 - nx1);
+            r.setAttribute("x", nx1.toFixed(4) + "%");
+            r.setAttribute("width", nw.toFixed(4) + "%");
+            if (t) t.setAttribute("x", (nx1 + textOffsetPct).toFixed(4) + "%");
+            updateLabel(lane, g, nw);
+        } else {
+            g.classList.add("hide");
+        }
+    }
+    if (lane.unzoomEl) lane.unzoomEl.classList.remove("hide");
+    if (isSearching) applySearch(currentSearch);
+}
+
+function resetLaneZoom(lane) {
+    for (var i = 0; i < lane.groups.length; i++) {
+        var g = lane.groups[i];
+        var r = g.getElementsByTagName("rect")[0];
+        var t = g.getElementsByTagName("text")[0];
+        g.classList.remove("hide", "parent");
+        r.setAttribute("x", g.getAttribute("data-orig-x"));
+        r.setAttribute("width", g.getAttribute("data-orig-w"));
+        if (t) {
+            t.setAttribute("x", g.getAttribute("data-orig-tx"));
+            t.textContent = g.getAttribute("data-orig-text");
+        }
+    }
+    if (lane.unzoomEl) lane.unzoomEl.classList.add("hide");
+    if (isSearching) applySearch(currentSearch);
+}
+
+function toggleSearch() { if (isSearching) clearSearch(); else promptSearch(); }
+function promptSearch() {
+    var term = prompt("Enter a search term (regexp allowed)", currentSearch || "");
+    if (term === null || term === "") { clearSearch(); return; }
+    applySearch(term);
+}
+function clearSearch() {
+    isSearching = false;
+    currentSearch = null;
+    for (var l = 0; l < lanes.length; l++) {
+        var groups = lanes[l].groups;
+        for (var i = 0; i < groups.length; i++) {
+            var r = groups[i].getElementsByTagName("rect")[0];
+            if (r) r.setAttribute("fill", groups[i].getAttribute("data-orig-fill"));
+        }
+    }
+    if (searchEl) { searchEl.textContent = "Search"; searchEl.classList.remove("show"); }
+    if (matchedEl) matchedEl.textContent = "";
+}
+function applySearch(term) {
+    var re;
+    try { re = new RegExp(term, "i"); } catch (e) { return; }
+    isSearching = true;
+    currentSearch = term;
+    var summary = [];
+    for (var l = 0; l < lanes.length; l++) {
+        var lane = lanes[l];
+        var intervals = [];
+        for (var i = 0; i < lane.groups.length; i++) {
+            var g = lane.groups[i];
+            var r = g.getElementsByTagName("rect")[0];
+            var name = frameName(g);
+            if (!g.classList.contains("hide") && name !== "all" && re.test(name)) {
+                r.setAttribute("fill", searchcolor);
+                var sx = parseFloat(r.getAttribute("x"));
+                var sw = parseFloat(r.getAttribute("width"));
+                if (isFinite(sx) && isFinite(sw) && sw > 0) intervals.push([sx, sx + sw]);
+            } else {
+                r.setAttribute("fill", g.getAttribute("data-orig-fill"));
+            }
+        }
+        intervals.sort(function(a, b) { return a[0] - b[0]; });
+        var covered = 0.0, prevEnd = -1.0;
+        for (var j = 0; j < intervals.length; j++) {
+            var start = Math.max(intervals[j][0], prevEnd);
+            if (intervals[j][1] > start) { covered += intervals[j][1] - start; prevEnd = intervals[j][1]; }
+        }
+        summary.push(lane.scope + " " + covered.toFixed(1) + "%");
+    }
+    if (searchEl) { searchEl.textContent = "Reset Search"; searchEl.classList.add("show"); }
+    if (matchedEl) matchedEl.textContent = "Matched: " + summary.join(" | ");
+}
+"#;
+
+/// Renders one or more independent flamegraph lanes stacked vertically in one
+/// SVG document with per-lane scopes, units, zoom, and cross-lane search.
+///
+/// # Errors
+///
+/// Returns an `io::Error` when no lane contains valid stacks or writing fails.
+#[allow(clippy::too_many_lines)]
+pub fn render_multi_lane_flamegraph<W: Write>(
+    options: &RenderOptions,
+    lanes: &[FlamegraphLane],
+    mut writer: W,
+) -> io::Result<()> {
+    struct PreparedLane<'a> {
+        lane: &'a FlamegraphLane,
+        kept: Vec<TimedFrame<'a>>,
+        total_time: u64,
+        delta_max: u128,
+        depthmax: usize,
+        header_y: usize,
+        frames_y: usize,
+        frames_height: usize,
+    }
+
+    validate_render_options(options)?;
+    let font_size = options.font_size;
+    let subtitle_height = if options.subtitle.is_some() {
+        font_size * 2
+    } else {
+        0
+    };
+    let top_pad = font_size * 3 + subtitle_height + 8;
+    let lane_header_height = font_size * 2 + 4;
+    let lane_gap = 20;
+    let bottom_pad = font_size * 2 + 12;
+    let image_width = options.image_width;
+    let frames_width = image_width.saturating_sub(2 * XPAD);
+    let frames_width_f64 = usize_as_f64(frames_width.max(1));
+    let text_x_offset_pct = 100.0 * 3.0 / frames_width_f64;
+    let char_width_pct = 100.0 * usize_as_f64(font_size) * options.font_width / frames_width_f64;
+
+    let mut prepared = Vec::new();
+    let mut cursor_y = top_pad;
+
+    for lane in lanes {
+        let mut cleaned: Vec<&str> = lane
+            .folded_stacks
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("# "))
+            .collect();
+        cleaned.sort_unstable();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let merged = merge_frames(&cleaned, false)?;
+        if merged.total_time == 0 {
+            continue;
+        }
+        let timemax_f64 = count_as_f64(merged.total_time);
+        let minwidth_time = options.min_width * timemax_f64 / 100.0;
+        let mut kept = Vec::new();
+        let mut depthmax = 0usize;
+        for frame in merged.frames {
+            let width = frame.end_time.saturating_sub(frame.start_time);
+            if count_as_f64(width) >= minwidth_time {
+                depthmax = depthmax.max(frame.depth);
+                kept.push(frame);
+            }
+        }
+        let frames_height = (depthmax + 1) * options.frame_height;
+        let header_y = cursor_y + font_size + 4;
+        let frames_y = cursor_y + lane_header_height;
+        cursor_y = frames_y + frames_height + lane_gap;
+        prepared.push(PreparedLane {
+            lane,
+            kept,
+            total_time: merged.total_time,
+            delta_max: merged.delta_max,
+            depthmax,
+            header_y,
+            frames_y,
+            frames_height,
+        });
+    }
+
+    if prepared.is_empty() {
+        write_error_svg(options, &mut writer)?;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "No stack counts found",
+        ));
+    }
+
+    let image_height = cursor_y.saturating_sub(lane_gap) + bottom_pad;
+    let details_y = image_height - (bottom_pad / 2);
+    let title_y = font_size * 2;
+    let subtitle_y = font_size * 4;
+    let controls_y = font_size * 2;
+    let font_type = escape_xml(&options.font_type);
+    let uicolor = escape_xml(&options.uicolor);
+    let title = escape_xml(&options.title);
+    let searchcolor_js = escape_js_string(&options.search_color);
+
+    write!(
+        writer,
+        r#"<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg version="1.1" width="{image_width}" height="{image_height}" onload="init(evt)" viewBox="0 0 {image_width} {image_height}" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:fg="http://github.com/jonhoo/inferno">
+<defs>
+    <linearGradient id="background" y1="0" y2="1" x1="0" x2="0">
+        <stop stop-color="{BACKGROUND_TOP}" offset="5%"/>
+        <stop stop-color="{BACKGROUND_BOTTOM}" offset="95%"/>
+    </linearGradient>
+</defs>
+<style type="text/css">
+    text {{ font-family:{font_type}; font-size:{font_size}px; fill:{uicolor}; }}
+    #title {{ text-anchor:middle; font-size:17px; }}
+    #subtitle {{ text-anchor:middle; font-size:12px; fill:#a0a0a0; }}
+    .lane-title {{ font-size:13px; font-weight:bold; }}
+    .lane-unzoom {{ opacity:0.6; cursor:pointer; text-anchor:end; }}
+    .lane-unzoom:hover {{ opacity:1.0; }}
+    #search {{ opacity:0.5; cursor:pointer; }}
+    #search:hover, #search.show {{ opacity:1.0; }}
+    #matched {{ text-anchor:end; }}
+    .lane-frames > *:hover {{ stroke:black; stroke-width:0.5; cursor:pointer; }}
+    .hide {{ display:none; }}
+    .parent {{ opacity:0.5; }}
+</style>
+<script type="text/ecmascript"><![CDATA[
+var fontsize = {font_size};
+var fontwidth = {font_width};
+var xpad = {XPAD};
+var searchcolor = "{searchcolor_js}";
+{MULTI_LANE_VIEWER_JS}]]></script>
+<rect x="0" y="0" width="100%" height="{image_height}" fill="url(#background)"/>
+<text id="title" x="50%" y="{title_y}">{title}</text>
+"#,
+        font_width = options.font_width,
+    )?;
+    if let Some(subtitle) = &options.subtitle {
+        writeln!(
+            writer,
+            r#"<text id="subtitle" x="50%" y="{subtitle_y}">{}</text>"#,
+            escape_xml(subtitle)
+        )?;
+    }
+    let search_x = image_width.saturating_sub(XPAD);
+    writeln!(
+        writer,
+        r#"<text id="search" x="{search_x}" y="{controls_y}" text-anchor="end">Search</text>
+<text id="details" x="{XPAD}" y="{details_y}"> </text>
+<text id="matched" x="{search_x}" y="{details_y}" text-anchor="end"> </text>"#
+    )?;
+
+    let mut label_buf = String::new();
+    let mut title_buf = String::new();
+    for item in prepared {
+        let lane = item.lane;
+        let lane_id = escape_xml(&lane.id);
+        let lane_scope = escape_xml(&lane.scope);
+        let lane_unit = escape_xml(&lane.unit);
+        let lane_count = escape_xml(&lane.count_name);
+        let lane_title = escape_xml(&lane.title);
+        let timemax_f64 = count_as_f64(item.total_time);
+        let widthpertime_pct = 100.0 / timemax_f64;
+
+        writeln!(
+            writer,
+            r#"<text class="lane-title" x="{XPAD}" y="{header_y}">{lane_title} [{lane_scope} · {lane_unit}]</text>
+<text id="unzoom-{lane_id}" class="lane-unzoom hide" x="{search_x}" y="{header_y}">Reset Zoom</text>
+<svg class="lane-frames" data-lane-id="{lane_id}" data-scope="{lane_scope}" data-unit="{lane_unit}" data-count-name="{lane_count}" x="{XPAD}" y="{frames_y}" width="{frames_width}" height="{frames_height}" total_samples="{timemax}">"#,
+            header_y = item.header_y,
+            frames_y = item.frames_y,
+            frames_height = item.frames_height,
+            timemax = item.total_time,
+        )?;
+        for frame in item.kept {
+            let samples = frame.end_time - frame.start_time;
+            let x1_pct = count_as_f64(frame.start_time) * widthpertime_pct;
+            let w_pct = count_as_f64(samples) * widthpertime_pct;
+            let y1 = item
+                .frames_height
+                .saturating_sub((frame.depth + 1) * options.frame_height)
+                .saturating_add(FRAMEPAD);
+            let y2 = item
+                .frames_height
+                .saturating_sub(frame.depth * options.frame_height);
+            let rect_height = y2.saturating_sub(y1);
+            let text_x_pct = x1_pct + text_x_offset_pct;
+            let text_y = 3.0 + usize_as_f64(y1 + y2) / 2.0;
+            let is_root = frame.function.is_empty() && frame.depth == 0;
+            let decoded;
+            let display_name = if is_root {
+                "all"
+            } else if matches!(lane.id.as_str(), "tasks_busy" | "tasks_scheduled")
+                || (lane.id == "stitched_os_threads" && frame.function.starts_with("[task] "))
+            {
+                decoded = crate::folded::task_frame_text(frame.function);
+                &decoded
+            } else {
+                deannotate(frame.function)
+            };
+            let samples_txt = format_grouped_samples(samples, options.factor);
+            title_buf.clear();
+            if is_root {
+                let _ = write!(title_buf, "all ({samples_txt} {lane_count}, 100%)");
+            } else {
+                let pct = 100.0 * count_as_f64(samples) / timemax_f64;
+                let _ = write!(
+                    title_buf,
+                    "{} ({samples_txt} {lane_count}, {pct:.2}%)",
+                    escape_xml(display_name)
+                );
+            }
+            let (r, g, b) = frame_color(
+                frame.function,
+                display_name,
+                frame.delta,
+                item.delta_max,
+                options.negate_differentials,
+            );
+            label_buf.clear();
+            if !is_root && char_width_pct > 0.0 {
+                let fitchars = f64_to_usize_trunc(w_pct / char_width_pct);
+                if fitchars >= 3 {
+                    if display_name.chars().count() <= fitchars {
+                        label_buf.push_str(&escape_xml(display_name));
+                    } else {
+                        let truncated: String = display_name.chars().take(fitchars - 2).collect();
+                        label_buf.push_str(&escape_xml(&truncated));
+                        label_buf.push_str("..");
+                    }
+                }
+            }
+            writeln!(
+                writer,
+                r#"<g><title>{title_buf}</title><rect x="{x1_pct:.4}%" y="{y1}" width="{w_pct:.4}%" height="{rect_height}" fill="rgb({r},{g},{b})" rx="2" ry="2" fg:x="{start}" fg:w="{samples}"/><text x="{text_x_pct:.4}%" y="{text_y:.2}">{label_buf}</text></g>"#,
+                start = frame.start_time,
+            )?;
+        }
+        let _ = item.depthmax;
+        writeln!(writer, "</svg>")?;
+    }
+
+    writeln!(writer, "</svg>")
+}
+
 /// Renders folded stack text from a reader into an SVG flamegraph.
 ///
 /// # Errors
@@ -453,7 +924,7 @@ where
         .collect::<Vec<_>>();
     cleaned.sort_unstable();
 
-    let merged = merge_frames(&cleaned)?;
+    let merged = merge_frames(&cleaned, true)?;
     if merged.total_time == 0 {
         write_error_svg(options, &mut writer)?;
         return Err(io::Error::new(
@@ -465,7 +936,7 @@ where
     write_flamegraph_svg(options, &merged, &mut writer)
 }
 
-fn merge_frames<'a>(lines: &[&'a str]) -> io::Result<MergedStacks<'a>> {
+fn merge_frames<'a>(lines: &[&'a str], allow_diff: bool) -> io::Result<MergedStacks<'a>> {
     let mut frames = Vec::new();
     let mut last: Vec<&'a str> = Vec::new();
     let mut open: Vec<OpenFrame> = Vec::new();
@@ -474,7 +945,7 @@ fn merge_frames<'a>(lines: &[&'a str]) -> io::Result<MergedStacks<'a>> {
     let mut delta_max = 0_u128;
 
     for &line in lines {
-        let Some((stack, nsamples, delta)) = parse_folded_line(line) else {
+        let Some((stack, nsamples, delta)) = parse_folded_line(line, allow_diff) else {
             continue;
         };
         if let Some(d) = delta {
@@ -554,12 +1025,13 @@ fn merge_frames<'a>(lines: &[&'a str]) -> io::Result<MergedStacks<'a>> {
     })
 }
 
-fn parse_folded_line(line: &str) -> Option<(&str, u64, Option<i128>)> {
+fn parse_folded_line(line: &str, allow_diff: bool) -> Option<(&str, u64, Option<i128>)> {
     let (rest, last_tok) = rfind_samples(line)?;
     let samples = parse_nsamples(last_tok)?;
     let trimmed_rest = rest.trim_end();
 
-    if let Some((prev_rest, prev_tok)) = rfind_samples(trimmed_rest)
+    if allow_diff
+        && let Some((prev_rest, prev_tok)) = rfind_samples(trimmed_rest)
         && let Some(original_samples) = parse_nsamples(prev_tok)
     {
         let stack = prev_rest.trim_end();
@@ -1121,6 +1593,51 @@ mod tests {
             assert!(native_text.contains("Custom &lt;Title&gt; &amp; Co"));
             assert!(native_text.contains("Sub &lt;title&gt;"));
         }
+    }
+
+    #[test]
+    fn renders_multi_lane_svg_with_independent_scopes_and_units() {
+        let lanes = vec![
+            super::FlamegraphLane {
+                id: "os_threads".to_owned(),
+                title: "OS Worker Threads".to_owned(),
+                scope: "os_threads".to_owned(),
+                unit: "microseconds".to_owned(),
+                count_name: "us".to_owned(),
+                folded_stacks: "tokio-rt-worker;park_timeout 800\ntokio-rt-worker;epoll_wait 200\n"
+                    .to_owned(),
+            },
+            super::FlamegraphLane {
+                id: "tasks_busy".to_owned(),
+                title: "Tokio Tasks (Busy)".to_owned(),
+                scope: "tasks_busy".to_owned(),
+                unit: "nanoseconds".to_owned(),
+                count_name: "ns".to_owned(),
+                folded_stacks: "tokio;completed;src/main.rs:42;db_query 5000000\n".to_owned(),
+            },
+        ];
+        let mut svg = Vec::new();
+        super::render_multi_lane_flamegraph(
+            &RenderOptions {
+                title: "Dual Profile".to_owned(),
+                factor: 2.0,
+                ..RenderOptions::default()
+            },
+            &lanes,
+            &mut svg,
+        )
+        .expect("multi-lane svg");
+        let text = String::from_utf8(svg).expect("utf-8");
+        assert!(text.contains(r#"data-lane-id="os_threads""#));
+        assert!(text.contains(r#"data-lane-id="tasks_busy""#));
+        assert!(text.contains("total_samples=\"1000\""));
+        assert!(text.contains("total_samples=\"5000000\""));
+        assert!(text.contains("OS Worker Threads [os_threads · microseconds]"));
+        assert!(text.contains("Tokio Tasks (Busy) [tasks_busy · nanoseconds]"));
+        assert!(text.contains("all (2,000 us, 100%)"));
+        assert!(text.contains("x=\"0.2542%\""));
+        assert!(!text.contains("+ 2 * xpad"));
+        assert!(text.contains("all (10,000,000 ns, 100%)"));
     }
 
     #[test]

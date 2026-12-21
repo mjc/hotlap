@@ -34,6 +34,7 @@ pub enum CliCommand {
     Offcpu(RunArgs),
     #[command(alias = "syscalls")]
     Latency(RunArgs),
+    /// Profile async worker-thread scheduling (or task-level runtime metrics when enabled).
     Async(RunArgs),
     Profile(ProfileArgs),
     /// Report hotspots and category coverage from an Inferno flamegraph SVG.
@@ -101,6 +102,14 @@ pub enum OffcpuChoice {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum AsyncBackendChoice {
+    Auto,
+    OsThreads,
+    TokioConsole,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum PerfCallGraph {
     Fp,
@@ -141,6 +150,19 @@ pub struct RunArgs {
     /// Override automatic blocked-time recorder selection.
     #[arg(long, value_enum)]
     pub offcpu_method: Option<OffcpuChoice>,
+    /// Select async profiling backend (`auto`, `os-threads`, or `tokio-console`).
+    #[arg(long, value_enum)]
+    pub async_backend: Option<AsyncBackendChoice>,
+    /// Connect to an existing async runtime profiling endpoint (`http://...` or `file://localhost/...`).
+    #[arg(
+        long = "async-endpoint",
+        alias = "tokio-console-addr",
+        conflicts_with_all = ["pid", "tids", "threads_of_pid"]
+    )]
+    pub tokio_console_addr: Option<String>,
+    /// Capture OS worker-thread scheduling alongside async task profiling into one multi-lane flamegraph.
+    #[arg(long)]
+    pub with_os_threads: bool,
     #[arg(long)]
     pub out: Option<PathBuf>,
 
@@ -177,13 +199,16 @@ pub struct RunArgs {
     #[arg(long, default_value_t = DEFAULT_PROFILE_DURATION_SECS)]
     pub duration_secs: u32,
 
-    #[arg(last = true, required_unless_present_any = ["pid", "tids", "threads_of_pid"])]
+    #[arg(last = true, required_unless_present_any = ["pid", "tids", "threads_of_pid", "tokio_console_addr"])]
     pub command: Vec<String>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct ProfileInvocation {
     pub offcpu_method: Option<OffcpuChoice>,
+    pub async_backend: Option<AsyncBackendChoice>,
+    pub tokio_console_addr: Option<String>,
+    pub with_os_threads: bool,
     pub kind: ProfileKind,
     pub out: Option<PathBuf>,
     pub name: Option<String>,
@@ -211,6 +236,9 @@ impl CliCommand {
             Self::Async(args) => Some(ProfileInvocation::from_run(ProfileKind::Async, args)),
             Self::Profile(args) => Some(ProfileInvocation {
                 offcpu_method: args.offcpu_method,
+                async_backend: args.async_backend,
+                tokio_console_addr: args.tokio_console_addr.clone(),
+                with_os_threads: args.with_os_threads,
                 kind: args.kind,
                 out: args.out.clone(),
                 name: args.name.clone(),
@@ -266,6 +294,9 @@ impl ProfileInvocation {
     fn from_run(kind: ProfileKind, args: &RunArgs) -> Self {
         Self {
             offcpu_method: args.offcpu_method,
+            async_backend: args.async_backend,
+            tokio_console_addr: args.tokio_console_addr.clone(),
+            with_os_threads: args.with_os_threads,
             kind,
             out: args.out.clone(),
             name: args.name.clone(),
@@ -285,7 +316,11 @@ impl ProfileInvocation {
 }
 
 pub(crate) fn profile_symbols_enabled(kind: ProfileKind, no_symbols: bool) -> bool {
-    !no_symbols && matches!(kind, ProfileKind::Cpu | ProfileKind::Offcpu)
+    !no_symbols
+        && matches!(
+            kind,
+            ProfileKind::Cpu | ProfileKind::Offcpu | ProfileKind::Async
+        )
 }
 
 #[derive(Debug, Args)]
@@ -293,6 +328,19 @@ pub struct ProfileArgs {
     /// Override automatic blocked-time recorder selection.
     #[arg(long, value_enum)]
     pub offcpu_method: Option<OffcpuChoice>,
+    /// Select async profiling backend (`auto`, `os-threads`, or `tokio-console`).
+    #[arg(long, value_enum)]
+    pub async_backend: Option<AsyncBackendChoice>,
+    /// Connect to an existing async runtime profiling endpoint (`http://...` or `file://localhost/...`).
+    #[arg(
+        long = "async-endpoint",
+        alias = "tokio-console-addr",
+        conflicts_with_all = ["pid", "tids", "threads_of_pid"]
+    )]
+    pub tokio_console_addr: Option<String>,
+    /// Capture OS worker-thread scheduling alongside async task profiling into one multi-lane flamegraph.
+    #[arg(long)]
+    pub with_os_threads: bool,
     #[arg(long, value_enum, default_value_t = ProfileKind::Cpu)]
     pub kind: ProfileKind,
 
@@ -332,7 +380,7 @@ pub struct ProfileArgs {
     #[arg(long, default_value_t = DEFAULT_PROFILE_DURATION_SECS)]
     pub duration_secs: u32,
 
-    #[arg(last = true, required_unless_present_any = ["pid", "tids", "threads_of_pid"])]
+    #[arg(last = true, required_unless_present_any = ["pid", "tids", "threads_of_pid", "tokio_console_addr"])]
     pub command: Vec<String>,
 }
 
@@ -421,6 +469,10 @@ pub struct SummarizeArgs {
 
 #[derive(Debug, Args)]
 pub struct FlamegraphReportArgs {
+    /// Select one measurement in a multi-lane SVG (for example, `tasks_busy`).
+    #[arg(long, global = true)]
+    pub lane: Option<String>,
+
     pub input: PathBuf,
 
     #[arg(long, global = true)]

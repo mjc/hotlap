@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+use crate::backends::ProfileCompletion;
 use crate::cli::{PerfCallGraph, PerfEvent, ProfileKind};
 use crate::parsers::xctrace::XctraceWeightUnit;
 use crate::symbols::SymbolizerKind;
@@ -17,6 +18,7 @@ pub enum BackendName {
     Heaptrack,
     Strace,
     Offcpu,
+    TokioConsole,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -27,6 +29,14 @@ pub struct RequestedControls {
     pub symbols: bool,
     pub symbolizer: SymbolizerKind,
     pub duration_secs: u32,
+}
+
+/// Both recorder results and the CLI status for the combined capture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct DualCompletion {
+    pub tasks: ProfileCompletion,
+    pub os_threads: ProfileCompletion,
+    pub exit_code: u8,
 }
 
 /// Native recorder configuration and observed export units, not CLI defaults.
@@ -41,6 +51,15 @@ pub enum NativeMeasurement {
     Xctrace {
         template: String,
         weight_unit: XctraceWeightUnit,
+    },
+    AsyncRuntime {
+        runtime: String,
+        collector: String,
+        scope: String,
+        unit: String,
+        method: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dual_completion: Option<DualCompletion>,
     },
 }
 

@@ -30,7 +30,7 @@ use cli::{
 };
 use flamegraph::analysis::{
     FlamegraphCategory, FlamegraphDelta, FlamegraphEntry, FlamegraphProfile, categorize_profile,
-    diff_flamegraphs, parse_category_rules, parse_flamegraph, search_entries, top_entries,
+    diff_flamegraphs, parse_category_rules, parse_report_lane, search_entries, top_entries,
 };
 use flamegraph::{BuiltinFlamegraphRenderer, FlamegraphRenderer, FlamegraphRequest};
 pub use output::{CliOutput, write_cli_output};
@@ -452,26 +452,15 @@ where
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from("hotlap-runs/latest"));
     validate_profile_target(&invocation, platform)?;
-    let offcpu_method = if matches!(
-        invocation.kind,
-        cli::ProfileKind::Offcpu | cli::ProfileKind::Async
-    ) && platform == "linux"
-    {
-        Some(match invocation.offcpu_method {
-            Some(cli::OffcpuChoice::PerfSched) => OffcpuMethod::PerfSched,
-            Some(cli::OffcpuChoice::Bpftrace) => OffcpuMethod::Bpftrace,
-            None => match probe_perf_sched(runner) {
-                Ok(()) => OffcpuMethod::PerfSched,
-                Err(perf_error) => {
-                    probe_bpftrace_offcpu(runner).map_err(|bpf_error| format!("blocked-time profiling needs a usable native recorder: perf: {perf_error}; bpftrace: {bpf_error}"))?;
-                    OffcpuMethod::Bpftrace
-                }
-            },
-        })
+    let offcpu_method = if invocation.kind == cli::ProfileKind::Offcpu && platform == "linux" {
+        Some(select_linux_offcpu_method(
+            invocation.offcpu_method,
+            runner,
+        )?)
     } else {
         None
     };
-    let request = ProfileRequest {
+    let mut request = ProfileRequest {
         kind: invocation.kind,
         command: invocation.command,
         out_dir,
@@ -487,15 +476,14 @@ where
         threads_of_pid: invocation.threads_of_pid,
         duration_secs: invocation.duration_secs,
         offcpu_method,
+        async_backend: invocation.async_backend,
+        tokio_console_addr: invocation.tokio_console_addr,
     };
     let result = match request.kind {
         cli::ProfileKind::Cpu if platform == "linux" => {
             LinuxPerfBackend::with_renderer(runner, flamegraph_renderer).profile(&request)?
         }
-        cli::ProfileKind::Cpu
-        | cli::ProfileKind::Latency
-        | cli::ProfileKind::Offcpu
-        | cli::ProfileKind::Async
+        cli::ProfileKind::Cpu | cli::ProfileKind::Latency | cli::ProfileKind::Offcpu
             if platform == "macos" =>
         {
             MacosXctraceBackend::new(runner).profile(&request)?
@@ -509,9 +497,16 @@ where
         cli::ProfileKind::Memory if platform == "linux" => {
             HeaptrackBackend::new(runner).profile(&request)?
         }
-        cli::ProfileKind::Offcpu | cli::ProfileKind::Async if platform == "linux" => {
+        cli::ProfileKind::Offcpu if platform == "linux" => {
             OffcpuBackend::new(runner).profile(&request)?
         }
+        cli::ProfileKind::Async => dispatch_async_profile(
+            &mut request,
+            invocation.offcpu_method,
+            invocation.with_os_threads,
+            runner,
+            platform,
+        )?,
         kind => {
             return Err(format!(
                 "{} profiling is not supported on {platform}",
@@ -530,6 +525,578 @@ where
         stderr: String::new(),
         exit_code,
     })
+}
+
+fn dispatch_async_profile(
+    request: &mut ProfileRequest,
+    offcpu_choice: Option<cli::OffcpuChoice>,
+    with_os_threads: bool,
+    runner: &impl CommandRunner,
+    platform: &str,
+) -> backends::BackendResult<backends::ProfileResult> {
+    if with_os_threads {
+        return run_dual_async_profile(request, offcpu_choice, runner, platform);
+    }
+    let choice = request
+        .async_backend
+        .unwrap_or(cli::AsyncBackendChoice::Auto);
+    let mut fallback_reason = None;
+    let mut result = match choice {
+        cli::AsyncBackendChoice::OsThreads => {
+            run_async_os_threads(request, offcpu_choice, runner, platform)?
+        }
+        cli::AsyncBackendChoice::Auto => {
+            let (res, reason) = dispatch_auto_async(request, offcpu_choice, runner, platform)?;
+            fallback_reason = reason;
+            res
+        }
+        explicit @ cli::AsyncBackendChoice::TokioConsole => {
+            if offcpu_choice.is_some() {
+                return Err(
+                    "--offcpu-method cannot be combined with --async-backend tokio-console".into(),
+                );
+            }
+            if let Some(collector) = backends::async_collectors()
+                .iter()
+                .find(|collector| collector.backend_choice() == explicit)
+            {
+                collector.collect(request)?
+            } else {
+                return Err(
+                    "tokio-console profiling requires building hotlap with `--features tokio-console`; install with `cargo install hotlap --features tokio-console` or pass `--async-backend os-threads`"
+                        .into(),
+                );
+            }
+        }
+    };
+    if let Some(reason) = fallback_reason {
+        result
+            .manifest
+            .diagnostics
+            .push(format!("fallback: {reason}"));
+        result.manifest.fallback_reason = Some(reason);
+        std::fs::write(
+            result.layout.run_json(),
+            serde_json::to_string_pretty(&result.manifest)?,
+        )?;
+    }
+    Ok(result)
+}
+
+fn dispatch_auto_async(
+    request: &mut ProfileRequest,
+    offcpu_choice: Option<cli::OffcpuChoice>,
+    runner: &impl CommandRunner,
+    platform: &str,
+) -> backends::BackendResult<(backends::ProfileResult, Option<String>)> {
+    if let Some(raw_addr) = request.tokio_console_addr.as_deref() {
+        let endpoint = backends::async_runtime::AsyncEndpoint::parse(raw_addr)?;
+        if !request.command.is_empty()
+            && matches!(
+                endpoint,
+                backends::async_runtime::AsyncEndpoint::UnixSocket(_)
+            )
+        {
+            return Err(
+                "Unix socket endpoints are supported for attach mode only; use http://host:port when launching a command"
+                    .into(),
+            );
+        }
+    }
+    if offcpu_choice.is_some() && request.tokio_console_addr.is_none() {
+        let reason =
+            "explicit --offcpu-method requested; using OS worker-thread profiling".to_owned();
+        let res = run_async_os_threads(request, offcpu_choice, runner, platform)?;
+        return Ok((res, Some(reason)));
+    }
+    let mut selected = None;
+    let mut unavailable_reasons = Vec::new();
+    for collector in backends::async_collectors() {
+        match collector.probe(request) {
+            backends::async_runtime::AsyncProbeResult::Available { .. } => {
+                selected = Some(*collector);
+                break;
+            }
+            backends::async_runtime::AsyncProbeResult::Unavailable { reason, .. } => {
+                unavailable_reasons.push(reason);
+            }
+        }
+    }
+    if let Some(collector) = selected {
+        if offcpu_choice.is_some() {
+            return Err(format!(
+                "--offcpu-method cannot be combined with {} async profiling",
+                collector.runtime().as_str()
+            )
+            .into());
+        }
+        return Ok((collector.collect(request)?, None));
+    }
+    let reason = if unavailable_reasons.is_empty() {
+        match backends::async_runtime::probe_tokio_console(request) {
+            backends::async_runtime::AsyncProbeResult::Available { .. } => {
+                "hotlap built without `tokio-console` feature".to_owned()
+            }
+            backends::async_runtime::AsyncProbeResult::Unavailable { reason, .. } => reason,
+        }
+    } else {
+        unavailable_reasons.join("; ")
+    };
+    let full_reason = format!("{reason}; using OS worker-thread profiling");
+    let res = run_async_os_threads(request, offcpu_choice, runner, platform)?;
+    Ok((res, Some(full_reason)))
+}
+
+fn run_dual_async_profile(
+    request: &mut ProfileRequest,
+    offcpu_choice: Option<cli::OffcpuChoice>,
+    runner: &impl CommandRunner,
+    platform: &str,
+) -> backends::BackendResult<backends::ProfileResult> {
+    if request.command.is_empty() {
+        return Err(
+            "--with-os-threads requires a workload command (`-- <command>`); cannot pair OS-thread recording with endpoint-only attach"
+                .into(),
+        );
+    }
+    let choice = request
+        .async_backend
+        .unwrap_or(cli::AsyncBackendChoice::TokioConsole);
+    let collector = backends::async_collectors()
+        .iter()
+        .copied()
+        .find(|c| choice == cli::AsyncBackendChoice::Auto || c.backend_choice() == choice)
+        .ok_or(
+            "--with-os-threads requires an async task collector (build hotlap with `--features tokio-console`)",
+        )?;
+    if matches!(choice, cli::AsyncBackendChoice::OsThreads) {
+        return Err("--with-os-threads cannot be combined with --async-backend os-threads".into());
+    }
+    if request.duration_secs == 0 {
+        return Err("--duration-secs must be positive for dual capture".into());
+    }
+    if platform == "linux" {
+        if offcpu_choice == Some(cli::OffcpuChoice::PerfSched) {
+            return Err("perf-sched has no folded stacks for --with-os-threads; use --offcpu-method bpftrace".into());
+        }
+        probe_bpftrace_offcpu(runner).map_err(|err| {
+            format!("--with-os-threads requires a usable bpftrace recorder on Linux: {err}")
+        })?;
+    }
+    let (endpoint_url, bind_value) =
+        resolve_dual_tcp_endpoint(request.tokio_console_addr.as_deref())?;
+
+    let private = tempfile::tempdir()?;
+    let pid_path = private.path().join("workload.pid");
+    let os_out = std::path::absolute(&request.out_dir)?.join("os_threads");
+    let os_stitch_log = os_out.join(backends::task_stitch::STITCH_LOG_FILE);
+    let mut os_request = request.clone();
+    os_request.out_dir.clone_from(&os_out);
+    let mut wrapped_command = vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        r#"printf '%s\n' "$$" > "$1" || exit 1; shift; exec "$@""#.to_owned(),
+        "hotlap-dual".to_owned(),
+        pid_path.to_string_lossy().into_owned(),
+        "env".to_owned(),
+        format!("TOKIO_CONSOLE_BIND={bind_value}"),
+        format!(
+            "{}={}",
+            backends::task_stitch::STITCH_LOG_ENV,
+            os_stitch_log.display()
+        ),
+    ];
+    wrapped_command.extend(request.command.iter().cloned());
+    os_request.command = wrapped_command;
+
+    let mut attach_request = request.clone();
+    attach_request.command.clear();
+    attach_request.tokio_console_addr = Some(endpoint_url);
+
+    let (os_result, mut task_result) = collect_dual(collector, &attach_request, &pid_path, || {
+        if platform == "macos" {
+            MacosXctraceBackend::for_dual_capture(runner).profile(&os_request)
+        } else {
+            run_async_os_threads(
+                &mut os_request,
+                Some(cli::OffcpuChoice::Bpftrace),
+                runner,
+                platform,
+            )
+        }
+    })?;
+    merge_dual_async_artifacts(
+        request,
+        &os_result,
+        &mut task_result,
+        &os_stitch_log,
+        runner,
+        platform,
+    )?;
+    Ok(task_result)
+}
+
+fn collect_dual(
+    collector: &dyn backends::async_runtime::AsyncCollector,
+    request: &ProfileRequest,
+    pid_path: &std::path::Path,
+    run_os: impl FnOnce() -> backends::BackendResult<backends::ProfileResult>,
+) -> backends::BackendResult<(backends::ProfileResult, backends::ProfileResult)> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct NotifyOnDrop<'a>(&'a AtomicBool);
+    impl Drop for NotifyOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let os_done = AtomicBool::new(false);
+    let task_failed = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let task_handle = scope.spawn(|| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                collector.collect_dual(request, pid_path, &os_done)
+            }))
+            .unwrap_or_else(|_| Err("async task collector thread panicked".into()));
+            if !os_done.load(Ordering::Acquire)
+                && !result
+                    .as_ref()
+                    .is_ok_and(|r| r.completion.exit_code() == Ok(0))
+            {
+                task_failed.store(true, Ordering::Release);
+            }
+            result
+        });
+        let os = {
+            let _notify = NotifyOnDrop(&os_done);
+            process::with_peer_failure(Arc::clone(&task_failed), run_os)
+        };
+        let task = task_handle
+            .join()
+            .map_err(|_| "async task collector thread panicked")?;
+        if task_failed.load(Ordering::Acquire) && os.is_err() {
+            let task = task?;
+            return Err(format!(
+                "Tokio task capture failed; see {}",
+                task.layout.tool_errors_log().display()
+            )
+            .into());
+        }
+        Ok((os?, task?))
+    })
+}
+
+fn resolve_dual_tcp_endpoint(raw: Option<&str>) -> backends::BackendResult<(String, String)> {
+    let (url, bind) = if let Some(addr) = raw {
+        let endpoint = backends::async_runtime::AsyncEndpoint::parse(addr)?;
+        let backends::async_runtime::AsyncEndpoint::Tcp(url) = endpoint else {
+            return Err(
+                "Unix socket endpoints are not supported with --with-os-threads; use http://host:port"
+                    .into(),
+            );
+        };
+        let bind = url.strip_prefix("http://").unwrap_or(&url).to_owned();
+        (url, bind)
+    } else {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        drop(listener);
+        let bind = addr.to_string();
+        (format!("http://{bind}"), bind)
+    };
+    let addrs = std::net::ToSocketAddrs::to_socket_addrs(bind.as_str())?.collect::<Vec<_>>();
+    let chosen = addrs
+        .first()
+        .ok_or_else(|| format!("no addresses for {url}"))?;
+    for addr in &addrs {
+        if addr.port() == 0 {
+            return Err("dual capture requires a nonzero endpoint port".into());
+        }
+        if std::net::TcpStream::connect_timeout(addr, std::time::Duration::from_millis(100)).is_ok()
+            || std::net::TcpListener::bind(addr)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+        {
+            return Err(format!(
+                "endpoint {url} is already in use; choose a free address for --with-os-threads"
+            )
+            .into());
+        }
+    }
+    // Pin both sides to the same resolution even when localhost is dual-stack.
+    Ok((format!("http://{chosen}"), chosen.to_string()))
+}
+
+fn detect_os_threads_lane_unit(os_dir: &std::path::Path) -> (String, String) {
+    if let Ok(text) = std::fs::read_to_string(os_dir.join("run.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(unit) = val["measurement"]["weight_unit"].as_str()
+    {
+        return (unit.to_owned(), unit.to_owned());
+    }
+    if let Ok(text) = std::fs::read_to_string(os_dir.join("summary.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(unit) = val["weight_unit"].as_str()
+    {
+        return (unit.to_owned(), unit.to_owned());
+    }
+    ("samples".to_owned(), "samples".to_owned())
+}
+
+fn try_stitch_macos_xctrace(
+    os_layout: &artifacts::ArtifactLayout,
+    layout: &artifacts::ArtifactLayout,
+    stitch_log_path: &std::path::Path,
+    runner: &impl CommandRunner,
+) -> Result<(String, backends::task_stitch::StitchStats), String> {
+    let index = backends::task_stitch::TaskStitchIndex::from_path(stitch_log_path)
+        .map_err(|err| format!("failed to read task stitch log: {err}"))?;
+    if index.is_empty() {
+        return Err("task stitch log contains no poll intervals".to_owned());
+    }
+    let trace_path = os_layout.raw_profile("xctrace.trace");
+    let toc_out = runner
+        .run(
+            &process::CommandSpec::new("xctrace")
+                .finalization()
+                .args(["export", "--input"])
+                .arg(trace_path.display().to_string())
+                .arg("--toc"),
+        )
+        .map_err(|err| format!("failed to run xctrace export --toc: {err}"))?;
+    if toc_out.status_code != Some(0) {
+        return Err(format!(
+            "xctrace export --toc exited with {:?}: {}",
+            toc_out.status_code,
+            String::from_utf8_lossy(&toc_out.stderr)
+        ));
+    }
+    let toc_xml = std::str::from_utf8(&toc_out.stdout)
+        .map_err(|err| format!("xctrace --toc output is not valid UTF-8: {err}"))?;
+    let start_ns = backends::task_stitch::parse_xctrace_toc_start_ns(toc_xml)
+        .ok_or_else(|| "missing <start-date> in xctrace --toc output".to_owned())?;
+    let thread_state_xml = std::fs::read_to_string(os_layout.raw_profile("xctrace.xml"))
+        .map_err(|err| format!("failed to read thread-state XML: {err}"))?;
+    let switch_sample_xml =
+        std::fs::read_to_string(os_layout.raw_profile("xctrace-context-switch-sample.xml"))
+            .map_err(|err| format!("failed to read context-switch-sample XML: {err}"))?;
+    let target_pid = std::fs::read_to_string(os_layout.root().join("xctrace-target.pid"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let (folded, stats) = backends::task_stitch::stitch_xctrace_trace(
+        start_ns,
+        &thread_state_xml,
+        &switch_sample_xml,
+        &index,
+        target_pid,
+    )?;
+    if !folded.trim().is_empty() {
+        std::fs::write(layout.stacks_stitched_folded(), &folded)
+            .map_err(|err| format!("failed to write stitched folded stacks: {err}"))?;
+    }
+    Ok((folded, stats))
+}
+
+fn collect_stitched_lane(
+    os_layout: &artifacts::ArtifactLayout,
+    task_result: &mut backends::ProfileResult,
+    os_stitch_log: &std::path::Path,
+    runner: &impl CommandRunner,
+    platform: &str,
+) -> backends::BackendResult<Option<crate::flamegraph::render::FlamegraphLane>> {
+    if !os_stitch_log.is_file()
+        || !std::fs::metadata(os_stitch_log).is_ok_and(|meta| meta.len() > 0)
+    {
+        return Ok(None);
+    }
+    let layout = &task_result.layout;
+    let dst = layout.raw_profile("task-stitch.jsonl");
+    if std::fs::rename(os_stitch_log, &dst).is_err() {
+        std::fs::copy(os_stitch_log, &dst)?;
+    }
+    if !task_result.manifest.artifacts.contains(&dst) {
+        task_result.manifest.artifacts.push(dst.clone());
+    }
+    if platform != "macos" {
+        return Ok(None);
+    }
+    match try_stitch_macos_xctrace(os_layout, layout, &dst, runner) {
+        Ok((stitched_folded, stats)) => {
+            task_result.manifest.diagnostics.push(format!(
+                "task stitch: intervals={} matched_samples={} stitched_ns={} total_blocked_ns={}",
+                stats.intervals_loaded,
+                stats.matched_samples,
+                stats.stitched_ns,
+                stats.total_blocked_ns
+            ));
+            if stitched_folded.trim().is_empty() {
+                return Ok(None);
+            }
+            let stitched_path = layout.stacks_stitched_folded();
+            if !task_result.manifest.artifacts.contains(&stitched_path) {
+                task_result.manifest.artifacts.push(stitched_path);
+            }
+            Ok(Some(crate::flamegraph::render::FlamegraphLane {
+                id: "stitched_os_threads".to_owned(),
+                title: "OS Worker Threads (Tokio Tasks Stitched)".to_owned(),
+                scope: "stitched_os_threads".to_owned(),
+                unit: "nanoseconds".to_owned(),
+                count_name: "ns".to_owned(),
+                folded_stacks: stitched_folded,
+            }))
+        }
+        Err(err) => {
+            task_result
+                .manifest
+                .diagnostics
+                .push(format!("task stitch skipped: {err}"));
+            Ok(None)
+        }
+    }
+}
+
+fn merge_dual_async_artifacts(
+    request: &ProfileRequest,
+    os_result: &backends::ProfileResult,
+    task_result: &mut backends::ProfileResult,
+    os_stitch_log: &std::path::Path,
+    runner: &impl CommandRunner,
+    platform: &str,
+) -> backends::BackendResult<()> {
+    let mut lanes = Vec::new();
+    if let Some(stitched_lane) = collect_stitched_lane(
+        &os_result.layout,
+        task_result,
+        os_stitch_log,
+        runner,
+        platform,
+    )? {
+        lanes.push(stitched_lane);
+    }
+    let layout = &task_result.layout;
+    let os_stacks_src = os_result.layout.stacks_folded();
+    if let Ok(os_folded) = std::fs::read_to_string(&os_stacks_src)
+        && !os_folded.trim().is_empty()
+    {
+        let os_stacks_dst = layout.stacks_folded();
+        std::fs::write(&os_stacks_dst, &os_folded)?;
+        if !task_result.manifest.artifacts.contains(&os_stacks_dst) {
+            task_result.manifest.artifacts.push(os_stacks_dst);
+        }
+        let (unit, count_name) = detect_os_threads_lane_unit(os_result.layout.root());
+        lanes.push(crate::flamegraph::render::FlamegraphLane {
+            id: "os_threads".to_owned(),
+            title: "OS Worker Threads".to_owned(),
+            scope: backends::ASYNC_OS_THREADS_SCOPE.to_owned(),
+            unit,
+            count_name,
+            folded_stacks: os_folded,
+        });
+    }
+    for (id, title, path) in [
+        (
+            "tasks_busy",
+            "Tokio Tasks (Busy poll time)",
+            layout.stacks_tasks_busy_folded(),
+        ),
+        (
+            "tasks_scheduled",
+            "Tokio Tasks (Scheduled queue wait)",
+            layout.stacks_tasks_scheduled_folded(),
+        ),
+    ] {
+        if let Ok(folded) = std::fs::read_to_string(&path)
+            && !folded.trim().is_empty()
+        {
+            lanes.push(crate::flamegraph::render::FlamegraphLane {
+                id: id.to_owned(),
+                title: title.to_owned(),
+                scope: id.to_owned(),
+                unit: "nanoseconds".to_owned(),
+                count_name: "ns".to_owned(),
+                folded_stacks: folded,
+            });
+        }
+    }
+    if !lanes.is_empty() {
+        let flamegraph_path = layout.flamegraph_svg();
+        let req = crate::flamegraph::MultiLaneFlamegraphRequest {
+            title: request
+                .name
+                .clone()
+                .unwrap_or_else(|| "Hot Lap Async (OS Threads + Tokio Tasks)".to_owned()),
+            subtitle: Some(
+                "Each lane uses its own independent scale; do not sum across lanes.".to_owned(),
+            ),
+            lanes,
+            output: flamegraph_path.clone(),
+        };
+        crate::flamegraph::BuiltinFlamegraphRenderer.render_lanes(&req)?;
+        if !task_result.manifest.artifacts.contains(&flamegraph_path) {
+            task_result.manifest.artifacts.push(flamegraph_path);
+        }
+    }
+    finalize_dual_manifest(request, os_result, task_result)
+}
+
+fn finalize_dual_manifest(
+    request: &ProfileRequest,
+    os_result: &backends::ProfileResult,
+    task_result: &mut backends::ProfileResult,
+) -> backends::BackendResult<()> {
+    let layout = &task_result.layout;
+    for path in [os_result.layout.run_json(), os_result.layout.summary_json()] {
+        if path.is_file() && !task_result.manifest.artifacts.contains(&path) {
+            task_result.manifest.artifacts.push(path);
+        }
+    }
+    task_result.manifest.command.clone_from(&request.command);
+    "command_dual".clone_into(&mut task_result.manifest.record_target);
+    task_result.manifest.exit_status = os_result.manifest.exit_status;
+    task_result.manifest.diagnostics.push(
+        "dual capture: OS worker threads + Tokio tasks (separate lanes; do not sum across scopes)"
+            .to_owned(),
+    );
+    let Some(manifest::NativeMeasurement::AsyncRuntime {
+        dual_completion, ..
+    }) = &mut task_result.manifest.measurement
+    else {
+        return Err("dual capture requires an async runtime measurement".into());
+    };
+    let (completion, report) = combined_completion(task_result.completion, os_result.completion)?;
+    *dual_completion = Some(report);
+    task_result.completion = completion;
+    if task_result.completion.workload == backends::WorkloadOutcome::DurationLimited {
+        task_result
+            .manifest
+            .diagnostics
+            .push("dual capture reached the requested duration".to_owned());
+    }
+    std::fs::write(
+        layout.run_json(),
+        serde_json::to_string_pretty(&task_result.manifest)?,
+    )?;
+    Ok(())
+}
+
+fn combined_completion(
+    tasks: backends::ProfileCompletion,
+    os_threads: backends::ProfileCompletion,
+) -> backends::BackendResult<(backends::ProfileCompletion, manifest::DualCompletion)> {
+    let completion = if tasks.exit_code()? == 0 {
+        os_threads
+    } else {
+        tasks
+    };
+    Ok((
+        completion,
+        manifest::DualCompletion {
+            tasks,
+            os_threads,
+            exit_code: completion.exit_code()?,
+        },
+    ))
 }
 
 fn validate_profile_target(
@@ -556,10 +1123,92 @@ fn validate_profile_target(
     {
         return Err("--offcpu-method is only available for offcpu and async profiles".into());
     }
+    if invocation.async_backend.is_some() && invocation.kind != cli::ProfileKind::Async {
+        return Err("--async-backend is only available for async profiles".into());
+    }
+    if invocation.tokio_console_addr.is_some() {
+        if invocation.kind != cli::ProfileKind::Async {
+            return Err("--tokio-console-addr is only available for async profiles".into());
+        }
+        if invocation.async_backend == Some(cli::AsyncBackendChoice::OsThreads) {
+            return Err(
+                "--tokio-console-addr cannot be combined with --async-backend os-threads".into(),
+            );
+        }
+        if let Some(raw_addr) = invocation.tokio_console_addr.as_deref() {
+            let endpoint = backends::async_runtime::AsyncEndpoint::parse(raw_addr)?;
+            if !invocation.command.is_empty()
+                && matches!(
+                    endpoint,
+                    backends::async_runtime::AsyncEndpoint::UnixSocket(_)
+                )
+            {
+                return Err(
+                    "Unix socket endpoints are supported for attach mode only; use http://host:port when launching a command"
+                        .into(),
+                );
+            }
+        }
+    }
+    if invocation.with_os_threads && invocation.kind != cli::ProfileKind::Async {
+        return Err("--with-os-threads is only available for async profiles".into());
+    }
+    if invocation.with_os_threads && invocation.command.is_empty() {
+        return Err("--with-os-threads requires a workload command (`-- <command>`)".into());
+    }
+    if invocation.async_backend == Some(cli::AsyncBackendChoice::TokioConsole)
+        && !invocation.with_os_threads
+        && invocation.offcpu_method.is_some()
+    {
+        return Err("--offcpu-method cannot be combined with --async-backend tokio-console".into());
+    }
     if platform == "macos" && invocation.offcpu_method.is_some() {
         return Err("--offcpu-method selects Linux recorders only. macOS uses System Trace".into());
     }
     Ok(())
+}
+
+fn select_linux_offcpu_method(
+    choice: Option<cli::OffcpuChoice>,
+    runner: &impl CommandRunner,
+) -> backends::BackendResult<OffcpuMethod> {
+    Ok(match choice {
+        Some(cli::OffcpuChoice::PerfSched) => OffcpuMethod::PerfSched,
+        Some(cli::OffcpuChoice::Bpftrace) => OffcpuMethod::Bpftrace,
+        None => match probe_perf_sched(runner) {
+            Ok(()) => OffcpuMethod::PerfSched,
+            Err(perf_error) => {
+                probe_bpftrace_offcpu(runner).map_err(|bpf_error| {
+                    format!(
+                        "blocked-time profiling needs a usable native recorder: perf: {perf_error}; bpftrace: {bpf_error}"
+                    )
+                })?;
+                OffcpuMethod::Bpftrace
+            }
+        },
+    })
+}
+
+fn run_async_os_threads(
+    request: &mut ProfileRequest,
+    offcpu_choice: Option<cli::OffcpuChoice>,
+    runner: &impl CommandRunner,
+    platform: &str,
+) -> backends::BackendResult<backends::ProfileResult> {
+    if request.command.is_empty() {
+        return Err(
+            "OS worker-thread async profiling requires a workload command; pass `-- <command>` or use `--tokio-console-addr <URI>` with `--features tokio-console`"
+                .into(),
+        );
+    }
+    match platform {
+        "linux" => {
+            request.offcpu_method = Some(select_linux_offcpu_method(offcpu_choice, runner)?);
+            OffcpuBackend::new(runner).profile(request)
+        }
+        "macos" => MacosXctraceBackend::new(runner).profile(request),
+        other => Err(format!("async profiling is not supported on {other}").into()),
+    }
 }
 
 fn probe_perf_sched(runner: &impl CommandRunner) -> Result<(), String> {
@@ -892,7 +1541,7 @@ fn resolve_flamegraph_input_path(
 fn analyze_svg_report_for_cli(command: &FlamegraphReportArgs) -> backends::BackendResult<String> {
     let input_path = resolve_flamegraph_input_path(&command.input)?;
     let svg = std::fs::read_to_string(input_path)?;
-    let mut profile = parse_flamegraph(&svg)?;
+    let mut profile = parse_report_lane(&svg, command.lane.as_deref())?;
     let min_percent = command.min_percent.unwrap_or(match command.mode {
         Some(FlamegraphReportCommand::Search { .. }) => 0.0,
         Some(FlamegraphReportCommand::Diff { .. }) => 0.01,
@@ -938,7 +1587,7 @@ fn analyze_svg_report_for_cli(command: &FlamegraphReportArgs) -> backends::Backe
             FlamegraphReportCommand::Diff { other, .. } => {
                 let other_path = resolve_flamegraph_input_path(other)?;
                 let other_svg = std::fs::read_to_string(other_path)?;
-                let other_profile = parse_flamegraph(&other_svg)?;
+                let other_profile = parse_report_lane(&other_svg, command.lane.as_deref())?;
                 let other_entries = if mode.uses_self_samples() {
                     &other_profile.self_samples
                 } else {
@@ -1006,6 +1655,7 @@ fn analyze_flamegraph_for_cli(command: &AnalyzeFlamegraphArgs) -> backends::Back
         },
     };
     analyze_svg_report_for_cli(&FlamegraphReportArgs {
+        lane: None,
         input: command.input.clone(),
         json: command.json,
         limit: command.limit,
@@ -1212,6 +1862,33 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::io;
+
+    #[test]
+    fn dual_completion_preserves_failures_and_workload_exit() {
+        use backends::{ProfileCompletion, WorkloadOutcome};
+        let success = ProfileCompletion::from_recorder(Some(0), None);
+        let failed = ProfileCompletion {
+            recorder_status: Some(1),
+            workload: WorkloadOutcome::Incomplete,
+            cancellation_signal: None,
+        };
+        for status in [0, 7] {
+            let os = ProfileCompletion {
+                workload: WorkloadOutcome::Completed(status),
+                ..success
+            };
+            let (completion, report) = combined_completion(failed, os).unwrap();
+            assert_eq!(completion, failed);
+            let json = serde_json::to_value(report).unwrap();
+            assert_eq!(json["exit_code"], 1);
+            assert_eq!(json["tasks"]["workload"]["outcome"], "incomplete");
+            assert_eq!(json["os_threads"]["workload"]["exit_status"], status);
+            let (completion, report) = combined_completion(success, os).unwrap();
+            assert_eq!(completion, os);
+            assert_eq!(i32::from(report.exit_code), status);
+        }
+        assert_eq!(combined_completion(success, failed).unwrap().0, failed);
+    }
 
     struct BrokenPipeWriter;
 

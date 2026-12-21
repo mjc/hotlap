@@ -4,7 +4,9 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::artifacts::ArtifactLayout;
-use crate::backends::{BackendResult, ProfileRequest, ProfileResult, ProfilerBackend};
+use crate::backends::{
+    BackendResult, ProfileRequest, ProfileResult, ProfilerBackend, WorkloadOutcome,
+};
 use crate::cli::{
     DEFAULT_PROFILE_DURATION_SECS, DEFAULT_SAMPLE_FREQUENCY, PerfCallGraph, PerfEvent, ProfileKind,
     SymbolizerKind,
@@ -29,7 +31,11 @@ fn launch(command: CommandSpec, profiled_command: impl IntoIterator<Item = Strin
         .interactive()
 }
 
-fn launched_target(runner: &impl CommandRunner, trace: &Path) -> BackendResult<(u32, Option<i32>)> {
+fn launched_target(
+    runner: &impl CommandRunner,
+    trace: &Path,
+    limit_launch: bool,
+) -> BackendResult<(u32, WorkloadOutcome)> {
     let output = runner.run(
         &CommandSpec::new("xctrace")
             .finalization()
@@ -65,7 +71,17 @@ fn launched_target(runner: &impl CommandRunner, trace: &Path) -> BackendResult<(
         .attribute("return-exit-status")
         .map(str::parse)
         .transpose()?;
-    Ok((pid, status))
+    let timed_out = document
+        .descendants()
+        .any(|n| n.has_tag_name("end-reason") && n.text() == Some("Time limit reached"));
+    // On a normal timeout xctrace can report a killed target and a nonzero
+    // recorder status. Only the trace metadata confirms the cause.
+    let workload = if limit_launch && timed_out {
+        WorkloadOutcome::DurationLimited
+    } else {
+        status.map_or(WorkloadOutcome::Unobserved, WorkloadOutcome::Completed)
+    };
+    Ok((pid, workload))
 }
 
 fn record_command(trace_path: &Path, template: &str) -> CommandSpec {
@@ -103,12 +119,23 @@ fn export_command(trace_path: &Path, output_xml: &Path, xpath: &str) -> CommandS
 
 pub struct MacosXctraceBackend<'a, R> {
     runner: &'a R,
+    limit_launch: bool,
 }
 
 impl<'a, R> MacosXctraceBackend<'a, R> {
     #[must_use]
     pub fn new(runner: &'a R) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            limit_launch: false,
+        }
+    }
+
+    pub(crate) fn for_dual_capture(runner: &'a R) -> Self {
+        Self {
+            runner,
+            limit_launch: true,
+        }
     }
 }
 
@@ -119,7 +146,7 @@ where
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
-        validate_controls(request)?;
+        validate_controls(request, self.limit_launch)?;
 
         let (template, xpath) = match request.kind {
             ProfileKind::Cpu => ("CPU Profiler", None),
@@ -137,7 +164,7 @@ where
         layout.prepare()?;
         let trace_path = layout.raw_profile("xctrace.trace");
         let target_pid_path = layout.root().join("xctrace-target.pid");
-        let record_command = target_command(request, &trace_path, template);
+        let record_command = target_command(request, &trace_path, template, self.limit_launch);
         let xml_path = layout.raw_profile("xctrace.xml");
         let export = match xpath {
             Some(path) => export_command(&trace_path, &xml_path, path),
@@ -147,20 +174,18 @@ where
             record_and_export(self.runner, request, &layout, &record_command, &export)?;
         let switch_xml_path =
             export_switch_samples(self.runner, &layout, &trace_path, request.kind)?;
-        let (target_pid, status) = if let Some(pid) = request.pid {
-            (pid, None)
+        let (target_pid, workload) = if let Some(pid) = request.pid {
+            (pid, WorkloadOutcome::Unobserved)
         } else {
-            let target = launched_target(self.runner, &trace_path)?;
+            let target = launched_target(self.runner, &trace_path, self.limit_launch)?;
             std::fs::write(&target_pid_path, format!("{}\n", target.0))?;
             target
         };
-        let mut completion = super::ProfileCompletion::from_recorder(
-            record_output.status_code,
-            self.runner.cancellation_signal(),
-        );
-        if let Some(code) = status {
-            completion.workload = super::WorkloadOutcome::Completed(code);
-        }
+        let completion = super::ProfileCompletion {
+            workload,
+            recorder_status: record_output.status_code,
+            cancellation_signal: self.runner.cancellation_signal(),
+        };
         let switch_xml = switch_xml_path
             .as_deref()
             .map(std::fs::read_to_string)
@@ -185,7 +210,10 @@ where
             platform: "macos".to_string(),
             started_at_unix_ms,
             ended_at_unix_ms: Some(unix_ms_now()),
-            exit_status: status.or(record_output.status_code),
+            exit_status: match workload {
+                WorkloadOutcome::Unobserved => record_output.status_code,
+                _ => workload.exit_status(),
+            },
             requested_controls: request.requested_controls(),
             measurement: Some(crate::manifest::NativeMeasurement::Xctrace {
                 template: template.into(),
@@ -197,7 +225,8 @@ where
                 "command"
             }
             .into(),
-            duration_secs: request.pid.map(|_| request.duration_secs),
+            duration_secs: (request.pid.is_some() || self.limit_launch)
+                .then_some(request.duration_secs),
             tool_versions,
             artifacts: collect_manifest_artifacts(
                 &layout,
@@ -208,7 +237,7 @@ where
                 switch_xml_path,
                 wrote_flamegraph,
             ),
-            diagnostics: vec!["xctrace record/export executed".to_string()],
+            diagnostics: xctrace_diagnostics(request.kind),
         };
         std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
 
@@ -218,6 +247,18 @@ where
             completion,
         })
     }
+}
+
+fn xctrace_diagnostics(kind: ProfileKind) -> Vec<String> {
+    let mut diagnostics = vec!["xctrace record/export executed".to_string()];
+    if kind == ProfileKind::Async {
+        diagnostics.push(format!(
+            "scope: {} ({})",
+            super::ASYNC_OS_THREADS_SCOPE,
+            super::ASYNC_OS_THREADS_SCOPE_NOTE
+        ));
+    }
+    diagnostics
 }
 
 fn collect_manifest_artifacts(
@@ -313,15 +354,20 @@ fn record_and_export(
     Ok(record_output)
 }
 
-fn target_command(request: &ProfileRequest, trace_path: &Path, template: &str) -> CommandSpec {
-    let record = record_command(trace_path, template);
+fn target_command(
+    request: &ProfileRequest,
+    trace_path: &Path,
+    template: &str,
+    limit_launch: bool,
+) -> CommandSpec {
+    let mut record = record_command(trace_path, template);
+    if request.pid.is_some() || limit_launch {
+        record = record
+            .arg("--time-limit")
+            .arg(format!("{}s", request.duration_secs));
+    }
     let record_command = if let Some(pid) = request.pid {
-        record.args([
-            "--time-limit".into(),
-            format!("{}s", request.duration_secs),
-            "--attach".into(),
-            pid.to_string(),
-        ])
+        record.arg("--attach").arg(pid.to_string())
     } else {
         let mut args = request.command.clone();
         if let Some(program) = args.first_mut()
@@ -362,10 +408,22 @@ fn summarize(
                 cpu.missing,
                 cpu.count_name,
             );
-            std::fs::write(layout.summary_txt(), profile.text())?;
+            let mut summary_text = profile.text();
+            let mut summary_json = serde_json::to_value(&profile)?;
+            if kind == ProfileKind::Async {
+                summary_text = format!(
+                    "scope: {} ({})\n{}",
+                    super::ASYNC_OS_THREADS_SCOPE,
+                    super::ASYNC_OS_THREADS_SCOPE_NOTE,
+                    summary_text
+                );
+                summary_json["scope"] = super::ASYNC_OS_THREADS_SCOPE.into();
+                summary_json["scope_note"] = super::ASYNC_OS_THREADS_SCOPE_NOTE.into();
+            }
+            std::fs::write(layout.summary_txt(), summary_text)?;
             std::fs::write(
                 layout.summary_json(),
-                format!("{}\n", serde_json::to_string_pretty(&profile)?),
+                format!("{}\n", serde_json::to_string_pretty(&summary_json)?),
             )?;
             Ok((cpu.profile.weight_unit, true))
         }
@@ -391,10 +449,22 @@ fn summarize(
                     wrote_flamegraph = true;
                 }
             }
-            std::fs::write(layout.summary_txt(), profile.text())?;
+            let mut summary_text = profile.text();
+            let mut summary_json = serde_json::to_value(&profile)?;
+            if kind == ProfileKind::Async {
+                summary_text = format!(
+                    "scope: {} ({})\n{}",
+                    super::ASYNC_OS_THREADS_SCOPE,
+                    super::ASYNC_OS_THREADS_SCOPE_NOTE,
+                    summary_text
+                );
+                summary_json["scope"] = super::ASYNC_OS_THREADS_SCOPE.into();
+                summary_json["scope_note"] = super::ASYNC_OS_THREADS_SCOPE_NOTE.into();
+            }
+            std::fs::write(layout.summary_txt(), summary_text)?;
             std::fs::write(
                 layout.summary_json(),
-                format!("{}\n", serde_json::to_string_pretty(&profile)?),
+                format!("{}\n", serde_json::to_string_pretty(&summary_json)?),
             )?;
             Ok((XctraceWeightUnit::Nanoseconds, wrote_flamegraph))
         }
@@ -449,7 +519,8 @@ pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
             if !key.is_empty() {
                 key.push(';');
             }
-            crate::folded::append_escaped_spans(&mut key, frame, ":");
+            let demangled = crate::parsers::xctrace::demangle_symbol(frame);
+            crate::folded::append_escaped_spans(&mut key, &demangled, ":");
         }
         let (weight, samples) = stacks.entry(key).or_default();
         *samples += 1;
@@ -550,7 +621,7 @@ fn parse_integral_weight(raw: &str) -> Option<u64> {
     Some(value)
 }
 
-fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {
+fn validate_controls(request: &ProfileRequest, limit_launch: bool) -> BackendResult<()> {
     if request.threads_of_pid.is_some() || !request.tids.is_empty() {
         return Err("xctrace cannot attach to individual threads; use --pid".into());
     }
@@ -578,7 +649,10 @@ fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {
         Some("--no-symbols")
     } else if request.symbolizer != SymbolizerKind::RustAddr2line {
         Some("--symbolizer")
-    } else if request.pid.is_none() && request.duration_secs != DEFAULT_PROFILE_DURATION_SECS {
+    } else if !limit_launch
+        && request.pid.is_none()
+        && request.duration_secs != DEFAULT_PROFILE_DURATION_SECS
+    {
         Some("--duration-secs")
     } else if request.offcpu_method.is_some() {
         Some("--offcpu-method")

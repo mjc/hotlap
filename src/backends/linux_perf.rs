@@ -556,6 +556,8 @@ mod tests {
                 threads_of_pid: None,
                 duration_secs: 1,
                 offcpu_method: None,
+                async_backend: None,
+                tokio_console_addr: None,
             };
             let runner = FixtureRunner(bytes);
             let backend = LinuxPerfBackend::new(&runner);
@@ -628,6 +630,8 @@ mod tests {
                 threads_of_pid: None,
                 duration_secs: 1,
                 offcpu_method: None,
+                async_backend: None,
+                tokio_console_addr: None,
             };
             let runner = FixtureRunner(bytes);
             let result = LinuxPerfBackend::new(&runner)

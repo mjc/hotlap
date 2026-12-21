@@ -27,6 +27,8 @@ fn heaptrack_backend_writes_heap_summary_artifacts() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = HeaptrackBackend::new(&runner)
@@ -97,6 +99,8 @@ fn heaptrack_backend_uses_suffixed_raw_output_when_heaptrack_creates_one() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = HeaptrackBackend::new(&runner)
@@ -137,6 +141,8 @@ fn heaptrack_backend_preflights_heaptrack_print_before_launch() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let error = HeaptrackBackend::new(&runner)
@@ -177,6 +183,8 @@ fn heaptrack_backend_preserves_artifacts_and_exit_status_on_nonzero_with_raw_out
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = HeaptrackBackend::new(&runner)
@@ -217,6 +225,8 @@ fn heaptrack_backend_fails_on_nonzero_without_raw_output() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let error = HeaptrackBackend::new(&runner)
@@ -267,6 +277,8 @@ fn heaptrack_backend_rejects_unsupported_controls_and_preserves_existing_artifac
             threads_of_pid: None,
             duration_secs: 3600,
             offcpu_method: None,
+            async_backend: None,
+            tokio_console_addr: None,
         };
         mutate(&mut request);
         let error = HeaptrackBackend::new(&runner)

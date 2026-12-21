@@ -1,6 +1,27 @@
 use std::borrow::Cow;
 use std::fmt::Write;
 
+// Keep telemetry on one printable line in terminal reports and folded stacks.
+// Structured summaries retain the original values.
+pub(crate) fn printable_field(text: &str) -> String {
+    text.replace(
+        |c: char| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'),
+        " ",
+    )
+}
+
+// Folded consumers split on every semicolon. Keep task text reversible
+// without making a trailing backslash change the next frame boundary.
+pub(crate) fn task_frame(text: &str) -> String {
+    printable_field(text)
+        .replace('%', "%25")
+        .replace(';', "%3B")
+}
+
+pub(crate) fn task_frame_text(frame: &str) -> String {
+    frame.replace("%3B", ";").replace("%25", "%")
+}
+
 #[must_use]
 pub fn escape_frame(frame: &str) -> String {
     let mut escaped = String::with_capacity(frame.len());

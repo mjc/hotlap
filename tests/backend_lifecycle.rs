@@ -26,6 +26,8 @@ fn request(out_dir: std::path::PathBuf) -> ProfileRequest {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     }
 }
 

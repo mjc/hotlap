@@ -63,6 +63,7 @@ pub enum CargoHotlapCommand {
     Offcpu(CargoRunArgs),
     #[command(alias = "syscalls")]
     Latency(CargoRunArgs),
+    /// Profile async worker-thread scheduling (or task-level runtime metrics when enabled).
     Async(CargoRunArgs),
 }
 
@@ -86,12 +87,59 @@ impl CargoHotlapCommand {
             Self::Async(args) => (ProfileKind::Async, args),
         };
 
-        let target_kind = auto_select_target(&mut args)?;
-        let artifacts = build(&args, &target_kind, runner)?;
-        let command = workload(&args, &artifacts)?;
+        let attach_only = kind == ProfileKind::Async
+            && args.tokio_console_addr.is_some()
+            && args.package.is_none()
+            && args.manifest_path.is_none()
+            && args.target.is_none()
+            && args.bin.is_none()
+            && args.example.is_none()
+            && args.test.is_none()
+            && args.bench.is_none()
+            && args.unit_test.is_none()
+            && args.unit_bench.is_none()
+            && args.trailing_arguments.is_empty();
+        let (artifacts, command) = if attach_only {
+            (Vec::new(), Vec::new())
+        } else {
+            let target_kind = auto_select_target(&mut args)?;
+            let artifacts = build(&args, &target_kind, runner)?;
+            let command = workload(&args, &artifacts)?;
+            (artifacts, command)
+        };
+        let mut async_backend = args.async_backend;
+        if kind == ProfileKind::Async
+            && !attach_only
+            && matches!(
+                async_backend,
+                None | Some(crate::cli::AsyncBackendChoice::Auto)
+            )
+            && args.tokio_console_addr.is_none()
+            && args.offcpu_method.is_none()
+        {
+            let selected_package_id = selected_artifact_package(&args, &artifacts);
+            let include_dev_deps = args.example.is_some()
+                || args.test.is_some()
+                || args.unit_test.is_some()
+                || args.bench.is_some()
+                || args.unit_bench.is_some();
+            let query = crate::backends::async_runtime::CargoPrereqQuery {
+                manifest_path: args.manifest_path.as_deref(),
+                package_id: selected_package_id,
+                package: args.package.as_deref(),
+                features: args.features.as_deref(),
+                no_default_features: args.no_default_features,
+                target: args.target.as_deref(),
+                include_dev_deps,
+            };
+            async_backend = select_auto_async_backend(&query).or(async_backend);
+        }
 
         Ok(ProfileInvocation {
             offcpu_method: args.offcpu_method,
+            async_backend,
+            tokio_console_addr: args.tokio_console_addr,
+            with_os_threads: args.with_os_threads,
             kind,
             out: args.out,
             name: args.name,
@@ -110,11 +158,49 @@ impl CargoHotlapCommand {
     }
 }
 
+fn select_auto_async_backend(
+    query: &crate::backends::async_runtime::CargoPrereqQuery<'_>,
+) -> Option<crate::cli::AsyncBackendChoice> {
+    let collectors = crate::backends::async_collectors();
+    for collector in collectors {
+        if let Some(probe) = collector.probe_cargo(query) {
+            if probe.ready {
+                return Some(collector.backend_choice());
+            }
+            if probe.detected
+                && let Some(remediation) = probe.remediation
+            {
+                eprintln!(
+                    "note: {} async instrumentation detected but not enabled ({remediation}); falling back to OS worker-thread profiling",
+                    collector.runtime().as_str()
+                );
+            }
+        }
+    }
+    if collectors.is_empty()
+        && let Some(prereqs) =
+            crate::backends::async_runtime::inspect_tokio_console_prereqs_for_query(query)
+        && prereqs.has_console_subscriber
+        && let Some(remediation) = prereqs.remediation()
+    {
+        eprintln!(
+            "note: console-subscriber detected but Tokio task profiling not enabled ({remediation}); falling back to OS worker-thread profiling"
+        );
+    }
+    None
+}
+
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Args)]
 pub struct CargoRunArgs {
     #[arg(long, value_enum)]
     pub offcpu_method: Option<crate::cli::OffcpuChoice>,
+    #[arg(long, value_enum)]
+    pub async_backend: Option<crate::cli::AsyncBackendChoice>,
+    #[arg(long = "async-endpoint", alias = "tokio-console-addr")]
+    pub tokio_console_addr: Option<String>,
+    #[arg(long)]
+    pub with_os_threads: bool,
     #[arg(long)]
     pub dev: bool,
 
@@ -489,6 +575,54 @@ where
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(Into::into)
+}
+
+fn selected_artifact_package<'a>(
+    args: &CargoRunArgs,
+    artifacts: &'a [Artifact],
+) -> Option<&'a cargo_metadata::PackageId> {
+    let (kind, target): (&[TargetKind], &str) = match args {
+        CargoRunArgs {
+            bin: Some(target), ..
+        } => (&[TargetKind::Bin], target),
+        CargoRunArgs {
+            example: Some(target),
+            ..
+        } => (&[TargetKind::Example], target),
+        CargoRunArgs {
+            test: Some(target), ..
+        } => (&[TargetKind::Test], target),
+        CargoRunArgs {
+            bench: Some(target),
+            ..
+        } => (&[TargetKind::Bench], target),
+        CargoRunArgs {
+            unit_test: Some(Some(target)),
+            ..
+        }
+        | CargoRunArgs {
+            unit_bench: Some(Some(target)),
+            ..
+        } => (
+            &[TargetKind::Lib, TargetKind::RLib, TargetKind::Bin],
+            target,
+        ),
+        _ => return None,
+    };
+    artifacts.iter().find_map(|artifact| {
+        artifact.executable.as_deref()?;
+        if artifact.target.name == target
+            && artifact
+                .target
+                .kind
+                .iter()
+                .any(|artifact_kind| kind.contains(artifact_kind))
+        {
+            Some(&artifact.package_id)
+        } else {
+            None
+        }
+    })
 }
 
 fn workload(args: &CargoRunArgs, artifacts: &[Artifact]) -> BackendResult<Vec<String>> {

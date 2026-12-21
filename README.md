@@ -99,7 +99,7 @@ Start with the question you want to answer.
 | How much memory does it allocate and retain? | `hotlap memory` | Allocation counts, peak live heap, temporary allocations, reported leaks |
 | Which system calls take the longest? | `hotlap latency` | Call counts and cumulative time by system call |
 | Why are threads spending time off the CPU? | `hotlap offcpu` | Scheduler waits, scheduling delays, or blocked stacks, depending on the recorder |
-| Are my async runtime's worker threads waiting? | `hotlap async` | OS thread scheduling and waits |
+| Are my async runtime's tasks or worker threads waiting? | `hotlap async` | Task polls, busy/scheduled/idle time, and warnings with `--features tokio-console`, or OS worker-thread scheduling and waits |
 
 Each profiling command records one kind of measurement. Running another
 profiling command launches the workload again unless you explicitly attach
@@ -177,14 +177,120 @@ the launched workload when its duration limit expires. The command can
 exit successfully with `"workload_outcome": "duration_limited"` in
 `summary.json`. Exclude incomplete workloads from performance comparisons.
 
-For async applications, `hotlap async` uses the same recorders. It measures
-OS worker threads. Hot Lap 0.1.0 cannot attribute a wait to an individual
-future, task, or executor queue.
+For async applications, `hotlap async` defaults to `--async-backend auto`.
+When no task-level source is configured or Hot Lap was built without
+`--features tokio-console`, it falls back to the OS worker-thread recorders
+above, records `scope: "os_threads"` in `summary.json`, and records
+`fallback_reason` plus a scope line in `run.json` `diagnostics`. That
+fallback does not attribute waits to individual futures, tasks, or executor
+queues.
 
 ```sh
 hotlap async --out hotlap-runs/workers -- ./indexer data/
 hotlap plumbing summarize hotlap-runs/workers
 ```
+
+Pass `--async-backend os-threads` to force OS worker-thread profiling.
+
+#### Profile Tokio tasks (`console-subscriber`)
+
+Build or install Hot Lap with the optional `tokio-console` feature to collect
+task-level metrics over `console-subscriber`'s gRPC stream
+(`InstrumentService::WatchUpdates`) on Linux and macOS:
+
+```sh
+cargo install --path . --locked --features tokio-console
+```
+
+In the target Tokio application, add `console-subscriber` and enable Tokio's
+`tracing` feature, call `console_subscriber::init()` at startup, and compile
+with `RUSTFLAGS="--cfg tokio_unstable"`.
+
+Launch the workload directly (Hot Lap sets an ephemeral local
+`TOKIO_CONSOLE_BIND` when unset):
+
+```sh
+hotlap async --async-backend tokio-console --out hotlap-runs/tokio -- ./my-app
+hotlap plumbing summarize hotlap-runs/tokio
+```
+
+Attach to a running instrumented process over TCP or a Unix domain socket
+(`file://localhost/...`) without launching a command:
+
+```sh
+hotlap async --tokio-console-addr http://127.0.0.1:6669 --duration-secs 30 --out hotlap-runs/tokio-live
+```
+
+With `cargo hotlap async`, Hot Lap inspects `cargo metadata` and
+`RUSTFLAGS`/`CARGO_ENCODED_RUSTFLAGS`/`.cargo/config.toml` and selects
+`tokio-console` automatically when `console-subscriber` and `tokio_unstable`
+are both enabled. Passing `--tokio-console-addr <URI>` without target or
+trailing command flags attaches directly without building or launching:
+
+```sh
+RUSTFLAGS="--cfg tokio_unstable" cargo hotlap async --out hotlap-runs/tokio-cargo
+cargo hotlap async --tokio-console-addr http://127.0.0.1:6669 --out hotlap-runs/tokio-live
+```
+
+Task-level captures record `scope: "tasks"` in `summary.json` with per-task
+polls, busy, scheduled, and idle nanoseconds, wake and self-wake counts,
+resource poll-op counts, lint warnings, raw update metadata in
+`profile.raw.tokio-console.jsonl`, scoped folded stacks in
+`stacks.tasks.busy.folded` and `stacks.tasks.scheduled.folded`, and an
+interactive multi-lane `flamegraph.svg`. Each lane keeps its own scope, unit,
+and 0–100% zoom scale; do not sum across lanes or with OS worker-thread waits.
+`--async-endpoint <URI>` is the general alias for `--tokio-console-addr <URI>`.
+To capture OS worker threads and Tokio tasks simultaneously into one multi-lane
+`flamegraph.svg`, pass `--with-os-threads` with a workload command:
+
+```sh
+hotlap async --async-backend tokio-console --with-os-threads --out hotlap-runs/dual -- ./my-app
+```
+
+Linux dual capture requires permission to run `bpftrace`. Hot Lap selects it
+automatically because `perf sched` does not provide folded stacks. On macOS,
+Hot Lap records System Trace with `xctrace`. Both recorders can stop the
+launched workload when `--duration-secs` expires.
+
+For a dual capture, check `measurement.dual_completion.exit_code` in `run.json`
+or the `--json` output. The `tasks` and `os_threads` entries under
+`dual_completion` report each recorder's status, workload outcome, and
+cancellation signal. The workload can exit successfully even if task
+collection fails.
+
+Select one measurement when analyzing a multi-lane graph. Run
+`hotlap analyze hotlap-runs/dual` to list available lanes, then choose one
+for the report. A diff uses the same lane in both captures.
+
+```sh
+hotlap analyze hotlap-runs/dual --lane tasks_busy top
+hotlap analyze hotlap-runs/dual --lane tasks_scheduled search worker
+```
+
+On macOS, you can also place task labels inside the worker-thread stacks.
+Add `crates/hotlap-tokio` to your application's dependencies, build with
+`RUSTFLAGS="--cfg tokio_unstable"`, and install the hooks before building
+the runtime.
+
+```rust
+let recorder = hotlap_tokio::TaskStitchRecorder::from_env()?;
+if let Some(recorder) = &recorder {
+    recorder.install(&mut builder);
+}
+```
+
+By default, tasks spawned at the same source location share a label. Call
+`recorder.register_label(task_id, "read_orders")` with the live task's numeric
+ID to label subsequent polls. Run with `--with-os-threads` so Hot Lap sets
+`HOTLAP_STITCH_LOG`. Hot Lap uses the recorded poll intervals in
+`profile.raw.task-stitch.jsonl` to write `stacks.stitched.folded` and add the
+`stitched_os_threads` lane to `flamegraph.svg`.
+
+Attaching reports lifetime cumulative counters for
+retained tasks. Because Tokio drives `block_on` with a `ParkThread` waker that
+emits no `tokio::task::waker` events, `console-subscriber` folds inter-poll
+idle time into `block_on`'s `scheduled_ns`; Hot Lap flags that row, ranks
+it by `busy_ns`, and omits it from `stacks.tasks.scheduled.folded`.
 
 ## Compare a change
 
@@ -300,12 +406,14 @@ hotlap cpu --tid 1234,1235 --duration-secs 30 --out hotlap-runs/threads
 hotlap cpu --threads-of-pid 1234 --duration-secs 30 --out hotlap-runs/process-threads
 ```
 
-Memory, syscall, off-CPU, and async profiling require a launched command
-in 0.1.0.
+Memory, syscall, off-CPU, and OS-thread async profiling require a launched
+command. Tokio task profiling also supports attaching to an existing
+`console-subscriber` endpoint with `hotlap async --tokio-console-addr <URI>`.
 
-`--duration-secs` defaults to 3,600 seconds. It limits CPU attachment and
-Linux `bpftrace` recordings. For a launched CPU workload, arrange for the
-program itself to finish after the work you want to measure.
+`--duration-secs` defaults to 3,600 seconds. It limits CPU attachment,
+Linux `bpftrace` recordings, and async task and dual captures. For a launched
+CPU workload, arrange for the program itself to finish after the work you
+want to measure.
 
 ## Read a saved capture
 
@@ -452,7 +560,8 @@ environment before recording.
 | CPU | `perf` | Xcode `xctrace`, CPU Profiler |
 | Memory | `heaptrack`, `heaptrack_print` | `leaks`, `malloc_history` |
 | System calls | `strace` | Xcode `xctrace`, System Trace |
-| Off-CPU and async | `perf sched` or `bpftrace` | Xcode `xctrace`, System Trace |
+| Off-CPU (and `async` OS-thread fallback) | `perf sched` or `bpftrace` | Xcode `xctrace`, System Trace |
+| Async (Tokio tasks) | Hot Lap built with `--features tokio-console`; target instrumented with `console-subscriber` and `RUSTFLAGS="--cfg tokio_unstable"` | Same as Linux (does not require `perf sched`, `bpftrace`, or Xcode) |
 
 ### Linux
 

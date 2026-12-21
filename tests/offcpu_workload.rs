@@ -148,6 +148,8 @@ fn request(root: &std::path::Path, command: Vec<String>) -> ProfileRequest {
         threads_of_pid: None,
         duration_secs: 1,
         offcpu_method: Some(OffcpuMethod::Bpftrace),
+        async_backend: None,
+        tokio_console_addr: None,
     }
 }
 

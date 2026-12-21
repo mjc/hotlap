@@ -26,6 +26,8 @@ fn strace_backend_writes_syscall_summary_artifacts() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = StraceBackend::new(&runner)
@@ -88,6 +90,8 @@ fn strace_backend_preserves_artifacts_and_exit_status_on_nonzero_with_trace() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let result = StraceBackend::new(&runner)
@@ -128,6 +132,8 @@ fn strace_backend_fails_on_nonzero_without_trace() {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     };
 
     let error = StraceBackend::new(&runner)
@@ -178,6 +184,8 @@ fn strace_backend_rejects_unsupported_controls_and_preserves_existing_artifacts(
             threads_of_pid: None,
             duration_secs: 3600,
             offcpu_method: None,
+            async_backend: None,
+            tokio_console_addr: None,
         };
         mutate(&mut request);
         let error = StraceBackend::new(&runner)

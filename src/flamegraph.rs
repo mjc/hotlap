@@ -26,6 +26,14 @@ pub struct FlamegraphRequest {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MultiLaneFlamegraphRequest {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub lanes: Vec<render::FlamegraphLane>,
+    pub output: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FlamegraphRenderResult {
     pub stderr: Vec<u8>,
 }
@@ -46,6 +54,29 @@ pub trait FlamegraphRenderer {
 /// Renders folded stacks to SVG in process using Hot Lap's native renderer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuiltinFlamegraphRenderer;
+
+impl BuiltinFlamegraphRenderer {
+    /// Renders one or more independent flamegraph lanes (with separate units and
+    /// zoom scales) into a single interactive SVG artifact.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no lane contains valid stacks or writing fails.
+    pub fn render_lanes(
+        &self,
+        request: &MultiLaneFlamegraphRequest,
+    ) -> BackendResult<FlamegraphRenderResult> {
+        let options = render::RenderOptions {
+            title: request.title.clone(),
+            subtitle: request.subtitle.clone(),
+            ..render::RenderOptions::default()
+        };
+        let mut svg = Vec::new();
+        render::render_multi_lane_flamegraph(&options, &request.lanes, &mut svg)?;
+        std::fs::write(&request.output, svg)?;
+        Ok(FlamegraphRenderResult { stderr: Vec::new() })
+    }
+}
 
 impl FlamegraphRenderer for BuiltinFlamegraphRenderer {
     fn render(&self, request: &FlamegraphRequest) -> BackendResult<FlamegraphRenderResult> {

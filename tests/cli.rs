@@ -140,6 +140,9 @@ fn run_args_for_property(
 ) -> RunArgs {
     RunArgs {
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
+        with_os_threads: false,
         out: Some(PathBuf::from("runs/out")),
         name: Some("named-run".to_string()),
         json: true,
@@ -413,7 +416,10 @@ fn parses_top_level_profiler_commands() {
         assert_eq!(profile.kind, kind, "verb {verb}");
         assert_eq!(
             profile.symbols,
-            matches!(kind, ProfileKind::Cpu | ProfileKind::Offcpu),
+            matches!(
+                kind,
+                ProfileKind::Cpu | ProfileKind::Offcpu | ProfileKind::Async
+            ),
             "verb {verb}"
         );
         assert_eq!(
@@ -838,6 +844,9 @@ proptest! {
         let call_graph = perf_call_graph_from_case(call_graph_case);
         let cli_command = CliCommand::Profile(ProfileArgs {
             offcpu_method: None,
+            async_backend: None,
+            tokio_console_addr: None,
+            with_os_threads: false,
             kind,
             out: Some(PathBuf::from("runs/out")),
             name: Some("named-run".to_string()),
@@ -862,7 +871,11 @@ proptest! {
         prop_assert!(profile.json);
         prop_assert_eq!(
             profile.symbols,
-            !no_symbols && matches!(kind, ProfileKind::Cpu | ProfileKind::Offcpu)
+            !no_symbols
+                && matches!(
+                    kind,
+                    ProfileKind::Cpu | ProfileKind::Offcpu | ProfileKind::Async
+                )
         );
         prop_assert_eq!(profile.symbolizer, SymbolizerKind::RustAddr2line);
         prop_assert_eq!(profile.frequency, frequency);
@@ -948,7 +961,11 @@ proptest! {
         prop_assert!(profile.json);
         prop_assert_eq!(
             profile.symbols,
-            !no_symbols && matches!(expected_kind, ProfileKind::Cpu | ProfileKind::Offcpu)
+            !no_symbols
+                && matches!(
+                    expected_kind,
+                    ProfileKind::Cpu | ProfileKind::Offcpu | ProfileKind::Async
+                )
         );
         prop_assert_eq!(profile.symbolizer, SymbolizerKind::RustAddr2line);
         prop_assert_eq!(profile.frequency, frequency);

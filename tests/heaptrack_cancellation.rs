@@ -712,6 +712,8 @@ fn policy_request(out_dir: PathBuf, json: bool) -> ProfileRequest {
         threads_of_pid: None,
         duration_secs: 3600,
         offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
     }
 }
 
@@ -971,6 +973,8 @@ fn actual_completed_workload_130_and_143_keep_typed_status_with_parent_cause() {
             threads_of_pid: None,
             duration_secs: 1,
             offcpu_method: Some(OffcpuMethod::Bpftrace),
+            async_backend: None,
+            tokio_console_addr: None,
         };
         let result = OffcpuBackend::new(&runner).profile(&request).unwrap();
         assert_eq!(
