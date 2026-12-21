@@ -20,10 +20,6 @@ For changes specific to the companion Tokio instrumentation crate, see [crates/h
 
 - **Companion `flamegraph.html` wrapper**: Emitted a sibling `flamegraph.html` wrapper embedding the SVG via `<object type="image/svg+xml">` with matching light/dark background, percent-encoded href, and XML-escaped title, tracked in `ArtifactLayout::prepare` and `macos_xctrace` artifact output.
 
-### Fixed
-
-- **Flamegraph viewer zooming and cross-browser safety**: Renamed global `frames` to `frameNodes` to avoid shadowing `window.frames`, added an `initialized` guard with `DOMContentLoaded`/`readyState` fallback and a `getAttributeNS` fallback for `fg:x`/`fg:w`, preserved the search button chrome during updates, and created `<text>` labels dynamically when zooming expands previously unlabeled narrow bars.
-
 ## [0.2.0] - 2026-12-21
 
 ### Breaking & Behavior Changes
