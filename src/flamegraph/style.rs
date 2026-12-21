@@ -139,6 +139,53 @@ pub(crate) fn logo_svg(x: f64, y: f64) -> String {
     )
 }
 
+/// Renders the magnifying glass icon inside the search control.
+#[must_use]
+pub(crate) fn search_icon_svg(x: f64, y: f64) -> String {
+    format!(
+        r#"<g class="ui-icon" transform="translate({x:.1},{y:.1}) scale(0.70)" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></g>"#
+    )
+}
+
+/// Renders the circular reset-zoom arrow icon.
+#[must_use]
+pub(crate) fn reset_icon_svg(x: f64, y: f64) -> String {
+    format!(
+        r#"<g class="ui-icon" transform="translate({x:.1},{y:.1}) scale(0.68)" aria-hidden="true"><path d="M4 10a8 8 0 1 1 2 8M4 4v6h6"/></g>"#
+    )
+}
+
+/// Renders the sun/moon icon paths toggled by CSS light/dark theme classes.
+#[must_use]
+pub(crate) fn theme_icon_svg(x: f64, y: f64) -> String {
+    format!(
+        r#"<g class="ui-icon" transform="translate({x:.1},{y:.1}) scale(0.72)" aria-hidden="true"><path class="moon" d="M21 14A9 9 0 0 1 10 3a9 9 0 1 0 11 11Z"/><g class="sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></g></g>"#
+    )
+}
+
+/// Renders the accent lane icon matching the interactive comp.
+#[must_use]
+pub(crate) fn lane_icon_svg(lane_id: &str, x: f64, y: f64) -> String {
+    let path = match palette_for_lane(lane_id) {
+        FramePalette::Warm => "M2 12h5l3-9 4 18 3-9h5",
+        FramePalette::Cool => "M3 6h18M3 12h14M3 18h10",
+    };
+    format!(
+        r#"<g class="lane-icon" transform="translate({x:.1},{y:.1}) scale(0.72)" aria-hidden="true"><path d="{path}"/></g>"#
+    )
+}
+
+/// Renders a bordered keyboard shortcut keycap badge.
+#[must_use]
+pub(crate) fn keycap_svg(x: f64, y: f64, width: f64, label: &str) -> String {
+    let text_x = x + width * 0.5;
+    let text_y = y + 14.0;
+    format!(
+        r#"<rect class="keycap" x="{x:.1}" y="{y:.1}" width="{width:.1}" height="20" rx="4"/><text class="keycap-text" x="{text_x:.1}" y="{text_y:.1}" text-anchor="middle">{}</text>"#,
+        escape_xml(label)
+    )
+}
+
 /// Appends five vertical dashed gridlines spanning the plot height.
 pub(crate) fn write_gridlines(out: &mut String, width: f64, height: f64) {
     for percent in [0_u8, 25, 50, 75, 100] {
@@ -216,7 +263,11 @@ fn shared_css(font_type: &str, font_size: usize, uicolor: &str, stroke_color: &s
     .expect("writing CSS to a String cannot fail");
     css.push('}');
 
-    css.push_str(".paper{fill:var(--paper)}.rule{stroke:var(--line);fill:none}.grid{stroke:var(--grid);fill:none}.sub,.axis-label{fill:var(--soft)}.brand{font-size:20px;font-weight:700;fill:var(--ink)}#title,.heading{font-size:20px;font-weight:650;fill:var(--ink)}#subtitle{font-size:13px;fill:var(--soft)}.lane-title{font-size:15px;font-weight:650;fill:var(--ink)}.lane-total,.total-label{font-size:13px;font-weight:600;fill:var(--ink)}.status-bg{fill:var(--mist)}#details,.lane-details{font-size:12px;fill:var(--ink)}#matched,.lane-matched{font-size:12px;fill:var(--soft);text-anchor:end}.error{fill:var(--err)}.control{fill:var(--soft);font-size:12px;font-weight:600;cursor:pointer}.control:hover,.control.show,.control:focus-visible{fill:var(--ink);outline:none}.control-box{fill:var(--paper);stroke:var(--line);rx:5;ry:5}.control-group:hover .control-box{fill:var(--mist)}.control-group:focus-visible .control-box{stroke:var(--ring);stroke-width:2.5}");
+    css.push_str(".paper{fill:var(--paper)}.rule{stroke:var(--line);fill:none}.rule-thick{stroke:var(--line);stroke-width:2;fill:none}.grid{stroke:var(--grid);fill:none}.sub,.axis-label{fill:var(--soft);font-size:13px}.axis-label{font-size:11px;font-weight:550}.brand{font-size:21px;font-weight:760;letter-spacing:-0.8px;fill:var(--ink)}.brand-sub{font-size:15px;font-weight:520;letter-spacing:-0.15px;fill:var(--soft)}#title,.heading{font-size:26px;font-weight:660;letter-spacing:-0.7px;fill:var(--ink)}#subtitle{font-size:13px;fill:var(--soft)}.lane-title{font-size:16px;font-weight:650;letter-spacing:-0.25px;fill:var(--ink)}.lane-total,.total-label{font-size:13px;font-weight:600;fill:var(--ink)}.status-bg{fill:var(--mist)}.status-symbol{font-family:ui-monospace,\"SFMono-Regular\",Menlo,Consolas,");
+    css.push_str(&font_type);
+    css.push_str(";font-size:13px;font-weight:600;fill:var(--ink)}.metric-label{font-size:13px;fill:var(--soft)}.metric-val{font-size:13px;font-weight:650;fill:var(--ink)}.metric-pct{font-size:13px;fill:var(--soft)}.footer-note{font-size:12px;fill:var(--soft)}.key-label{font-size:12px;fill:var(--soft)}.keycap{fill:var(--paper);stroke:var(--line)}.keycap-text{font-family:ui-monospace,\"SFMono-Regular\",Menlo,Consolas,");
+    css.push_str(&font_type);
+    css.push_str(";font-size:11px;fill:var(--soft)}#details,.lane-details{font-size:12px;fill:var(--ink)}#matched,.lane-matched{font-size:13px;fill:var(--soft)}.error{fill:var(--err)}.ui-icon{fill:none;stroke:var(--soft);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.lane-icon{fill:none;stroke:var(--accent);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}.control{fill:var(--ink);font-size:13px;font-weight:550;cursor:pointer}.search-placeholder{fill:var(--soft);font-size:13px}.search-box{cursor:text;outline:none}.search-box rect.control-box{fill:var(--paper);stroke:var(--line)}.search-box:hover rect.control-box{stroke:var(--soft)}.search-box:focus-visible rect.control-box{stroke:var(--ring);stroke-width:2.5}.control-group{cursor:pointer;outline:none}.control-group.control-disabled{opacity:0.55;cursor:default}.control-box{fill:var(--paper);stroke:var(--line)}.control-group:hover .control-box{fill:var(--mist)}.control-group.control-disabled:hover .control-box{fill:var(--paper)}.control-group:focus-visible .control-box{stroke:var(--ring);stroke-width:2.5}.control-group:hover .ui-icon{stroke:var(--ink)}.moon{display:inline}.sun{display:none}@media (prefers-color-scheme: dark){svg:not(.light) .moon{display:none}svg:not(.light) .sun{display:inline}}svg.dark .moon{display:none}svg.dark .sun{display:inline}svg.light .moon{display:inline}svg.light .sun{display:none}");
 
     css.push_str("#frames g, .lane-frames g{cursor:zoom-in;outline:none}");
     css.push_str(

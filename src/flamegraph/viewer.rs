@@ -51,8 +51,12 @@ function init() {
             updateFrameText(frame, parseFloat(frameRect.getAttribute("x")) || 0, parseFloat(frameRect.getAttribute("width")) || 0, true);
             frame.setAttribute("tabindex", j === 0 ? "0" : "-1");
         }
-        if (frames.length) activeFrame = frames[0];
-        if (unzoomEl) unzoomEl.classList.add("hide");
+        if (frames.length) {
+            activeFrame = frames[0];
+            inspectFrame(defaultStatusFrame(frames));
+        }
+        setResetDisabled(true);
+        if (matchedEl && !matchedEl.textContent) matchedEl.textContent = frames.length + " frames";
     }
     if (unzoomEl) {
         unzoomEl.addEventListener("click", resetZoom);
@@ -192,22 +196,52 @@ function formatCount(value) {
     }
 }
 
+function defaultStatusFrame(list) {
+    return list.length > 1 ? list[1] : list[0];
+}
+
+function setResetDisabled(disabled) {
+    if (!unzoomEl) return;
+    if (disabled) {
+        unzoomEl.classList.add("control-disabled");
+        unzoomEl.setAttribute("aria-disabled", "true");
+    } else {
+        unzoomEl.classList.remove("control-disabled");
+        unzoomEl.setAttribute("aria-disabled", "false");
+    }
+}
+
+function setTextById(id, value) {
+    var node = document.getElementById(id);
+    if (node) node.textContent = value;
+}
+
 function inspectFrame(g) {
-    if (!detailsEl) return;
+    if (!g) return;
     var rect = g.getElementsByTagName("rect")[0];
     if (!rect) return;
+    var name = frameName(g);
     var inclusive = parseFloat(rect.getAttribute("fg:w"));
     if (!isFinite(inclusive)) inclusive = 0;
     var selfValue = parseFloat(g.getAttribute("data-self"));
     if (!isFinite(selfValue)) selfValue = 0;
     var total = totalSamples > 0 ? totalSamples : 1;
-    var inclusivePct = (100 * inclusive / total).toFixed(2);
-    var selfPct = (100 * selfValue / total).toFixed(2);
-    detailsEl.textContent = frameName(g) + " \u00b7 inclusive " + formatCount(inclusive) + " " + countname + " (" + inclusivePct + "%) \u00b7 self " + formatCount(selfValue) + " " + countname + " (" + selfPct + "%)";
+    var inclusivePct = (100 * inclusive / total).toFixed(2) + "%";
+    var selfPct = (100 * selfValue / total).toFixed(2) + "%";
+    var incCount = formatCount(inclusive) + " " + countname;
+    var selfCount = formatCount(selfValue) + " " + countname;
+    setTextById("details-name", name);
+    setTextById("details-inc-val", incCount);
+    setTextById("details-inc-pct", inclusivePct);
+    setTextById("details-self-val", selfCount);
+    setTextById("details-self-pct", selfPct);
+    if (detailsEl) {
+        detailsEl.textContent = name + " \u00b7 inclusive " + incCount + " (" + inclusivePct + ") \u00b7 self " + selfCount + " (" + selfPct + ")";
+    }
 }
 
 function clearDetails() {
-    if (detailsEl) detailsEl.textContent = " ";
+    inspectFrame(activeFrame || defaultStatusFrame(frames));
 }
 
 function setActiveFrame(g) {
@@ -239,7 +273,7 @@ function zoomFrame(g) {
     zoomWidth = zWidth;
     zoomY = isFinite(zY) ? zY : 0;
     layoutZoomed();
-    if (unzoomEl) unzoomEl.classList.remove("hide");
+    setResetDisabled(false);
     afterLayout();
     if (g.focus) g.focus();
 }
@@ -302,7 +336,7 @@ function resetZoom() {
     zoomWidth = totalSamples;
     zoomY = 0;
     restoreAll();
-    if (unzoomEl) unzoomEl.classList.add("hide");
+    setResetDisabled(true);
     afterLayout();
 }
 
@@ -429,7 +463,14 @@ function promptSearch() {
 
 function setSearchLabel(value) {
     if (!searchEl) return;
-    var label = searchEl.getElementsByTagName("text")[0] || searchEl;
+    var texts = searchEl.getElementsByTagName("text");
+    for (var i = 0; i < texts.length; i++) {
+        if (hasClass(texts[i], "search-placeholder")) {
+            texts[i].textContent = value;
+            return;
+        }
+    }
+    var label = texts[0] || searchEl;
     label.textContent = value;
 }
 
@@ -443,9 +484,12 @@ function clearHighlights() {
 function clearSearch() {
     currentSearch = null;
     clearHighlights();
-    setSearchLabel("Search");
+    setSearchLabel("Search frames");
     if (searchEl) searchEl.classList.remove("show");
-    if (matchedEl) { matchedEl.textContent = ""; matchedEl.classList.remove("error"); }
+    if (matchedEl) {
+        matchedEl.textContent = frames.length + " frames";
+        matchedEl.classList.remove("error");
+    }
 }
 
 function applySearch(term) {
@@ -455,7 +499,7 @@ function applySearch(term) {
     } catch (err) {
         currentSearch = term;
         clearHighlights();
-        setSearchLabel("Search");
+        setSearchLabel(term);
         if (searchEl) searchEl.classList.remove("show");
         if (matchedEl) {
             matchedEl.textContent = "Invalid regular expression";
@@ -481,7 +525,7 @@ function applySearch(term) {
         }
     }
     var coveredPct = unionPercent(intervals, areaWidth());
-    setSearchLabel("Reset");
+    setSearchLabel(term);
     if (searchEl) searchEl.classList.add("show");
     if (matchedEl) {
         matchedEl.classList.remove("error");
@@ -513,7 +557,7 @@ function unionPercent(intervals, width) {
 pub(crate) const MULTI_LANE_VIEWER_JS: &str = r#"
 "use strict";
 var lanes = [];
-var detailsEl, searchEl, matchedEl, themeEl;
+var detailsEl, searchEl, matchedEl, unzoomAllEl, themeEl;
 var currentSearch = null;
 var searchPattern = null;
 var measureCtx = null;
@@ -522,6 +566,7 @@ function init() {
     detailsEl = document.getElementById("details");
     searchEl = document.getElementById("search");
     matchedEl = document.getElementById("matched");
+    unzoomAllEl = document.getElementById("unzoom");
     themeEl = document.getElementById("theme-toggle");
     measureCtx = makeMeasurer();
     var elements = document.getElementsByClassName("lane-frames");
@@ -530,11 +575,39 @@ function init() {
         searchEl.addEventListener("click", toggleSearch);
         activateOnKey(searchEl, toggleSearch);
     }
+    if (unzoomAllEl) {
+        setControlDisabled(unzoomAllEl, true);
+        unzoomAllEl.addEventListener("click", resetAllLanes);
+        activateOnKey(unzoomAllEl, resetAllLanes);
+    }
     if (themeEl) {
         themeEl.addEventListener("click", toggleTheme);
         activateOnKey(themeEl, toggleTheme);
     }
     window.addEventListener("keydown", onKeyDown);
+}
+
+function setControlDisabled(el, disabled) {
+    if (!el) return;
+    if (disabled) {
+        el.classList.add("control-disabled");
+        el.setAttribute("aria-disabled", "true");
+    } else {
+        el.classList.remove("control-disabled");
+        el.setAttribute("aria-disabled", "false");
+    }
+}
+
+function resetAllLanes() {
+    for (var i = 0; i < lanes.length; i++) resetLaneZoom(lanes[i]);
+}
+
+function syncGlobalReset() {
+    var anyZoomed = false;
+    for (var i = 0; i < lanes.length; i++) {
+        if (lanes[i].zoomed) { anyZoomed = true; break; }
+    }
+    setControlDisabled(unzoomAllEl, !anyZoomed);
 }
 
 function initLane(element, index) {
@@ -585,9 +658,12 @@ function initLane(element, index) {
         updateFrameText(frame, parseFloat(frameRect.getAttribute("x")) || 0, parseFloat(frameRect.getAttribute("width")) || 0, true);
         frame.setAttribute("tabindex", j === 0 ? "0" : "-1");
     }
-    if (lane.frames.length) lane.activeFrame = lane.frames[0];
+    if (lane.frames.length) {
+        lane.activeFrame = lane.frames[0];
+        inspectFrame(lane, lane.frames.length > 1 ? lane.frames[1] : lane.frames[0]);
+    }
     if (lane.unzoomEl) {
-        lane.unzoomEl.classList.add("hide");
+        setControlDisabled(lane.unzoomEl, true);
         (function(activeLane) {
             activeLane.unzoomEl.addEventListener("click", function() { resetLaneZoom(activeLane); });
             activateOnKey(activeLane.unzoomEl, function() { resetLaneZoom(activeLane); });
@@ -728,24 +804,37 @@ function formatCount(value) {
     }
 }
 
+function setTextById(id, value) {
+    var node = document.getElementById(id);
+    if (node) node.textContent = value;
+}
+
 function inspectFrame(lane, g) {
+    if (!g) return;
     var rect = g.getElementsByTagName("rect")[0];
     if (!rect) return;
+    var name = frameName(g);
     var inclusive = parseFloat(rect.getAttribute("fg:w"));
     if (!isFinite(inclusive)) inclusive = 0;
     var selfValue = parseFloat(g.getAttribute("data-self"));
     if (!isFinite(selfValue)) selfValue = 0;
     var total = lane.total > 0 ? lane.total : 1;
-    var inclusivePct = (100 * inclusive / total).toFixed(2);
-    var selfPct = (100 * selfValue / total).toFixed(2);
-    var text = frameName(g) + " \u00b7 inclusive " + formatCount(inclusive) + " " + lane.countName + " (" + inclusivePct + "%) \u00b7 self " + formatCount(selfValue) + " " + lane.countName + " (" + selfPct + "%)";
+    var inclusivePct = (100 * inclusive / total).toFixed(2) + "%";
+    var selfPct = (100 * selfValue / total).toFixed(2) + "%";
+    var incCount = formatCount(inclusive) + " " + lane.countName;
+    var selfCount = formatCount(selfValue) + " " + lane.countName;
+    var text = name + " \u00b7 inclusive " + incCount + " (" + inclusivePct + ") \u00b7 self " + selfCount + " (" + selfPct + ")";
+    setTextById("details-name-" + lane.id, name);
+    setTextById("details-inc-val-" + lane.id, incCount);
+    setTextById("details-inc-pct-" + lane.id, inclusivePct);
+    setTextById("details-self-val-" + lane.id, selfCount);
+    setTextById("details-self-pct-" + lane.id, selfPct);
     if (lane.detailsEl) lane.detailsEl.textContent = text;
     if (detailsEl) detailsEl.textContent = text;
 }
 
 function clearDetails(lane) {
-    if (lane.detailsEl) lane.detailsEl.textContent = " ";
-    if (detailsEl) detailsEl.textContent = " ";
+    inspectFrame(lane, lane.activeFrame || (lane.frames.length > 1 ? lane.frames[1] : lane.frames[0]));
 }
 
 function setActiveFrame(lane, g) {
@@ -780,7 +869,8 @@ function zoomFrame(lane, g) {
     lane.zoomWidth = zWidth;
     lane.zoomY = zY;
     layoutLaneZoom(lane);
-    if (lane.unzoomEl) lane.unzoomEl.classList.remove("hide");
+    if (lane.unzoomEl) setControlDisabled(lane.unzoomEl, false);
+    syncGlobalReset();
     afterLaneLayout(lane);
     if (g.focus) g.focus();
 }
@@ -843,7 +933,8 @@ function resetLaneZoom(lane) {
     lane.zoomWidth = lane.total;
     lane.zoomY = 0;
     restoreLane(lane);
-    if (lane.unzoomEl) lane.unzoomEl.classList.add("hide");
+    if (lane.unzoomEl) setControlDisabled(lane.unzoomEl, true);
+    syncGlobalReset();
     afterLaneLayout(lane);
 }
 
@@ -975,7 +1066,14 @@ function promptSearch() {
 
 function setSearchLabel(value) {
     if (!searchEl) return;
-    var label = searchEl.getElementsByTagName("text")[0] || searchEl;
+    var texts = searchEl.getElementsByTagName("text");
+    for (var i = 0; i < texts.length; i++) {
+        if (hasClass(texts[i], "search-placeholder")) {
+            texts[i].textContent = value;
+            return;
+        }
+    }
+    var label = texts[0] || searchEl;
     label.textContent = value;
 }
 
@@ -999,9 +1097,9 @@ function clearSearch() {
             lanes[l].matchedEl.classList.remove("error");
         }
     }
-    setSearchLabel("Search");
+    setSearchLabel("Search frames");
     if (searchEl) searchEl.classList.remove("show");
-    if (matchedEl) { matchedEl.textContent = ""; matchedEl.classList.remove("error"); }
+    if (matchedEl) { matchedEl.textContent = lanes.length + " lanes"; matchedEl.classList.remove("error"); }
 }
 
 function applySearch(term) {
@@ -1012,7 +1110,7 @@ function applySearch(term) {
         currentSearch = term;
         searchPattern = null;
         clearHighlights();
-        setSearchLabel("Search");
+        setSearchLabel(term);
         if (searchEl) searchEl.classList.remove("show");
         for (var l = 0; l < lanes.length; l++) {
             lanes[l].summaryText = "";
@@ -1030,7 +1128,7 @@ function applySearch(term) {
     currentSearch = term;
     searchPattern = pattern;
     for (var l = 0; l < lanes.length; l++) searchLane(lanes[l], pattern);
-    setSearchLabel("Reset");
+    setSearchLabel(term);
     if (searchEl) searchEl.classList.add("show");
     refreshGlobalSummary();
 }

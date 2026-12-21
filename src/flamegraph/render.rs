@@ -9,8 +9,8 @@ use crate::flamegraph::layout::{
 use crate::flamegraph::style::{
     DEFAULT_FONT_SIZE, DEFAULT_FONT_WIDTH, DEFAULT_FRAME_HEIGHT, DEFAULT_IMAGE_WIDTH,
     DEFAULT_MIN_WIDTH, FramePalette, RECT_INSET_Y, XPAD, escape_js_string, escape_xml, frame_fill,
-    logo_svg, multi_lane_css, palette_for_lane, single_lane_css, write_axis_labels,
-    write_gridlines,
+    keycap_svg, lane_icon_svg, logo_svg, multi_lane_css, palette_for_lane, reset_icon_svg,
+    search_icon_svg, single_lane_css, theme_icon_svg, write_axis_labels, write_gridlines,
 };
 use crate::flamegraph::viewer::{MULTI_LANE_VIEWER_JS, SINGLE_LANE_VIEWER_JS};
 use crate::folded::deannotate;
@@ -19,15 +19,16 @@ use crate::folded::deannotate;
 use crate::flamegraph::style::color_scale;
 
 const ERROR_MESSAGE: &str = "ERROR: No valid input provided to flamegraph";
-const DEFAULT_SUBTITLE_SINGLE: &str =
-    "Width shows inclusive share. Hover or focus a frame for exact self and inclusive counts.";
 const DEFAULT_SUBTITLE_MULTI: &str =
-    "Each lane keeps its own unit and scale. Totals are not summed across lanes.";
-const CONTROL_Y_OFFSET: usize = 90;
-const CONTROL_HEIGHT: usize = 26;
-const TOOLBAR_BOTTOM_PAD: usize = 12;
-const STATUS_BAR_HEIGHT: usize = 32;
-const HEADER_RULE_Y: usize = 82;
+    "Each lane has its own scale. Totals are not summed across lanes.";
+const HEADER_RULE_Y: usize = 64;
+const TITLE_Y: usize = 104;
+const SUBTITLE_Y: usize = 126;
+const TOOLBAR_Y: usize = 144;
+const TOOLBAR_HEIGHT: usize = 36;
+const FRAMES_TOP_PAD: usize = 16;
+const STATUS_BAR_HEIGHT: usize = 53;
+const FOOTER_HEIGHT: usize = 34;
 
 /// Direction of stack growth in the rendered SVG.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -156,7 +157,141 @@ struct SvgDocumentHeader<'a> {
     css: &'a str,
     script_globals: &'a str,
     viewer_js: &'a str,
-    right_label: Option<String>,
+}
+
+struct StatusSummary {
+    name: String,
+    inc_val: String,
+    inc_pct: String,
+    self_val: String,
+    self_pct: String,
+}
+
+fn default_status_summary(
+    kept: &[(TimedFrame<'_>, u64)],
+    total_time: u64,
+    factor: f64,
+    count_name: &str,
+    lane_id: Option<&str>,
+) -> StatusSummary {
+    let target = kept.get(1).or_else(|| kept.first());
+    let Some((frame, self_weight)) = target else {
+        return StatusSummary {
+            name: "all".to_owned(),
+            inc_val: format!("0 {count_name}"),
+            inc_pct: "0.00%".to_owned(),
+            self_val: format!("0 {count_name}"),
+            self_pct: "0.00%".to_owned(),
+        };
+    };
+    let is_root = frame.function.is_empty() && frame.depth == 0;
+    let mut decoded = String::new();
+    let name = resolve_display_name(frame.function, is_root, lane_id, &mut decoded).to_owned();
+    let inc = frame.end_time.saturating_sub(frame.start_time);
+    let denom = count_as_f64(total_time.max(1));
+    StatusSummary {
+        name,
+        inc_val: format!("{} {count_name}", format_grouped_samples(inc, factor)),
+        inc_pct: format!("{:.2}%", 100.0 * count_as_f64(inc) / denom),
+        self_val: format!(
+            "{} {count_name}",
+            format_grouped_samples(*self_weight, factor)
+        ),
+        self_pct: format!("{:.2}%", 100.0 * count_as_f64(*self_weight) / denom),
+    }
+}
+
+fn write_status_card<W: Write>(
+    writer: &mut W,
+    status_y: usize,
+    frames_width: usize,
+    right_x: usize,
+    suffix: &str,
+    summary: &StatusSummary,
+) -> io::Result<()> {
+    let text_y = status_y + 31;
+    let metrics_x = right_x.saturating_sub(16);
+    let name_x = XPAD + 16;
+    writeln!(
+        writer,
+        r#"<rect class="status-bg" x="{XPAD}" y="{status_y}" width="{frames_width}" height="{STATUS_BAR_HEIGHT}" rx="7" ry="7"/>
+<text id="details-name{suffix}" class="status-symbol" x="{name_x}" y="{text_y}">{name}</text>
+<text id="details-metrics{suffix}" x="{metrics_x}" y="{text_y}" text-anchor="end"><tspan class="metric-label">Inclusive</tspan><tspan id="details-inc-val{suffix}" class="metric-val" dx="8">{inc_val}</tspan><tspan id="details-inc-pct{suffix}" class="metric-pct" dx="8">{inc_pct}</tspan><tspan class="metric-label" dx="22">Self</tspan><tspan id="details-self-val{suffix}" class="metric-val" dx="8">{self_val}</tspan><tspan id="details-self-pct{suffix}" class="metric-pct" dx="8">{self_pct}</tspan></text>
+<text id="details{suffix}" class="hide" x="{name_x}" y="{text_y}">{name}</text>"#,
+        name = escape_xml(&summary.name),
+        inc_val = escape_xml(&summary.inc_val),
+        inc_pct = escape_xml(&summary.inc_pct),
+        self_val = escape_xml(&summary.self_val),
+        self_pct = escape_xml(&summary.self_pct),
+    )
+}
+
+fn write_toolbar<W: Write>(writer: &mut W, right_x: usize, count_text: &str) -> io::Result<()> {
+    let search_w = 330;
+    let search_icon = search_icon_svg(usize_as_f64(XPAD + 12), usize_as_f64(TOOLBAR_Y + 11));
+    let keycap = keycap_svg(
+        usize_as_f64(XPAD + search_w - 28),
+        usize_as_f64(TOOLBAR_Y + 8),
+        20.0,
+        "/",
+    );
+    let placeholder_x = XPAD + 34;
+    let text_y = TOOLBAR_Y + 23;
+    let matched_x = XPAD + search_w + 16;
+    let reset_w = 116;
+    let reset_x = right_x.saturating_sub(reset_w);
+    let reset_y = TOOLBAR_Y + 1;
+    let reset_icon = reset_icon_svg(usize_as_f64(reset_x + 12), usize_as_f64(reset_y + 10));
+    let reset_text_x = reset_x + 32;
+    writeln!(
+        writer,
+        r#"<g id="search" class="search-box" role="button" tabindex="0" aria-label="Search frame names by regular expression">
+<rect class="control-box" x="{XPAD}" y="{TOOLBAR_Y}" width="{search_w}" height="{TOOLBAR_HEIGHT}" rx="7" ry="7"/>
+{search_icon}
+<text class="search-placeholder" x="{placeholder_x}" y="{text_y}">Search frames</text>
+{keycap}
+</g>
+<text id="matched" x="{matched_x}" y="{text_y}">{count_text}</text>
+<g id="unzoom" class="control-group control-disabled" role="button" tabindex="0" aria-disabled="true" aria-label="Reset zoom">
+<rect class="control-box" x="{reset_x}" y="{reset_y}" width="{reset_w}" height="34" rx="6" ry="6"/>
+{reset_icon}
+<text class="control" x="{reset_text_x}" y="{text_y}">Reset zoom</text>
+</g>"#,
+        count_text = escape_xml(count_text),
+    )
+}
+
+fn write_footer<W: Write>(
+    writer: &mut W,
+    footer_y: usize,
+    right_x: usize,
+    note: &str,
+) -> io::Result<()> {
+    let key_y = usize_as_f64(footer_y.saturating_sub(14));
+    let text_y = footer_y;
+    let esc_reset_lbl = right_x;
+    let esc_cap_x = esc_reset_lbl.saturating_sub(72);
+    let zoom_lbl_x = esc_cap_x.saturating_sub(10);
+    let enter_cap_x = zoom_lbl_x.saturating_sub(82);
+    let inspect_lbl_x = enter_cap_x.saturating_sub(12);
+    let right_arrow_x = inspect_lbl_x.saturating_sub(72);
+    let left_arrow_x = right_arrow_x.saturating_sub(24);
+    let caps = format!(
+        "{}{}{}{}",
+        keycap_svg(usize_as_f64(left_arrow_x), key_y, 20.0, "←"),
+        keycap_svg(usize_as_f64(right_arrow_x), key_y, 20.0, "→"),
+        keycap_svg(usize_as_f64(enter_cap_x), key_y, 44.0, "Enter"),
+        keycap_svg(usize_as_f64(esc_cap_x), key_y, 32.0, "Esc"),
+    );
+    writeln!(
+        writer,
+        r#"<text class="footer-note" x="{XPAD}" y="{text_y}">{note}</text>
+{caps}
+<text class="key-label" x="{inspect_lbl_x}" y="{text_y}" text-anchor="end">Inspect</text>
+<text class="key-label" x="{zoom_lbl_x}" y="{text_y}" text-anchor="end">Zoom</text>
+<text class="key-label" x="{esc_reset_lbl}" y="{text_y}" text-anchor="end">Reset</text>"#,
+        note = escape_xml(note),
+    )
 }
 
 fn write_svg_document_header<W: Write>(
@@ -168,11 +303,15 @@ fn write_svg_document_header<W: Write>(
     let right_x = image_width.saturating_sub(XPAD);
     let title = escape_xml(header.title);
     let subtitle = escape_xml(header.subtitle);
-    let logo = logo_svg(usize_as_f64(XPAD), 18.0);
+    let logo = logo_svg(usize_as_f64(XPAD), 20.0);
     let brand_x = XPAD + 42;
-    let divider_x = brand_x + 86;
-    let title_x = divider_x + 14;
-    write!(
+    let divider_x = brand_x + 88;
+    let brand_sub_x = divider_x + 14;
+    let theme_w = 35;
+    let theme_x = right_x.saturating_sub(theme_w);
+    let theme_y = 14;
+    let theme_icon = theme_icon_svg(usize_as_f64(theme_x + 9), usize_as_f64(theme_y + 8));
+    writeln!(
         writer,
         r#"<?xml version="1.0" standalone="no"?>
 <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
@@ -187,24 +326,19 @@ fn write_svg_document_header<W: Write>(
 {viewer_js}]]></script>
 <rect class="paper" x="0" y="0" width="{image_width}" height="{image_height}"/>
 {logo}
-<text class="brand" x="{brand_x}" y="38">Hot Lap</text>
-<path class="rule" d="M{divider_x} 20v24"/>
-<text id="title" x="{title_x}" y="38">{title}</text>
-"#,
+<text class="brand" x="{brand_x}" y="39">Hot Lap</text>
+<path class="rule" d="M{divider_x} 21v21"/>
+<text class="brand-sub" x="{brand_sub_x}" y="37">Flame graph</text>
+<g id="theme-toggle" class="control-group" role="button" tabindex="0" aria-label="Switch theme">
+<rect class="control-box" x="{theme_x}" y="{theme_y}" width="{theme_w}" height="34" rx="6" ry="6"/>
+{theme_icon}
+</g>
+<path class="rule" d="M{XPAD} {HEADER_RULE_Y}H{right_x}"/>
+<text id="title" x="{XPAD}" y="{TITLE_Y}">{title}</text>
+<text id="subtitle" class="sub" x="{XPAD}" y="{SUBTITLE_Y}">{subtitle}</text>"#,
         css = header.css,
         globals = header.script_globals,
         viewer_js = header.viewer_js,
-    )?;
-    if let Some(right_label) = &header.right_label {
-        writeln!(
-            writer,
-            r#"<text class="total-label" x="{right_x}" y="38" text-anchor="end">{right_label}</text>"#
-        )?;
-    }
-    writeln!(
-        writer,
-        r#"<text id="subtitle" class="sub" x="{XPAD}" y="68">{subtitle}</text>
-<path class="rule" d="M{XPAD} {HEADER_RULE_Y}H{right_x}"/>"#
     )
 }
 
@@ -212,9 +346,9 @@ fn prepare_lanes<'a>(
     options: &RenderOptions,
     lanes: &'a [FlamegraphLane],
 ) -> io::Result<(Vec<PreparedLane<'a>>, usize)> {
-    let lane_header_height = 56;
-    let lane_gap = 20;
-    let mut cursor_y = CONTROL_Y_OFFSET + CONTROL_HEIGHT + TOOLBAR_BOTTOM_PAD + 14;
+    let lane_header_height = 42;
+    let lane_gap = 22;
+    let mut cursor_y = TOOLBAR_Y + TOOLBAR_HEIGHT + FRAMES_TOP_PAD;
     let mut prepared = Vec::new();
 
     for lane in lanes {
@@ -238,8 +372,8 @@ fn prepare_lanes<'a>(
             .checked_add(1)
             .and_then(|levels| levels.checked_mul(options.frame_height))
             .ok_or_else(layout_overflow)?;
-        let header_y = cursor_y + 16;
-        let controls_y = cursor_y + 38;
+        let header_y = cursor_y + 24;
+        let controls_y = cursor_y + 24;
         let frames_y = cursor_y + lane_header_height;
         let axis_y = frames_y + frames_height + 16;
         let status_y = axis_y + 12;
@@ -257,7 +391,7 @@ fn prepare_lanes<'a>(
             status_y,
         });
     }
-    let image_height = cursor_y.saturating_sub(lane_gap) + 18;
+    let image_height = cursor_y.saturating_sub(lane_gap) + FOOTER_HEIGHT + 16;
     Ok((prepared, image_height))
 }
 
@@ -279,13 +413,17 @@ fn write_multi_lane_section<W: Write>(
     let palette = palette_for_lane(&lane.id);
     let frames_width_f64 = usize_as_f64(frames_width.max(1));
     let frames_height_f64 = usize_as_f64(item.frames_height);
-    let right_x_f64 = usize_as_f64(right_x);
+    let icon = lane_icon_svg(
+        &lane.id,
+        usize_as_f64(XPAD),
+        usize_as_f64(item.header_y - 14),
+    );
 
     if lane_idx > 0 {
-        let rule_y = item.header_y.saturating_sub(26);
+        let rule_y = item.header_y.saturating_sub(32);
         writeln!(
             writer,
-            r#"<path class="rule" d="M{XPAD} {rule_y}H{right_x}"/>"#
+            r#"<path class="rule-thick" d="M{XPAD} {rule_y}H{right_x}"/>"#
         )?;
     }
 
@@ -299,25 +437,29 @@ fn write_multi_lane_section<W: Write>(
         frames_width_f64,
     );
 
-    let lane_unzoom_x = right_x.saturating_sub(92);
-    let lane_matched_x = lane_unzoom_x.saturating_sub(12);
+    let title_x = XPAD + 24;
+    let total_x = title_x + lane.title.chars().count().saturating_mul(9) + 18;
+    let reset_w = 112;
+    let lane_unzoom_x = right_x.saturating_sub(reset_w);
+    let lane_matched_x = lane_unzoom_x.saturating_sub(14);
+    let reset_y = item.controls_y.saturating_sub(21);
+    let reset_icon = reset_icon_svg(usize_as_f64(lane_unzoom_x + 12), usize_as_f64(reset_y + 8));
     writeln!(
         writer,
-        r#"<text class="lane-title" x="{XPAD}" y="{header_y}">{lane_title}</text>
-<text class="lane-total" x="{right_x_f64:.1}" y="{header_y}" text-anchor="end">{total_txt} {lane_count}</text>
-<text class="sub" x="{XPAD}" y="{controls_y}">{lane_scope} · {lane_unit}</text>
-<text id="matched-{lane_id}" class="lane-matched" x="{lane_matched_x}" y="{controls_y}"></text>
-<g id="unzoom-{lane_id}" class="control-group lane-unzoom hide" role="button" tabindex="0" aria-label="Reset zoom for {lane_title}">
-<rect class="control-box" x="{lane_unzoom_x}" y="{unzoom_rect_y}" width="92" height="22"/>
-<text class="control" x="{unzoom_label_x}" y="{unzoom_text_y}" text-anchor="middle">Reset Zoom</text>
+        r#"{icon}
+<text class="lane-title" x="{title_x}" y="{header_y}">{lane_title}</text>
+<text class="lane-total" x="{total_x}" y="{header_y}">{total_txt} {lane_count}</text>
+<text id="matched-{lane_id}" class="lane-matched" x="{lane_matched_x}" y="{controls_y}" text-anchor="end"></text>
+<g id="unzoom-{lane_id}" class="control-group control-disabled lane-unzoom" role="button" tabindex="0" aria-disabled="true" aria-label="Reset zoom for {lane_title}">
+<rect class="control-box" x="{lane_unzoom_x}" y="{reset_y}" width="{reset_w}" height="30" rx="6" ry="6"/>
+{reset_icon}
+<text class="control" x="{reset_text_x}" y="{controls_y}">Reset lane</text>
 </g>
 <svg class="lane-frames" data-lane-id="{lane_id}" data-scope="{lane_scope}" data-unit="{lane_unit}" data-count-name="{lane_count}" x="{XPAD}" y="{frames_y}" width="{frames_width}" height="{frames_height}" total_samples="{timemax}">
 {grid_buf}"#,
         header_y = item.header_y,
         controls_y = item.controls_y,
-        unzoom_rect_y = item.controls_y.saturating_sub(15),
-        unzoom_label_x = lane_unzoom_x + 46,
-        unzoom_text_y = item.controls_y,
+        reset_text_x = lane_unzoom_x + 32,
         frames_y = item.frames_y,
         frames_height = item.frames_height,
         timemax = item.total_time,
@@ -335,15 +477,21 @@ fn write_multi_lane_section<W: Write>(
     };
     write_frame_groups(writer, options, &item.kept, &params)?;
 
-    writeln!(
+    let summary = default_status_summary(
+        &item.kept,
+        item.total_time,
+        options.factor,
+        &lane.count_name,
+        Some(lane.id.as_str()),
+    );
+    writeln!(writer, "</svg>\n{axis_buf}")?;
+    write_status_card(
         writer,
-        r#"</svg>
-{axis_buf}
-<rect class="status-bg" x="{XPAD}" y="{status_y}" width="{frames_width}" height="{STATUS_BAR_HEIGHT}" rx="6" ry="6"/>
-<text id="details-{lane_id}" class="lane-details" x="{status_text_x}" y="{status_text_y}">Hover or focus a frame to inspect exact inclusive and self counts.</text>"#,
-        status_y = item.status_y,
-        status_text_x = XPAD + 12,
-        status_text_y = item.status_y + 20,
+        item.status_y,
+        frames_width,
+        right_x,
+        &format!("-{lane_id}"),
+        &summary,
     )
 }
 
@@ -397,34 +545,25 @@ pub fn render_multi_lane_flamegraph<W: Write>(
             css: &css,
             script_globals: &script_globals,
             viewer_js: MULTI_LANE_VIEWER_JS,
-            right_label: None,
         },
     )?;
 
-    let theme_x = right_x.saturating_sub(74);
-    let search_btn_x = theme_x.saturating_sub(84);
-    let global_matched_x = search_btn_x.saturating_sub(14);
-    let control_text_y = CONTROL_Y_OFFSET + 17;
+    write_toolbar(&mut writer, right_x, &format!("{} lanes", prepared.len()))?;
     writeln!(
         writer,
-        r#"<text id="matched" x="{global_matched_x}" y="{control_text_y}"></text>
-<g id="search" class="control-group" role="button" tabindex="0" aria-label="Search frames">
-<rect class="control-box" x="{search_btn_x}" y="{CONTROL_Y_OFFSET}" width="76" height="{CONTROL_HEIGHT}"/>
-<text class="control" x="{search_label_x}" y="{control_text_y}" text-anchor="middle">Search</text>
-</g>
-<g id="theme-toggle" class="control-group" role="button" tabindex="0" aria-label="Toggle light or dark theme">
-<rect class="control-box" x="{theme_x}" y="{CONTROL_Y_OFFSET}" width="74" height="{CONTROL_HEIGHT}"/>
-<text class="control" x="{theme_label_x}" y="{control_text_y}" text-anchor="middle">Theme</text>
-</g>
-<text id="details" class="hide" x="{XPAD}" y="{details_y}"> </text>"#,
-        search_label_x = search_btn_x + 38,
-        theme_label_x = theme_x + 37,
+        r#"<text id="details" class="hide" x="{XPAD}" y="{details_y}"> </text>"#,
         details_y = image_height.saturating_sub(4),
     )?;
 
     for (lane_idx, item) in prepared.iter().enumerate() {
         write_multi_lane_section(&mut writer, options, item, lane_idx, frames_width, right_x)?;
     }
+    write_footer(
+        &mut writer,
+        image_height.saturating_sub(18),
+        right_x,
+        "Each lane keeps its own unit, scale, and reset.",
+    )?;
     writeln!(writer, "</svg>")
 }
 
@@ -921,32 +1060,6 @@ fn write_frame_label<W: Write>(
     Ok(())
 }
 
-fn write_single_lane_toolbar<W: Write>(writer: &mut W, right_x: usize) -> io::Result<()> {
-    let theme_x = right_x.saturating_sub(74);
-    let search_btn_x = theme_x.saturating_sub(84);
-    let matched_x = search_btn_x.saturating_sub(14);
-    let control_text_y = CONTROL_Y_OFFSET + 17;
-    writeln!(
-        writer,
-        r#"<g id="unzoom" class="control-group hide" role="button" tabindex="0" aria-label="Reset zoom">
-<rect class="control-box" x="{XPAD}" y="{CONTROL_Y_OFFSET}" width="94" height="{CONTROL_HEIGHT}"/>
-<text class="control" x="{unzoom_label_x}" y="{control_text_y}" text-anchor="middle">Reset Zoom</text>
-</g>
-<text id="matched" x="{matched_x}" y="{control_text_y}"></text>
-<g id="search" class="control-group" role="button" tabindex="0" aria-label="Search frames">
-<rect class="control-box" x="{search_btn_x}" y="{CONTROL_Y_OFFSET}" width="76" height="{CONTROL_HEIGHT}"/>
-<text class="control" x="{search_label_x}" y="{control_text_y}" text-anchor="middle">Search</text>
-</g>
-<g id="theme-toggle" class="control-group" role="button" tabindex="0" aria-label="Toggle light or dark theme">
-<rect class="control-box" x="{theme_x}" y="{CONTROL_Y_OFFSET}" width="74" height="{CONTROL_HEIGHT}"/>
-<text class="control" x="{theme_label_x}" y="{control_text_y}" text-anchor="middle">Theme</text>
-</g>"#,
-        unzoom_label_x = XPAD + 47,
-        search_label_x = search_btn_x + 38,
-        theme_label_x = theme_x + 37,
-    )
-}
-
 fn write_flamegraph_svg<W: Write>(
     options: &RenderOptions,
     merged: &MergedStacks<'_>,
@@ -962,10 +1075,11 @@ fn write_flamegraph_svg<W: Write>(
         .checked_add(1)
         .and_then(|levels| levels.checked_mul(options.frame_height))
         .ok_or_else(layout_overflow)?;
-    let frames_y = CONTROL_Y_OFFSET + CONTROL_HEIGHT + TOOLBAR_BOTTOM_PAD;
+    let frames_y = TOOLBAR_Y + TOOLBAR_HEIGHT + FRAMES_TOP_PAD;
     let axis_y = frames_y + frames_height + 16;
     let status_y = axis_y + 12;
-    let image_height = status_y + STATUS_BAR_HEIGHT + 16;
+    let footer_y = status_y + STATUS_BAR_HEIGHT + 24;
+    let image_height = footer_y + 16;
 
     let css = single_lane_css(
         &options.font_type,
@@ -982,29 +1096,22 @@ fn write_flamegraph_svg<W: Write>(
         searchcolor = escape_js_string(&options.search_color),
         countname = escape_js_string(&options.count_name),
     );
-    let right_label = format!(
-        "{} {}",
-        format_grouped_samples(timemax, options.factor),
-        escape_xml(&options.count_name)
-    );
+    let total_txt = format_grouped_samples(timemax, options.factor);
+    let default_sub = format!("{total_txt} {}", options.count_name);
     write_svg_document_header(
         writer,
         &SvgDocumentHeader {
             image_width,
             image_height,
             title: &options.title,
-            subtitle: options
-                .subtitle
-                .as_deref()
-                .unwrap_or(DEFAULT_SUBTITLE_SINGLE),
+            subtitle: options.subtitle.as_deref().unwrap_or(&default_sub),
             css: &css,
             script_globals: &script_globals,
             viewer_js: SINGLE_LANE_VIEWER_JS,
-            right_label: Some(right_label),
         },
     )?;
 
-    write_single_lane_toolbar(writer, right_x)?;
+    write_toolbar(writer, right_x, &format!("{} frames", kept.len()))?;
     let mut grid_buf = String::new();
     write_gridlines(&mut grid_buf, frames_width_f64, usize_as_f64(frames_height));
     let mut axis_buf = String::new();
@@ -1032,16 +1139,15 @@ fn write_flamegraph_svg<W: Write>(
     };
     write_frame_groups(writer, options, &kept, &params)?;
 
-    writeln!(
-        writer,
-        r#"</svg>
-{axis_buf}
-<rect class="status-bg" x="{XPAD}" y="{status_y}" width="{frames_width}" height="{STATUS_BAR_HEIGHT}" rx="6" ry="6"/>
-<text id="details" x="{status_text_x}" y="{status_text_y}">Hover or focus a frame to inspect exact inclusive and self counts.</text>
-</svg>"#,
-        status_text_x = XPAD + 12,
-        status_text_y = status_y + 20,
-    )
+    writeln!(writer, "</svg>\n{axis_buf}")?;
+    let summary = default_status_summary(&kept, timemax, options.factor, &options.count_name, None);
+    write_status_card(writer, status_y, frames_width, right_x, "", &summary)?;
+    let note = format!(
+        "Frame width shows inclusive weight. Percentages use all {total_txt} {}.",
+        options.count_name
+    );
+    write_footer(writer, footer_y, right_x, &note)?;
+    writeln!(writer, "</svg>")
 }
 
 fn format_grouped_samples(samples: u64, factor: f64) -> String {
@@ -1184,9 +1290,11 @@ mod tests {
         assert!(text.contains("total_samples=\"1000\""));
         assert!(text.contains("total_samples=\"5000000\""));
         assert!(text.contains("OS Worker Threads</text>"));
-        assert!(text.contains("os_threads · microseconds</text>"));
+        assert!(text.contains(r#"data-scope="os_threads""#));
+        assert!(text.contains(r#"data-unit="microseconds""#));
         assert!(text.contains("Tokio Tasks (Busy)</text>"));
-        assert!(text.contains("tasks_busy · nanoseconds</text>"));
+        assert!(text.contains(r#"data-scope="tasks_busy""#));
+        assert!(text.contains(r#"data-unit="nanoseconds""#));
         assert!(text.contains("2,000 us</text>"));
         assert!(text.contains("10,000,000 ns</text>"));
         assert!(text.contains("all (2,000 us, 100%)"));

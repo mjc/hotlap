@@ -188,7 +188,7 @@ where
             .map(std::fs::read_to_string)
             .transpose()?;
         let (weight_unit, wrote_flamegraph, capture_stats) = summarize(
-            request.kind,
+            request,
             &std::fs::read_to_string(&xml_path)?,
             switch_xml.as_deref(),
             target_pid,
@@ -390,8 +390,30 @@ fn target_command(
     record_command.capture_output()
 }
 
+fn flamegraph_title(request: &ProfileRequest, pid: u32) -> String {
+    let prefix = match request.kind {
+        ProfileKind::Cpu => "CPU profile",
+        ProfileKind::Offcpu => "Off-CPU time",
+        ProfileKind::Async => "OS worker threads",
+        ProfileKind::Memory | ProfileKind::Latency => return "Flame Graph".to_owned(),
+    };
+    if let Some(program) = request.command.first() {
+        let name = Path::new(program)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(program);
+        if !name.is_empty() {
+            return format!("{prefix} · {name}");
+        }
+    }
+    if request.pid.is_some() {
+        return format!("{prefix} · PID {pid}");
+    }
+    prefix.to_owned()
+}
+
 fn summarize(
-    kind: ProfileKind,
+    request: &ProfileRequest,
     xml: &str,
     switch_xml: Option<&str>,
     pid: u32,
@@ -404,8 +426,10 @@ fn summarize(
     use crate::parsers::xctrace::{
         XctraceWeightUnit, parse_syscalls, parse_thread_states, parse_thread_states_with_stacks,
     };
+    let kind = request.kind;
+    let title = flamegraph_title(request, pid);
     match kind {
-        ProfileKind::Cpu => summarize_cpu(kind, xml, pid, layout),
+        ProfileKind::Cpu => summarize_cpu(kind, xml, pid, layout, &title),
         ProfileKind::Latency => {
             let (syscalls, total_duration_ns) = parse_syscalls(xml, pid)?;
             let total_calls = syscalls.total_calls;
@@ -454,7 +478,7 @@ fn summarize(
                     write_flamegraph_svg(
                         &report.folded,
                         report.unit,
-                        crate::flamegraph::INFERNO_DEFAULT_TITLE,
+                        &title,
                         &layout.flamegraph_svg(),
                     )?;
                     wrote_flamegraph = true;
@@ -488,6 +512,7 @@ fn summarize_cpu(
     xml: &str,
     pid: u32,
     layout: &ArtifactLayout,
+    title: &str,
 ) -> BackendResult<(
     crate::parsers::xctrace::XctraceWeightUnit,
     bool,
@@ -495,10 +520,7 @@ fn summarize_cpu(
 )> {
     let cpu = fold_cpu(xml, pid)?;
     std::fs::write(layout.stacks_folded(), &cpu.folded)?;
-    cpu.render(
-        &layout.flamegraph_svg(),
-        crate::flamegraph::INFERNO_DEFAULT_TITLE,
-    )?;
+    cpu.render(&layout.flamegraph_svg(), title)?;
     let profile = crate::summary::xctrace::CpuSummary::new(
         &cpu.profile,
         &cpu.folded,
