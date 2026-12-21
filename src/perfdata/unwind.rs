@@ -426,11 +426,14 @@ impl UnwindCursor {
     }
 }
 
+const PROT_EXEC: u32 = 4;
+
 #[derive(Clone)]
 struct ReportedModule {
     name: String,
     source: PathBuf,
     range: Range<u64>,
+    is_elf: bool,
     gc: bool,
     template: Module<ModuleBytes>,
     sections: ExplicitModuleSectionInfo<ModuleBytes>,
@@ -465,6 +468,15 @@ struct ModuleMemorySegment {
     file: Arc<File>,
     file_offset: u64,
     file_len: u64,
+    executable: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ElfLoadSegment {
+    file_offset: u64,
+    file_len: u64,
+    address: u64,
+    executable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -543,7 +555,7 @@ impl FramehopUnwinder {
             .file_name()
             .unwrap_or(path.as_os_str())
             .to_string_lossy();
-        self.report_object_mapping(path, &name, start, len, pgoff)
+        self.report_object_mapping(path, &name, start, len, pgoff, None)
             .map(|result| matches!(result, ObjectMappingResult::Added(_)))
     }
 
@@ -554,6 +566,7 @@ impl FramehopUnwinder {
         start: u64,
         len: u64,
         pgoff: u64,
+        prot: Option<u32>,
     ) -> Result<ObjectMappingResult, String> {
         if len == 0 || start.checked_add(len).is_none() {
             return Ok(ObjectMappingResult::Rejected);
@@ -566,7 +579,8 @@ impl FramehopUnwinder {
         let object = object::File::parse(cache.range(0, file_len)).map_err(|error| {
             format!("failed to parse unwind object {}: {error}", path.display())
         })?;
-        let Some(addresses) = object_mapping_addresses(&object, path, start, pgoff) else {
+        let Some(addresses) = object_mapping_addresses(&object, path, start, len, pgoff, prot)
+        else {
             return Ok(ObjectMappingResult::Rejected);
         };
         let Some(module_range) =
@@ -584,7 +598,8 @@ impl FramehopUnwinder {
             ArchUnwinder::X86_64 { .. } => PerfArch::X86_64,
             ArchUnwinder::Aarch64 { .. } => PerfArch::Aarch64,
         };
-        let dwarf = (object.format() == object::BinaryFormat::Elf).then(|| {
+        let is_elf = object.format() == object::BinaryFormat::Elf;
+        let dwarf = is_elf.then(|| {
             dwarf::Module::new(
                 &sections,
                 addresses,
@@ -603,6 +618,7 @@ impl FramehopUnwinder {
             name: name.to_owned(),
             source: path.to_path_buf(),
             range: module_range,
+            is_elf,
             gc: false,
             template: module,
             sections,
@@ -728,8 +744,36 @@ impl FramehopUnwinder {
             .module_for_ip(ip, |id| self.reported_modules[id].range.end)
     }
 
-    pub(crate) fn reported_module_start(&self, module: usize) -> u64 {
-        self.reported_modules[module].range.start
+    pub(crate) fn reported_module_matches_mapping(
+        &self,
+        module: usize,
+        path: &str,
+        start: u64,
+        len: u64,
+        pgoff: u64,
+        prot: Option<u32>,
+    ) -> bool {
+        let reported = &self.reported_modules[module];
+        if path.starts_with("/tmp/jitted-") {
+            return reported.range.start == start;
+        }
+        if reported.is_elf
+            && let Some(segment) = matching_elf_load_segment(
+                reported.memory_segments.iter().map(|seg| ElfLoadSegment {
+                    file_offset: seg.file_offset,
+                    file_len: seg.file_len,
+                    address: seg.range.start,
+                    executable: seg.executable,
+                }),
+                pgoff,
+                len,
+                prot,
+            )
+        {
+            return i128::from(start) - i128::from(pgoff)
+                == i128::from(segment.address) - i128::from(segment.file_offset);
+        }
+        reported.range.start == start.wrapping_sub(pgoff)
     }
 
     #[must_use]
@@ -1241,16 +1285,59 @@ fn module_memory_segments<'a>(
                 file: Arc::clone(file),
                 file_offset,
                 file_len,
+                executable: segment.permissions().executable(),
             })
         })
         .collect()
+}
+
+fn matching_elf_load_segment(
+    segments: impl Iterator<Item = ElfLoadSegment>,
+    pgoff: u64,
+    len: u64,
+    prot: Option<u32>,
+) -> Option<ElfSegmentMatchResult> {
+    let map_end = pgoff.saturating_add(len);
+    let want_exec = prot.map(|prot| prot & PROT_EXEC != 0);
+    let mut best: Option<(bool, u64, ElfLoadSegment)> = None;
+    for segment in segments {
+        let seg_end = segment.file_offset.saturating_add(segment.file_len);
+        let overlap_start = pgoff.max(segment.file_offset);
+        let overlap_end = map_end.min(seg_end);
+        let overlap = overlap_end.saturating_sub(overlap_start);
+        if overlap == 0 {
+            continue;
+        }
+        let prot_matches = want_exec.is_some_and(|exec| exec == segment.executable);
+        match best {
+            None => best = Some((prot_matches, overlap, segment)),
+            Some((best_prot, best_overlap, _))
+                if (prot_matches && !best_prot)
+                    || (prot_matches == best_prot && overlap > best_overlap) =>
+            {
+                best = Some((prot_matches, overlap, segment));
+            }
+            Some(_) => {}
+        }
+    }
+    best.map(|(_, _, segment)| ElfSegmentMatchResult {
+        file_offset: segment.file_offset,
+        address: segment.address,
+    })
+}
+
+struct ElfSegmentMatchResult {
+    file_offset: u64,
+    address: u64,
 }
 
 fn object_mapping_addresses<'a>(
     object: &object::File<'a, impl object::read::ReadRef<'a>>,
     path: &Path,
     start: u64,
+    len: u64,
     pgoff: u64,
+    prot: Option<u32>,
 ) -> Option<ModuleAddresses> {
     // perf reports start-pgoff (start for JIT). elfutils 0.195
     // dwfl_report_elf.c:170-201 ignores that base for ET_EXEC/ET_CORE.
@@ -1267,6 +1354,34 @@ fn object_mapping_addresses<'a>(
         .is_some_and(|path| path.starts_with("/tmp/jitted-"))
     {
         start
+    } else if object.format() == object::BinaryFormat::Elf {
+        // Intentional divergence from upstream perf 7.3.8 unwind-libdw.c:
+        // mold and lld pack PT_LOAD segments tightly in the file while
+        // bumping p_vaddr by a page per boundary, so `start - pgoff` lands
+        // +0x1000 (or more) above the true load bias and every .eh_frame FDE
+        // lookup shifts low by that gap. Match the covering PT_LOAD (using
+        // overlap and PF_X/PROT_EXEC on shared file pages) and subtract
+        // (p_vaddr - p_offset).
+        if let Some(segment) = matching_elf_load_segment(
+            object.segments().map(|segment| {
+                let (file_offset, file_len) = segment.file_range();
+                ElfLoadSegment {
+                    file_offset,
+                    file_len,
+                    address: segment.address(),
+                    executable: segment.permissions().executable(),
+                }
+            }),
+            pgoff,
+            len,
+            prot,
+        ) {
+            let seg_bias = i128::from(segment.address) - i128::from(segment.file_offset);
+            let bias = i128::from(start) - i128::from(pgoff) - seg_bias + i128::from(linked_base);
+            u64::try_from(bias).ok()?
+        } else {
+            start.checked_sub(pgoff)?
+        }
     } else {
         start.checked_sub(pgoff)?
     };
@@ -2009,5 +2124,145 @@ mod tests {
         );
 
         assert_eq!(frames, vec![0x4000]);
+    }
+
+    #[test]
+    fn matching_elf_load_segment_disambiguates_shared_page_with_prot_exec() {
+        // mold packs LOAD[1] (R E) immediately after LOAD[0] (R) in the file
+        // while bumping p_vaddr by +0x1000, so page 0x307000 overlaps both.
+        let segments = [
+            super::ElfLoadSegment {
+                file_offset: 0x0,
+                file_len: 0x0030_7fc0,
+                address: 0x0,
+                executable: false,
+            },
+            super::ElfLoadSegment {
+                file_offset: 0x0030_7fc0,
+                file_len: 0x0098_aa77,
+                address: 0x0030_8fc0,
+                executable: true,
+            },
+        ];
+
+        let exec_full = super::matching_elf_load_segment(
+            segments.into_iter(),
+            0x0030_7000,
+            0x0098_c000,
+            Some(super::PROT_EXEC | 1),
+        )
+        .expect("exec full match");
+        assert_eq!(exec_full.address - exec_full.file_offset, 0x1000);
+
+        // Even a single-page mapping covering mostly LOAD[0] bytes must pick
+        // LOAD[1] when PROT_EXEC is set.
+        let exec_one_page = super::matching_elf_load_segment(
+            segments.into_iter(),
+            0x0030_7000,
+            0x1000,
+            Some(super::PROT_EXEC | 1),
+        )
+        .expect("exec single-page match");
+        assert_eq!(exec_one_page.address - exec_one_page.file_offset, 0x1000);
+
+        // Read-only mapping picks LOAD[0].
+        let ro = super::matching_elf_load_segment(segments.into_iter(), 0x0, 0x0030_8000, Some(1))
+            .expect("ro match");
+        assert_eq!(ro.address - ro.file_offset, 0);
+
+        // Without prot (PERF_RECORD_MMAP), larger file overlap wins.
+        let no_prot =
+            super::matching_elf_load_segment(segments.into_iter(), 0x0030_7000, 0x0098_c000, None)
+                .expect("no-prot match");
+        assert_eq!(no_prot.address - no_prot.file_offset, 0x1000);
+    }
+
+    #[test]
+    fn mold_packed_et_dyn_object_mapping_subtracts_segment_bias() {
+        // Minimal 64-bit little-endian ET_DYN ELF with two PT_LOAD headers
+        // matching mold's packed layout:
+        //   LOAD[0]: Offset=0x0000, VirtAddr=0x0000, FileSiz=0x1d50, R
+        //   LOAD[1]: Offset=0x1d50, VirtAddr=0x2d50, FileSiz=0x0200, R E
+        let mut elf = vec![0_u8; 0x2000];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2; // ELFCLASS64
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        elf[16..18].copy_from_slice(&3_u16.to_le_bytes()); // ET_DYN
+        elf[18..20].copy_from_slice(&62_u16.to_le_bytes()); // EM_X86_64
+        elf[20..24].copy_from_slice(&1_u32.to_le_bytes()); // e_version
+        elf[32..40].copy_from_slice(&64_u64.to_le_bytes()); // e_phoff
+        elf[52..54].copy_from_slice(&64_u16.to_le_bytes()); // e_ehsize
+        elf[54..56].copy_from_slice(&56_u16.to_le_bytes()); // e_phentsize
+        elf[56..58].copy_from_slice(&2_u16.to_le_bytes()); // e_phnum
+
+        let write_phdr = |buf: &mut [u8], idx: usize, flags: u32, off: u64, vaddr: u64, sz: u64| {
+            let base = 64 + idx * 56;
+            buf[base..base + 4].copy_from_slice(&1_u32.to_le_bytes()); // PT_LOAD
+            buf[base + 4..base + 8].copy_from_slice(&flags.to_le_bytes());
+            buf[base + 8..base + 16].copy_from_slice(&off.to_le_bytes());
+            buf[base + 16..base + 24].copy_from_slice(&vaddr.to_le_bytes());
+            buf[base + 24..base + 32].copy_from_slice(&vaddr.to_le_bytes());
+            buf[base + 32..base + 40].copy_from_slice(&sz.to_le_bytes());
+            buf[base + 40..base + 48].copy_from_slice(&sz.to_le_bytes());
+            buf[base + 48..base + 56].copy_from_slice(&0x1000_u64.to_le_bytes());
+        };
+        write_phdr(&mut elf, 0, 4, 0x0, 0x0, 0x1d50); // PF_R
+        write_phdr(&mut elf, 1, 5, 0x1d50, 0x2d50, 0x200); // PF_R | PF_X
+
+        let file = tempfile::NamedTempFile::new().expect("temp elf");
+        std::fs::write(file.path(), &elf).expect("write temp elf");
+
+        let load_bias = 0x61c5_6b5e_7000_u64;
+        let exec_start = load_bias + 0x2000;
+        let exec_pgoff = 0x1000;
+        let exec_len = 0x2000;
+        let path_str = file.path().to_str().expect("utf-8 path");
+
+        let mut unwinder = super::FramehopUnwinder::new();
+        let result = unwinder
+            .report_object_mapping(
+                file.path(),
+                "mold-test",
+                exec_start,
+                exec_len,
+                exec_pgoff,
+                Some(super::PROT_EXEC | 1),
+            )
+            .expect("report mold mapping");
+        let super::ObjectMappingResult::Added(module) = result else {
+            panic!("expected Added module");
+        };
+
+        assert_eq!(unwinder.reported_modules[module].range.start, load_bias);
+        assert_eq!(
+            unwinder.reported_modules[module].range.end,
+            load_bias + 0x2f50
+        );
+        assert!(unwinder.reported_module_matches_mapping(
+            module,
+            path_str,
+            exec_start,
+            exec_len,
+            exec_pgoff,
+            Some(super::PROT_EXEC | 1),
+        ));
+        assert!(unwinder.reported_module_matches_mapping(
+            module,
+            path_str,
+            load_bias,
+            0x2000,
+            0,
+            Some(1),
+        ));
+        // Wrong perf 7.3.8 base (missing -0x1000 adjustment) must not match.
+        assert!(!unwinder.reported_module_matches_mapping(
+            module,
+            path_str,
+            exec_start + 0x1000,
+            exec_len,
+            exec_pgoff,
+            Some(super::PROT_EXEC | 1),
+        ));
     }
 }
