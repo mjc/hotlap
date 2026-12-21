@@ -1,8 +1,15 @@
-use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt::{self, Write as _};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
+use hashbrown::HashTable;
+use rustc_hash::{FxBuildHasher, FxHashMap};
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 
 pub const STITCH_LOG_ENV: &str = "HOTLAP_STITCH_LOG";
 pub const STITCH_LOG_FILE: &str = "profile.raw.task-stitch.jsonl";
@@ -13,6 +20,9 @@ pub const DEFAULT_LONG_POLL_THRESHOLDS_NS: [u64; 3] = [
     10_000_000, // 10 ms
 ];
 
+const NO_PARENT: u32 = u32::MAX;
+const STREAM_BUF_CAPACITY: usize = 64 * 1024;
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TaskPollInterval {
     pub tid: u64,
@@ -20,6 +30,30 @@ pub struct TaskPollInterval {
     pub end_ns: u128,
     pub task_id: u64,
     pub label: String,
+}
+
+/// Borrowed view of an indexed [`TaskPollInterval`] returned by [`TaskStitchIndex::find`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TaskPollIntervalRef<'a> {
+    pub tid: u64,
+    pub start_ns: u128,
+    pub end_ns: u128,
+    pub task_id: u64,
+    pub label: &'a str,
+}
+
+impl TaskPollIntervalRef<'_> {
+    /// Materializes an owned [`TaskPollInterval`].
+    #[must_use]
+    pub fn to_owned_interval(&self) -> TaskPollInterval {
+        TaskPollInterval {
+            tid: self.tid,
+            start_ns: self.start_ns,
+            end_ns: self.end_ns,
+            task_id: self.task_id,
+            label: self.label.to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -35,36 +69,6 @@ pub enum TaskStitchLifecycleEvent {
         ts_ns: u128,
         task_id: u64,
     },
-}
-
-#[derive(Deserialize)]
-struct RawLifecycleEvent {
-    kind: String,
-    tid: u64,
-    ts_ns: u128,
-    task_id: u64,
-    label: Option<String>,
-}
-
-impl RawLifecycleEvent {
-    fn into_event(self) -> Result<TaskStitchLifecycleEvent, String> {
-        match self.kind.as_str() {
-            "spawn" => Ok(TaskStitchLifecycleEvent::Spawn {
-                tid: self.tid,
-                ts_ns: self.ts_ns,
-                task_id: self.task_id,
-                label: self
-                    .label
-                    .ok_or_else(|| "missing 'label' field in spawn lifecycle event".to_owned())?,
-            }),
-            "terminate" => Ok(TaskStitchLifecycleEvent::Terminate {
-                tid: self.tid,
-                ts_ns: self.ts_ns,
-                task_id: self.task_id,
-            }),
-            other => Err(format!("unsupported lifecycle event kind '{other}'")),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -188,16 +192,93 @@ pub struct StitchStats {
     pub truncated_tail_dropped: bool,
 }
 
-#[derive(Deserialize)]
-struct KindTag<'a> {
-    kind: Option<&'a str>,
+/// Compact 40-byte representation of a poll interval indexed by OS thread.
+///
+/// Storing `start_ns` as two `u64` halves removes 8 bytes of 16-byte `u128` padding
+/// while preserving full 128-bit timestamp fidelity; `label_id` indexes into
+/// [`TaskStitchIndex::labels`], and `parent` links nested polls (`NO_PARENT` = none).
+#[derive(Clone, Copy, Debug)]
+struct CompactPoll {
+    start_ns_lo: u64,
+    start_ns_hi: u64,
+    duration_ns: u64,
+    task_id: u64,
+    label_id: u32,
+    parent: u32,
 }
 
-type PollsByThread = HashMap<u64, Vec<(TaskPollInterval, Option<usize>)>>;
+impl CompactPoll {
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn new(start_ns: u128, end_ns: u128, task_id: u64, label_id: u32) -> Self {
+        Self {
+            start_ns_lo: start_ns as u64,
+            start_ns_hi: (start_ns >> 64) as u64,
+            duration_ns: u64::try_from(end_ns - start_ns).unwrap_or(u64::MAX),
+            task_id,
+            label_id,
+            parent: NO_PARENT,
+        }
+    }
+
+    #[inline]
+    fn start_ns(self) -> u128 {
+        u128::from(self.start_ns_lo) | (u128::from(self.start_ns_hi) << 64)
+    }
+
+    #[inline]
+    fn end_ns(self) -> u128 {
+        self.start_ns().saturating_add(u128::from(self.duration_ns))
+    }
+}
+
+struct LabelInterner {
+    labels: Vec<Box<str>>,
+    table: HashTable<u32>,
+    hasher: FxBuildHasher,
+}
+
+impl LabelInterner {
+    fn new() -> Self {
+        Self {
+            labels: Vec::new(),
+            table: HashTable::new(),
+            hasher: FxBuildHasher,
+        }
+    }
+
+    #[inline]
+    fn intern(&mut self, label: &str) -> u32 {
+        use std::hash::BuildHasher as _;
+        let hash = self.hasher.hash_one(label);
+        if let Some(&id) = self
+            .table
+            .find(hash, |&id| &*self.labels[id as usize] == label)
+        {
+            return id;
+        }
+        let id =
+            u32::try_from(self.labels.len()).expect("unique stitch label count exceeded u32::MAX");
+        self.labels.push(Box::from(label));
+        let labels = &self.labels;
+        let hasher = &self.hasher;
+        self.table.insert_unique(hash, id, |&existing| {
+            hasher.hash_one(&*labels[existing as usize])
+        });
+        id
+    }
+
+    fn into_labels(self) -> Vec<Box<str>> {
+        self.labels
+    }
+}
+
+type PollsByThread = FxHashMap<u64, Vec<CompactPoll>>;
 
 #[derive(Clone, Debug, Default)]
 pub struct TaskStitchIndex {
     by_tid: PollsByThread,
+    labels: Vec<Box<str>>,
     intervals_loaded: usize,
     spawn_events: usize,
     terminate_events: usize,
@@ -206,42 +287,615 @@ pub struct TaskStitchIndex {
     warnings: Vec<String>,
 }
 
-fn nearest_rank_percentile(sorted: &[u64], permille: usize) -> u64 {
-    if sorted.is_empty() {
-        return 0;
+/// Borrowed `Cow<'de, str>` deserializer that preserves zero-copy `&'de str` when unescaped.
+struct BorrowedCowStr<'de>(Cow<'de, str>);
+
+impl<'de> Deserialize<'de> for BorrowedCowStr<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct CowVisitor;
+
+        impl<'de> Visitor<'de> for CowVisitor {
+            type Value = BorrowedCowStr<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+
+            fn visit_borrowed_str<E>(self, v: &'de str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(BorrowedCowStr(Cow::Borrowed(v)))
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(BorrowedCowStr(Cow::Owned(v.to_owned())))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(BorrowedCowStr(Cow::Owned(v)))
+            }
+        }
+
+        deserializer.deserialize_str(CowVisitor)
     }
-    let rank = sorted.len().saturating_mul(permille).div_ceil(1000);
-    let idx = rank.saturating_sub(1).min(sorted.len() - 1);
-    sorted[idx]
 }
 
-fn compute_duration_stats(mut durations: Vec<u64>, thresholds_ns: &[u64]) -> PollDurationStats {
-    durations.sort_unstable();
-    let total_busy_ns = durations.iter().map(|&d| u128::from(d)).sum();
-    let mut long_polls = BTreeMap::new();
-    for &threshold in thresholds_ns {
-        let start = durations.partition_point(|&d| d < threshold);
-        long_polls.insert(threshold, durations.len() - start);
+struct RawStitchRecord<'de> {
+    kind: Option<Cow<'de, str>>,
+    tid: Option<u64>,
+    start_ns: Option<u128>,
+    end_ns: Option<u128>,
+    ts_ns: Option<u128>,
+    task_id: Option<u64>,
+    label: Option<Cow<'de, str>>,
+}
+
+impl<'de> Deserialize<'de> for RawStitchRecord<'de> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        enum Field {
+            Kind,
+            Tid,
+            StartNs,
+            EndNs,
+            TsNs,
+            TaskId,
+            Label,
+            Ignore,
+        }
+
+        impl<'de> Deserialize<'de> for Field {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                struct FieldVisitor;
+
+                impl Visitor<'_> for FieldVisitor {
+                    type Value = Field;
+
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("a task stitch JSON field name")
+                    }
+
+                    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+                    where
+                        E: de::Error,
+                    {
+                        Ok(match value {
+                            "kind" => Field::Kind,
+                            "tid" => Field::Tid,
+                            "start_ns" => Field::StartNs,
+                            "end_ns" => Field::EndNs,
+                            "ts_ns" => Field::TsNs,
+                            "task_id" => Field::TaskId,
+                            "label" => Field::Label,
+                            _ => Field::Ignore,
+                        })
+                    }
+                }
+
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct RecordVisitor;
+
+        impl<'de> Visitor<'de> for RecordVisitor {
+            type Value = RawStitchRecord<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a task stitch JSON object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut kind = None;
+                let mut tid = None;
+                let mut start_ns = None;
+                let mut end_ns = None;
+                let mut ts_ns = None;
+                let mut task_id = None;
+                let mut label = None;
+
+                while let Some(field) = map.next_key::<Field>()? {
+                    match field {
+                        Field::Kind => {
+                            kind = map
+                                .next_value::<Option<BorrowedCowStr<'de>>>()?
+                                .map(|s| s.0);
+                        }
+                        Field::Tid => tid = Some(map.next_value::<u64>()?),
+                        Field::StartNs => start_ns = Some(map.next_value::<u128>()?),
+                        Field::EndNs => end_ns = Some(map.next_value::<u128>()?),
+                        Field::TsNs => ts_ns = Some(map.next_value::<u128>()?),
+                        Field::TaskId => task_id = Some(map.next_value::<u64>()?),
+                        Field::Label => {
+                            label = map
+                                .next_value::<Option<BorrowedCowStr<'de>>>()?
+                                .map(|s| s.0);
+                        }
+                        Field::Ignore => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                Ok(RawStitchRecord {
+                    kind,
+                    tid,
+                    start_ns,
+                    end_ns,
+                    ts_ns,
+                    task_id,
+                    label,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(RecordVisitor)
     }
+}
+
+enum ParsedLine<'a> {
+    Poll {
+        tid: u64,
+        start_ns: u128,
+        end_ns: u128,
+        task_id: u64,
+        label: Cow<'a, str>,
+    },
+    Spawn,
+    Terminate,
+    ClockAnchor,
+}
+
+struct LineParseError {
+    message: String,
+    is_eof: bool,
+}
+
+#[inline]
+fn parse_json_u64(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let &first = bytes.first()?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    if first == b'0' {
+        if bytes.get(1).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        return Some((0, &bytes[1..]));
+    }
+    let mut val = u64::from(first - b'0');
+    let mut i = 1;
+    while let Some(&b) = bytes.get(i) {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        i += 1;
+    }
+    Some((val, &bytes[i..]))
+}
+
+#[inline]
+fn parse_json_u128(bytes: &[u8]) -> Option<(u128, &[u8])> {
+    let &first = bytes.first()?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    if first == b'0' {
+        if bytes.get(1).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        return Some((0, &bytes[1..]));
+    }
+    // Fast 64-bit path covers all Unix nanosecond timestamps through year 2554.
+    let mut val64 = u64::from(first - b'0');
+    let mut i = 1;
+    while i < 19 {
+        let Some(&b) = bytes.get(i) else {
+            return Some((u128::from(val64), &bytes[i..]));
+        };
+        if !b.is_ascii_digit() {
+            return Some((u128::from(val64), &bytes[i..]));
+        }
+        val64 = val64 * 10 + u64::from(b - b'0');
+        i += 1;
+    }
+    let mut val = u128::from(val64);
+    while let Some(&b) = bytes.get(i) {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        val = val.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
+        i += 1;
+    }
+    Some((val, &bytes[i..]))
+}
+
+/// Unescapes a canonical JSON string body (without surrounding quotes) into `out`.
+/// Returns `false` for invalid escapes or UTF-16 surrogate pairs so callers fall back
+/// to `serde_json` for full RFC 8259 handling and error reporting.
+fn unescape_canonical_json_str(bytes: &[u8], out: &mut String) -> bool {
+    out.clear();
+    let mut i = 0;
+    let mut chunk_start = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' {
+            return false;
+        }
+        if b != b'\\' {
+            i += 1;
+            continue;
+        }
+        if i > chunk_start {
+            // `bytes` is a subslice of a valid UTF-8 `&str` split only at ASCII bytes.
+            let Ok(chunk) = std::str::from_utf8(&bytes[chunk_start..i]) else {
+                return false;
+            };
+            out.push_str(chunk);
+        }
+        i += 1;
+        let Some(&esc) = bytes.get(i) else {
+            return false;
+        };
+        match esc {
+            b'"' => out.push('"'),
+            b'\\' => out.push('\\'),
+            b'/' => out.push('/'),
+            b'b' => out.push('\u{0008}'),
+            b'f' => out.push('\u{000C}'),
+            b'n' => out.push('\n'),
+            b'r' => out.push('\r'),
+            b't' => out.push('\t'),
+            b'u' => {
+                let Some(hex) = bytes.get(i + 1..i + 5) else {
+                    return false;
+                };
+                let mut code = 0_u32;
+                for &h in hex {
+                    let digit = match h {
+                        b'0'..=b'9' => u32::from(h - b'0'),
+                        b'a'..=b'f' => u32::from(h - b'a') + 10,
+                        b'A'..=b'F' => u32::from(h - b'A') + 10,
+                        _ => return false,
+                    };
+                    code = (code << 4) | digit;
+                }
+                // Surrogate code points fall back to `serde_json` for pair decoding.
+                let Some(ch) = char::from_u32(code) else {
+                    return false;
+                };
+                out.push(ch);
+                i += 4;
+            }
+            _ => return false,
+        }
+        i += 1;
+        chunk_start = i;
+    }
+    if chunk_start < bytes.len() {
+        let Ok(chunk) = std::str::from_utf8(&bytes[chunk_start..]) else {
+            return false;
+        };
+        out.push_str(chunk);
+    }
+    true
+}
+
+/// Strictly validates and parses canonical poll lines emitted by `hotlap-tokio`
+/// in a single zero-allocation scan (reusing `unescape_buf` when a label contains escapes).
+/// Any non-canonical shape (lifecycle events, whitespace, reordered fields, surrogate escapes,
+/// malformed or truncated input) returns `None` and falls through to the full `serde_json`
+/// single-pass visitor.
+#[inline]
+fn parse_canonical_poll_line<'a>(
+    line: &'a str,
+    unescape_buf: &'a mut String,
+) -> Option<ParsedLine<'a>> {
+    let rest = line.as_bytes().strip_prefix(b"{\"tid\":")?;
+    let (tid, rest) = parse_json_u64(rest)?;
+    let rest = rest.strip_prefix(b",\"start_ns\":")?;
+    let (start_ns, rest) = parse_json_u128(rest)?;
+    let rest = rest.strip_prefix(b",\"end_ns\":")?;
+    let (end_ns, rest) = parse_json_u128(rest)?;
+    let rest = rest.strip_prefix(b",\"task_id\":")?;
+    let (task_id, rest) = parse_json_u64(rest)?;
+    let rest = rest.strip_prefix(b",\"label\":\"")?;
+    let label_bytes = rest.strip_suffix(b"\"}")?;
+    let label = if let Some(special_pos) = label_bytes
+        .iter()
+        .position(|&b| b < 0x20 || b == b'"' || b == b'\\')
+    {
+        if label_bytes[special_pos] != b'\\' {
+            return None;
+        }
+        if !unescape_canonical_json_str(label_bytes, unescape_buf) {
+            return None;
+        }
+        Cow::Borrowed(unescape_buf.as_str())
+    } else {
+        // `line` is valid UTF-8 and we only stripped ASCII prefixes/suffixes, so the slice is valid UTF-8.
+        let label_start = line.len() - 2 - label_bytes.len();
+        Cow::Borrowed(&line[label_start..line.len() - 2])
+    };
+    Some(ParsedLine::Poll {
+        tid,
+        start_ns,
+        end_ns,
+        task_id,
+        label,
+    })
+}
+
+fn parse_stitch_line<'a>(
+    trimmed: &'a str,
+    line_no: usize,
+    unescape_buf: &'a mut String,
+) -> Result<ParsedLine<'a>, LineParseError> {
+    if let Some(poll) = parse_canonical_poll_line(trimmed, unescape_buf) {
+        return Ok(poll);
+    }
+
+    let raw: RawStitchRecord<'_> = serde_json::from_str(trimmed).map_err(|err| LineParseError {
+        message: format!("invalid task stitch JSON on line {line_no}: {err}"),
+        is_eof: err.is_eof(),
+    })?;
+
+    match raw.kind.as_deref() {
+        Some("spawn") => {
+            let missing = if raw.tid.is_none() {
+                Some("tid")
+            } else if raw.ts_ns.is_none() {
+                Some("ts_ns")
+            } else if raw.task_id.is_none() {
+                Some("task_id")
+            } else if raw.label.is_none() {
+                Some("label")
+            } else {
+                None
+            };
+            if let Some(field) = missing {
+                return Err(LineParseError {
+                    message: format!(
+                        "invalid task stitch lifecycle JSON on line {line_no}: missing '{field}' field in spawn lifecycle event"
+                    ),
+                    is_eof: false,
+                });
+            }
+            Ok(ParsedLine::Spawn)
+        }
+        Some("terminate") => {
+            let missing = if raw.tid.is_none() {
+                Some("tid")
+            } else if raw.ts_ns.is_none() {
+                Some("ts_ns")
+            } else if raw.task_id.is_none() {
+                Some("task_id")
+            } else {
+                None
+            };
+            if let Some(field) = missing {
+                return Err(LineParseError {
+                    message: format!(
+                        "invalid task stitch lifecycle JSON on line {line_no}: missing '{field}' field in terminate lifecycle event"
+                    ),
+                    is_eof: false,
+                });
+            }
+            Ok(ParsedLine::Terminate)
+        }
+        Some("clock_anchor") => Ok(ParsedLine::ClockAnchor),
+        Some(other) => Err(LineParseError {
+            message: format!("unsupported task stitch record kind '{other}' on line {line_no}"),
+            is_eof: false,
+        }),
+        None => {
+            let (Some(tid), Some(start_ns), Some(end_ns), Some(task_id), Some(label)) =
+                (raw.tid, raw.start_ns, raw.end_ns, raw.task_id, raw.label)
+            else {
+                return Err(LineParseError {
+                    message: format!(
+                        "invalid task stitch JSON on line {line_no}: missing required poll interval field"
+                    ),
+                    is_eof: false,
+                });
+            };
+            Ok(ParsedLine::Poll {
+                tid,
+                start_ns,
+                end_ns,
+                task_id,
+                label,
+            })
+        }
+    }
+}
+
+#[derive(Default)]
+struct StreamMeta {
+    truncated_tail_dropped: bool,
+    warnings: Vec<String>,
+}
+
+impl StreamMeta {
+    fn record_truncated_tail(&mut self, line_no: usize) {
+        self.truncated_tail_dropped = true;
+        self.warnings.push(format!(
+            "ignored truncated trailing task stitch JSONL line (line {line_no})"
+        ));
+    }
+}
+
+fn stream_jsonl_reader<R: BufRead>(
+    mut reader: R,
+    mut on_record: impl FnMut(ParsedLine<'_>),
+) -> io::Result<StreamMeta> {
+    let mut meta = StreamMeta::default();
+    let mut line_buf = Vec::with_capacity(512);
+    let mut unescape_buf = String::new();
+    let mut line_no = 0usize;
+
+    loop {
+        line_buf.clear();
+        let read = reader.read_until(b'\n', &mut line_buf)?;
+        if read == 0 {
+            break;
+        }
+        line_no += 1;
+        let has_newline = line_buf.last() == Some(&b'\n');
+        let slice = if has_newline {
+            &line_buf[..line_buf.len() - 1]
+        } else {
+            &line_buf[..]
+        };
+        if slice.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+
+        let text = match std::str::from_utf8(slice) {
+            Ok(s) => s,
+            Err(err) => {
+                // An un-terminated final line cut off mid-UTF-8 codepoint (`error_len().is_none()`)
+                // is an EOF-truncated tail from an unflushed process exit.
+                if !has_newline && err.error_len().is_none() {
+                    meta.record_truncated_tail(line_no);
+                    break;
+                }
+                return Err(io::Error::new(io::ErrorKind::InvalidData, err));
+            }
+        };
+
+        let trimmed = text.trim();
+        match parse_stitch_line(trimmed, line_no, &mut unescape_buf) {
+            Ok(record) => on_record(record),
+            Err(err) if !has_newline && err.is_eof => {
+                meta.record_truncated_tail(line_no);
+                break;
+            }
+            Err(err) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, err.message));
+            }
+        }
+    }
+
+    Ok(meta)
+}
+
+fn stream_jsonl_str(
+    jsonl: &str,
+    mut on_record: impl FnMut(ParsedLine<'_>),
+) -> Result<StreamMeta, String> {
+    let mut meta = StreamMeta::default();
+    let mut unescape_buf = String::new();
+    let mut line_no = 0usize;
+
+    for raw in jsonl.split_inclusive('\n') {
+        line_no += 1;
+        let has_newline = raw.ends_with('\n');
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match parse_stitch_line(trimmed, line_no, &mut unescape_buf) {
+            Ok(record) => on_record(record),
+            Err(err) if !has_newline && err.is_eof => {
+                meta.record_truncated_tail(line_no);
+                break;
+            }
+            Err(err) => return Err(err.message),
+        }
+    }
+
+    Ok(meta)
+}
+
+#[inline]
+fn percentile_index(len: usize, permille: usize) -> usize {
+    let rank = len.saturating_mul(permille).div_ceil(1000);
+    rank.saturating_sub(1).min(len - 1)
+}
+
+#[inline]
+fn select_next_percentile(
+    rest: &mut [u64],
+    prev_idx: usize,
+    target_idx: usize,
+    prev_val: u64,
+) -> (u64, usize, &mut [u64]) {
+    if target_idx == prev_idx {
+        return (prev_val, prev_idx, rest);
+    }
+    let rel = target_idx - prev_idx - 1;
+    let (_, &mut val, next_rest) = rest.select_nth_unstable(rel);
+    (val, target_idx, next_rest)
+}
+
+/// Computes exact nearest-rank percentiles (`p50`, `p95`, `p99`, `p99.9`, `max`) in O(n)
+/// using `select_nth_unstable` instead of a full O(n log n) sort.
+fn select_percentiles_in_place(durations: &mut [u64]) -> (u64, u64, u64, u64, u64) {
+    let len = durations.len();
+    if len == 0 {
+        return (0, 0, 0, 0, 0);
+    }
+    let idx_50 = percentile_index(len, 500);
+    let idx_95 = percentile_index(len, 950);
+    let idx_99 = percentile_index(len, 990);
+    let idx_999 = percentile_index(len, 999);
+
+    let (_, &mut p50, rest) = durations.select_nth_unstable(idx_50);
+    let (p95, prev_idx, rest) = select_next_percentile(rest, idx_50, idx_95, p50);
+    let (p99, prev_idx, rest) = select_next_percentile(rest, prev_idx, idx_99, p95);
+    let (p99_9, _, rest) = select_next_percentile(rest, prev_idx, idx_999, p99);
+    let max = rest.iter().copied().max().unwrap_or(p99_9);
+    (p50, p95, p99, p99_9, max)
+}
+
+fn compute_duration_stats_in_place(
+    durations: &mut [u64],
+    total_busy_ns: u128,
+    thresholds_ns: &[u64],
+) -> PollDurationStats {
+    let mut long_counts: SmallVec<[usize; 4]> = smallvec::smallvec![0; thresholds_ns.len()];
+    if !thresholds_ns.is_empty() {
+        for &d in durations.iter() {
+            for (count, &threshold) in long_counts.iter_mut().zip(thresholds_ns) {
+                *count += usize::from(d >= threshold);
+            }
+        }
+    }
+    let mut long_polls = BTreeMap::new();
+    for (&threshold, count) in thresholds_ns.iter().zip(long_counts) {
+        long_polls.insert(threshold, count);
+    }
+    let (p50_ns, p95_ns, p99_ns, p99_9_ns, max_ns) = select_percentiles_in_place(durations);
     PollDurationStats {
         count: durations.len(),
         total_busy_ns,
-        p50_ns: nearest_rank_percentile(&durations, 500),
-        p95_ns: nearest_rank_percentile(&durations, 950),
-        p99_ns: nearest_rank_percentile(&durations, 990),
-        p99_9_ns: nearest_rank_percentile(&durations, 999),
-        max_ns: durations.last().copied().unwrap_or(0),
+        p50_ns,
+        p95_ns,
+        p99_ns,
+        p99_9_ns,
+        max_ns,
         long_polls,
     }
-}
-
-fn is_truncated_tail_slice(tail: &[u8]) -> bool {
-    if tail.iter().all(u8::is_ascii_whitespace) {
-        return false;
-    }
-    serde_json::from_slice::<KindTag<'_>>(tail).is_err_and(|err| err.is_eof())
-        || serde_json::from_slice::<TaskPollInterval>(tail).is_err_and(|err| err.is_eof())
-        || serde_json::from_slice::<RawLifecycleEvent>(tail).is_err_and(|err| err.is_eof())
 }
 
 fn is_default_location_label(label: &str) -> bool {
@@ -256,6 +910,290 @@ fn is_default_location_label(label: &str) -> bool {
         && col.bytes().all(|b| b.is_ascii_digit())
 }
 
+struct TaskAccum {
+    label: String,
+    is_default_label: bool,
+    durations: Vec<u64>,
+    total_busy_ns: u128,
+}
+
+#[derive(Default)]
+struct SummaryAccumulator {
+    by_task: FxHashMap<u64, TaskAccum>,
+    by_worker: FxHashMap<u64, (usize, u128)>,
+    total_polls: usize,
+    spawn_events: usize,
+    terminate_events: usize,
+    skipped_reversed_intervals: usize,
+}
+
+#[derive(Clone, Copy)]
+struct SummaryCounts {
+    total_polls: usize,
+    spawn_events: usize,
+    terminate_events: usize,
+    skipped_reversed_intervals: usize,
+}
+
+fn finalize_stitch_summary<T>(
+    tasks: FxHashMap<u64, T>,
+    by_worker: FxHashMap<u64, (usize, u128)>,
+    counts: SummaryCounts,
+    long_poll_thresholds_ns: &[u64],
+    meta: StreamMeta,
+    mut unpack_task: impl FnMut(T) -> (String, Vec<u64>, u128),
+) -> StitchLogSummary {
+    let mut by_task = Vec::with_capacity(tasks.len());
+    let mut overall_busy = 0_u128;
+    let mut overall_max = 0_u64;
+    let mut overall_long_polls: BTreeMap<u64, usize> = long_poll_thresholds_ns
+        .iter()
+        .map(|&threshold| (threshold, 0))
+        .collect();
+
+    let single_task = tasks.len() == 1;
+    let mut all_durations = if single_task {
+        Vec::new()
+    } else {
+        Vec::with_capacity(counts.total_polls)
+    };
+    let mut single_task_stats = None;
+
+    for (task_id, raw_task) in tasks {
+        let (label, mut durations, total_busy_ns) = unpack_task(raw_task);
+        let stats =
+            compute_duration_stats_in_place(&mut durations, total_busy_ns, long_poll_thresholds_ns);
+        overall_busy = overall_busy.saturating_add(stats.total_busy_ns);
+        overall_max = overall_max.max(stats.max_ns);
+        for (&threshold, &count) in &stats.long_polls {
+            *overall_long_polls.entry(threshold).or_default() += count;
+        }
+        if single_task {
+            single_task_stats = Some(stats.clone());
+        } else {
+            all_durations.extend_from_slice(&durations);
+        }
+        drop(durations);
+        by_task.push(TaskPollSummary {
+            task_id,
+            label,
+            stats,
+        });
+    }
+
+    let overall = if let Some(stats) = single_task_stats {
+        stats
+    } else {
+        let (p50_ns, p95_ns, p99_ns, p99_9_ns, _) = select_percentiles_in_place(&mut all_durations);
+        PollDurationStats {
+            count: all_durations.len(),
+            total_busy_ns: overall_busy,
+            p50_ns,
+            p95_ns,
+            p99_ns,
+            p99_9_ns,
+            max_ns: overall_max,
+            long_polls: overall_long_polls,
+        }
+    };
+
+    by_task.sort_by(|left, right| {
+        right
+            .stats
+            .total_busy_ns
+            .cmp(&left.stats.total_busy_ns)
+            .then_with(|| right.stats.count.cmp(&left.stats.count))
+            .then_with(|| left.task_id.cmp(&right.task_id))
+    });
+
+    let total_busy = overall.total_busy_ns;
+    let mut workers = by_worker
+        .into_iter()
+        .map(|(tid, (poll_count, total_busy_ns))| {
+            #[allow(clippy::cast_precision_loss)]
+            let share_pct = if total_busy == 0 {
+                0.0
+            } else {
+                (total_busy_ns as f64 / total_busy as f64) * 100.0
+            };
+            WorkerBalanceSummary {
+                tid,
+                poll_count,
+                total_busy_ns,
+                share_pct,
+            }
+        })
+        .collect::<Vec<_>>();
+    workers.sort_by(|left, right| {
+        right
+            .total_busy_ns
+            .cmp(&left.total_busy_ns)
+            .then_with(|| right.poll_count.cmp(&left.poll_count))
+            .then_with(|| left.tid.cmp(&right.tid))
+    });
+
+    StitchLogSummary {
+        overall,
+        by_task,
+        workers,
+        spawn_events: counts.spawn_events,
+        terminate_events: counts.terminate_events,
+        skipped_reversed_intervals: counts.skipped_reversed_intervals,
+        truncated_tail_dropped: meta.truncated_tail_dropped,
+        warnings: meta.warnings,
+    }
+}
+
+impl SummaryAccumulator {
+    #[inline]
+    fn ingest(&mut self, record: ParsedLine<'_>) {
+        match record {
+            ParsedLine::Spawn => self.spawn_events += 1,
+            ParsedLine::Terminate => self.terminate_events += 1,
+            ParsedLine::ClockAnchor => {}
+            ParsedLine::Poll {
+                tid,
+                start_ns,
+                end_ns,
+                task_id,
+                label,
+            } => {
+                if end_ns < start_ns {
+                    self.skipped_reversed_intervals += 1;
+                    return;
+                }
+                let dur_ns = u64::try_from(end_ns - start_ns).unwrap_or(u64::MAX);
+                self.total_polls += 1;
+                let worker_entry = self.by_worker.entry(tid).or_default();
+                worker_entry.0 += 1;
+                worker_entry.1 = worker_entry.1.saturating_add(u128::from(dur_ns));
+
+                match self.by_task.entry(task_id) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        let is_default = is_default_location_label(&label);
+                        slot.insert(TaskAccum {
+                            label: label.into_owned(),
+                            is_default_label: is_default,
+                            durations: vec![dur_ns],
+                            total_busy_ns: u128::from(dur_ns),
+                        });
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        let task_entry = slot.get_mut();
+                        if task_entry.is_default_label
+                            && task_entry.label != *label
+                            && !is_default_location_label(&label)
+                        {
+                            task_entry.label.clear();
+                            task_entry.label.push_str(&label);
+                            task_entry.is_default_label = false;
+                        }
+                        task_entry.total_busy_ns =
+                            task_entry.total_busy_ns.saturating_add(u128::from(dur_ns));
+                        task_entry.durations.push(dur_ns);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self, long_poll_thresholds_ns: &[u64], meta: StreamMeta) -> StitchLogSummary {
+        finalize_stitch_summary(
+            self.by_task,
+            self.by_worker,
+            SummaryCounts {
+                total_polls: self.total_polls,
+                spawn_events: self.spawn_events,
+                terminate_events: self.terminate_events,
+                skipped_reversed_intervals: self.skipped_reversed_intervals,
+            },
+            long_poll_thresholds_ns,
+            meta,
+            |acc| (acc.label, acc.durations, acc.total_busy_ns),
+        )
+    }
+}
+
+struct IndexBuilder {
+    by_tid: PollsByThread,
+    interner: LabelInterner,
+    intervals_loaded: usize,
+    spawn_events: usize,
+    terminate_events: usize,
+    skipped_reversed_intervals: usize,
+}
+
+impl IndexBuilder {
+    fn new() -> Self {
+        Self {
+            by_tid: PollsByThread::default(),
+            interner: LabelInterner::new(),
+            intervals_loaded: 0,
+            spawn_events: 0,
+            terminate_events: 0,
+            skipped_reversed_intervals: 0,
+        }
+    }
+
+    #[inline]
+    fn ingest(&mut self, record: ParsedLine<'_>) {
+        match record {
+            ParsedLine::Spawn => self.spawn_events += 1,
+            ParsedLine::Terminate => self.terminate_events += 1,
+            ParsedLine::ClockAnchor => {}
+            ParsedLine::Poll {
+                tid,
+                start_ns,
+                end_ns,
+                task_id,
+                label,
+            } => {
+                if end_ns < start_ns {
+                    self.skipped_reversed_intervals += 1;
+                    return;
+                }
+                let label_id = self.interner.intern(&label);
+                self.by_tid
+                    .entry(tid)
+                    .or_default()
+                    .push(CompactPoll::new(start_ns, end_ns, task_id, label_id));
+                self.intervals_loaded += 1;
+            }
+        }
+    }
+
+    fn finish(mut self, meta: StreamMeta) -> TaskStitchIndex {
+        for list in self.by_tid.values_mut() {
+            list.shrink_to_fit();
+            list.sort_unstable_by_key(|iv| (iv.start_ns(), std::cmp::Reverse(iv.end_ns())));
+            // Link to the nearest earlier poll ending later. This skips expired
+            // siblings and keeps gap lookups bounded by the nesting depth.
+            for i in 1..list.len() {
+                let current_end = list[i].end_ns();
+                let mut parent = u32::try_from(i - 1).unwrap_or(NO_PARENT);
+                while parent != NO_PARENT {
+                    let candidate = list[parent as usize];
+                    if candidate.end_ns() > current_end {
+                        break;
+                    }
+                    parent = candidate.parent;
+                }
+                list[i].parent = parent;
+            }
+        }
+        TaskStitchIndex {
+            by_tid: self.by_tid,
+            labels: self.interner.into_labels(),
+            intervals_loaded: self.intervals_loaded,
+            spawn_events: self.spawn_events,
+            terminate_events: self.terminate_events,
+            skipped_reversed_intervals: self.skipped_reversed_intervals,
+            truncated_tail_dropped: meta.truncated_tail_dropped,
+            warnings: meta.warnings,
+        }
+    }
+}
+
 impl TaskStitchIndex {
     /// Loads poll intervals (and counts optional lifecycle records) from a JSONL file emitted by
     /// `hotlap-tokio`. Tolerates a single EOF-truncated trailing line (recording a warning).
@@ -263,36 +1201,12 @@ impl TaskStitchIndex {
     /// # Errors
     ///
     /// Returns an `io::Error` if the file cannot be read or contains malformed JSON lines.
-    pub fn from_path(path: &Path) -> std::io::Result<Self> {
-        let mut bytes = std::fs::read(path)?;
-        let mut truncated_tail_dropped = false;
-        let mut truncated_line_no = None;
-        // A recorder deadline or process exit without `flush()` can cut off the
-        // final buffered JSONL line. Keep the raw file and all complete records intact.
-        if !bytes.ends_with(b"\n") {
-            let tail_start = bytes
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(0, |last| last + 1);
-            if is_truncated_tail_slice(&bytes[tail_start..]) {
-                let line_no = memchr::memchr_iter(b'\n', &bytes[..tail_start]).count() + 1;
-                bytes.truncate(tail_start);
-                truncated_tail_dropped = true;
-                truncated_line_no = Some(line_no);
-            }
-        }
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        let mut index = Self::from_jsonl(text)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        if truncated_tail_dropped {
-            index.truncated_tail_dropped = true;
-            index.warnings.push(format!(
-                "ignored truncated trailing task stitch JSONL line (line {})",
-                truncated_line_no.unwrap_or(1)
-            ));
-        }
-        Ok(index)
+    pub fn from_path(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let reader = BufReader::with_capacity(STREAM_BUF_CAPACITY, file);
+        let mut builder = IndexBuilder::new();
+        let meta = stream_jsonl_reader(reader, |record| builder.ingest(record))?;
+        Ok(builder.finish(meta))
     }
 
     /// Parses JSONL poll interval records (and optional lifecycle records) into a sorted per-TID
@@ -303,108 +1217,9 @@ impl TaskStitchIndex {
     /// Returns an error if any complete non-empty line fails JSON deserialization or has an
     /// unsupported `kind`.
     pub fn from_jsonl(jsonl: &str) -> Result<Self, String> {
-        let mut truncated_tail_dropped = false;
-        let mut truncated_line_no = None;
-        let body = if jsonl.ends_with('\n') {
-            jsonl
-        } else {
-            let tail_start = jsonl.rfind('\n').map_or(0, |last| last + 1);
-            if is_truncated_tail_slice(&jsonl.as_bytes()[tail_start..]) {
-                truncated_tail_dropped = true;
-                truncated_line_no =
-                    Some(memchr::memchr_iter(b'\n', &jsonl.as_bytes()[..tail_start]).count() + 1);
-                &jsonl[..tail_start]
-            } else {
-                jsonl
-            }
-        };
-
-        let mut by_tid = PollsByThread::new();
-        let mut count = 0usize;
-        let mut spawn_events = 0usize;
-        let mut terminate_events = 0usize;
-        let mut skipped_reversed_intervals = 0usize;
-        for (line_idx, raw) in body.lines().enumerate() {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let tag: KindTag<'_> = serde_json::from_str(trimmed).map_err(|err| {
-                format!("invalid task stitch JSON on line {}: {err}", line_idx + 1)
-            })?;
-            match tag.kind {
-                Some("spawn" | "terminate") => {
-                    let raw: RawLifecycleEvent = serde_json::from_str(trimmed).map_err(|err| {
-                        format!(
-                            "invalid task stitch lifecycle JSON on line {}: {err}",
-                            line_idx + 1
-                        )
-                    })?;
-                    let event = raw.into_event().map_err(|err| {
-                        format!(
-                            "invalid task stitch lifecycle JSON on line {}: {err}",
-                            line_idx + 1
-                        )
-                    })?;
-                    match event {
-                        TaskStitchLifecycleEvent::Spawn { .. } => spawn_events += 1,
-                        TaskStitchLifecycleEvent::Terminate { .. } => terminate_events += 1,
-                    }
-                    continue;
-                }
-                Some("clock_anchor") => continue,
-                Some(other) => {
-                    return Err(format!(
-                        "unsupported task stitch record kind '{other}' on line {}",
-                        line_idx + 1
-                    ));
-                }
-                None => {}
-            }
-            let interval: TaskPollInterval = serde_json::from_str(trimmed).map_err(|err| {
-                format!("invalid task stitch JSON on line {}: {err}", line_idx + 1)
-            })?;
-            if interval.end_ns < interval.start_ns {
-                skipped_reversed_intervals += 1;
-                continue;
-            }
-            by_tid
-                .entry(interval.tid)
-                .or_default()
-                .push((interval, None));
-            count += 1;
-        }
-        for list in by_tid.values_mut() {
-            list.sort_by_key(|(iv, _)| (iv.start_ns, std::cmp::Reverse(iv.end_ns)));
-            // Link to the nearest earlier poll ending later. This skips expired
-            // siblings and keeps gap lookups bounded by the nesting depth.
-            for i in 1..list.len() {
-                let mut parent = Some(i - 1);
-                while let Some(j) = parent {
-                    if list[j].0.end_ns > list[i].0.end_ns {
-                        break;
-                    }
-                    parent = list[j].1;
-                }
-                list[i].1 = parent;
-            }
-        }
-        let mut warnings = Vec::new();
-        if truncated_tail_dropped {
-            warnings.push(format!(
-                "ignored truncated trailing task stitch JSONL line (line {})",
-                truncated_line_no.unwrap_or(1)
-            ));
-        }
-        Ok(Self {
-            by_tid,
-            intervals_loaded: count,
-            spawn_events,
-            terminate_events,
-            skipped_reversed_intervals,
-            truncated_tail_dropped,
-            warnings,
-        })
+        let mut builder = IndexBuilder::new();
+        let meta = stream_jsonl_str(jsonl, |record| builder.ingest(record))?;
+        Ok(builder.finish(meta))
     }
 
     #[must_use]
@@ -441,101 +1256,102 @@ impl TaskStitchIndex {
     /// balance from the loaded intervals.
     #[must_use]
     pub fn summarize(&self, long_poll_thresholds_ns: &[u64]) -> StitchLogSummary {
-        let mut all_durations = Vec::with_capacity(self.intervals_loaded);
-        let mut by_task_raw: HashMap<u64, (String, Vec<u64>)> = HashMap::new();
-        let mut by_worker_raw: HashMap<u64, (usize, u128)> = HashMap::new();
+        struct IndexedTaskAccum {
+            label_id: u32,
+            is_default_label: bool,
+            durations: Vec<u64>,
+            total_busy_ns: u128,
+        }
+
+        let mut by_task_raw: FxHashMap<u64, IndexedTaskAccum> = FxHashMap::default();
+        let mut by_worker_raw: FxHashMap<u64, (usize, u128)> = FxHashMap::default();
 
         for (&tid, list) in &self.by_tid {
             let worker_entry = by_worker_raw.entry(tid).or_default();
-            for (iv, _) in list {
-                let dur_ns = u64::try_from(iv.end_ns - iv.start_ns).unwrap_or(u64::MAX);
-                all_durations.push(dur_ns);
-                worker_entry.0 += 1;
-                worker_entry.1 = worker_entry.1.saturating_add(u128::from(dur_ns));
+            worker_entry.0 += list.len();
+            let mut worker_busy = worker_entry.1;
+            for &iv in list {
+                let dur_ns = iv.duration_ns;
+                worker_busy = worker_busy.saturating_add(u128::from(dur_ns));
 
-                let task_entry = by_task_raw
-                    .entry(iv.task_id)
-                    .or_insert_with(|| (iv.label.clone(), Vec::new()));
-                if is_default_location_label(&task_entry.0) && !is_default_location_label(&iv.label)
+                let task_entry = by_task_raw.entry(iv.task_id).or_insert_with(|| {
+                    let is_default = is_default_location_label(&self.labels[iv.label_id as usize]);
+                    IndexedTaskAccum {
+                        label_id: iv.label_id,
+                        is_default_label: is_default,
+                        durations: Vec::new(),
+                        total_busy_ns: 0,
+                    }
+                });
+                if task_entry.is_default_label
+                    && iv.label_id != task_entry.label_id
+                    && !is_default_location_label(&self.labels[iv.label_id as usize])
                 {
-                    task_entry.0.clone_from(&iv.label);
+                    task_entry.label_id = iv.label_id;
+                    task_entry.is_default_label = false;
                 }
-                task_entry.1.push(dur_ns);
+                task_entry.total_busy_ns =
+                    task_entry.total_busy_ns.saturating_add(u128::from(dur_ns));
+                task_entry.durations.push(dur_ns);
             }
+            worker_entry.1 = worker_busy;
         }
 
-        let overall = compute_duration_stats(all_durations, long_poll_thresholds_ns);
-        let mut by_task = by_task_raw
-            .into_iter()
-            .map(|(task_id, (label, durations))| TaskPollSummary {
-                task_id,
-                label,
-                stats: compute_duration_stats(durations, long_poll_thresholds_ns),
-            })
-            .collect::<Vec<_>>();
-        by_task.sort_by(|left, right| {
-            right
-                .stats
-                .total_busy_ns
-                .cmp(&left.stats.total_busy_ns)
-                .then_with(|| right.stats.count.cmp(&left.stats.count))
-                .then_with(|| left.task_id.cmp(&right.task_id))
-        });
-
-        let total_busy = overall.total_busy_ns;
-        let mut workers = by_worker_raw
-            .into_iter()
-            .map(|(tid, (poll_count, total_busy_ns))| {
-                #[allow(clippy::cast_precision_loss)]
-                let share_pct = if total_busy == 0 {
-                    0.0
-                } else {
-                    (total_busy_ns as f64 / total_busy as f64) * 100.0
-                };
-                WorkerBalanceSummary {
-                    tid,
-                    poll_count,
-                    total_busy_ns,
-                    share_pct,
-                }
-            })
-            .collect::<Vec<_>>();
-        workers.sort_by(|left, right| {
-            right
-                .total_busy_ns
-                .cmp(&left.total_busy_ns)
-                .then_with(|| right.poll_count.cmp(&left.poll_count))
-                .then_with(|| left.tid.cmp(&right.tid))
-        });
-
-        StitchLogSummary {
-            overall,
-            by_task,
-            workers,
-            spawn_events: self.spawn_events,
-            terminate_events: self.terminate_events,
-            skipped_reversed_intervals: self.skipped_reversed_intervals,
-            truncated_tail_dropped: self.truncated_tail_dropped,
-            warnings: self.warnings.clone(),
-        }
+        finalize_stitch_summary(
+            by_task_raw,
+            by_worker_raw,
+            SummaryCounts {
+                total_polls: self.intervals_loaded,
+                spawn_events: self.spawn_events,
+                terminate_events: self.terminate_events,
+                skipped_reversed_intervals: self.skipped_reversed_intervals,
+            },
+            long_poll_thresholds_ns,
+            StreamMeta {
+                truncated_tail_dropped: self.truncated_tail_dropped,
+                warnings: self.warnings.clone(),
+            },
+            |acc| {
+                (
+                    self.labels[acc.label_id as usize].to_string(),
+                    acc.durations,
+                    acc.total_busy_ns,
+                )
+            },
+        )
     }
 
     /// Finds the active poll interval on `tid` containing `abs_unix_ns`.
     #[must_use]
-    pub fn find(&self, tid: u64, abs_unix_ns: u128) -> Option<&TaskPollInterval> {
+    pub fn find(&self, tid: u64, abs_unix_ns: u128) -> Option<TaskPollIntervalRef<'_>> {
         let list = self.by_tid.get(&tid)?;
-        let pos = list.partition_point(|(iv, _)| iv.start_ns <= abs_unix_ns);
+        let pos = list.partition_point(|iv| iv.start_ns() <= abs_unix_ns);
         let mut i = pos.checked_sub(1)?;
         loop {
-            let (candidate, parent) = &list[i];
-            if abs_unix_ns <= candidate.end_ns {
-                return Some(candidate);
+            let candidate = list[i];
+            let end_ns = candidate.end_ns();
+            if abs_unix_ns <= end_ns {
+                return Some(TaskPollIntervalRef {
+                    tid,
+                    start_ns: candidate.start_ns(),
+                    end_ns,
+                    task_id: candidate.task_id,
+                    label: &self.labels[candidate.label_id as usize],
+                });
             }
-            i = (*parent)?;
+            if candidate.parent == NO_PARENT {
+                return None;
+            }
+            i = candidate.parent as usize;
         }
     }
 
-    fn poll_for_wait(&self, tid: u64, start: u128, duration: u64) -> Option<&TaskPollInterval> {
+    fn poll_for_wait(
+        &self,
+        tid: u64,
+        start: u128,
+        duration: u64,
+    ) -> Option<TaskPollIntervalRef<'_>> {
         // The trace's wall-clock origin is printed to milliseconds. Allow
         // that shift at either edge, but require the same poll to cover the
         // midpoint throughout the uncertainty window and be long enough.
@@ -653,7 +1469,8 @@ pub fn parse_xctrace_toc_start_ns(toc_xml: &str) -> Option<u128> {
 }
 
 /// Analyzes a `HOTLAP_STITCH_LOG` JSONL file for poll latency tails, long-poll counts,
-/// lifecycle counts, and per-worker balance.
+/// lifecycle counts, and per-worker balance in a single streaming pass without materializing
+/// a full [`TaskStitchIndex`].
 ///
 /// # Errors
 ///
@@ -661,13 +1478,16 @@ pub fn parse_xctrace_toc_start_ns(toc_xml: &str) -> Option<u128> {
 pub fn analyze_stitch_log_path(
     path: &Path,
     long_poll_thresholds_ns: &[u64],
-) -> std::io::Result<StitchLogSummary> {
-    let index = TaskStitchIndex::from_path(path)?;
-    Ok(index.summarize(long_poll_thresholds_ns))
+) -> io::Result<StitchLogSummary> {
+    let file = File::open(path)?;
+    let reader = BufReader::with_capacity(STREAM_BUF_CAPACITY, file);
+    let mut acc = SummaryAccumulator::default();
+    let meta = stream_jsonl_reader(reader, |record| acc.ingest(record))?;
+    Ok(acc.finish(long_poll_thresholds_ns, meta))
 }
 
 /// Analyzes `HOTLAP_STITCH_LOG` JSONL text for poll latency tails, long-poll counts,
-/// lifecycle counts, and per-worker balance.
+/// lifecycle counts, and per-worker balance in a single pass.
 ///
 /// # Errors
 ///
@@ -677,8 +1497,9 @@ pub fn analyze_stitch_jsonl(
     jsonl: &str,
     long_poll_thresholds_ns: &[u64],
 ) -> Result<StitchLogSummary, String> {
-    let index = TaskStitchIndex::from_jsonl(jsonl)?;
-    Ok(index.summarize(long_poll_thresholds_ns))
+    let mut acc = SummaryAccumulator::default();
+    let meta = stream_jsonl_str(jsonl, |record| acc.ingest(record))?;
+    Ok(acc.finish(long_poll_thresholds_ns, meta))
 }
 
 /// Stitches `hotlap-tokio` poll intervals into `xctrace` System Trace `Blocked` intervals,
@@ -717,7 +1538,7 @@ pub fn stitch_xctrace_trace(
                 && let Some(poll) = index.poll_for_wait(tid, start, dur)
             {
                 let frames = stack.split(';').map(str::to_owned).collect::<Vec<_>>();
-                let label = crate::folded::task_frame(&poll.label);
+                let label = crate::folded::task_frame(poll.label);
                 key.push_str(&inject_task_frame(&frames, &label).join(";"));
                 stats.stitched_ns += dur;
                 stats.matched_samples += 1;
@@ -778,7 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn tolerates_truncated_tail_with_warning_including_single_line_file() {
+    fn tolerates_truncated_tail_with_warning_including_single_line_and_mid_utf8() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let poll = r#"{"tid":1,"start_ns":0,"end_ns":20,"task_id":1,"label":"a"}"#;
         std::fs::write(file.path(), format!("{poll}\n{{\"tid\":")).unwrap();
@@ -809,9 +1630,52 @@ mod tests {
             single.warnings()
         );
 
+        // Mid-UTF-8 EOF-truncated trailing line (first byte of a 2-byte sequence at EOF).
+        let mut mid_utf8 = format!(
+            "{poll}\n{{\"tid\":1,\"start_ns\":25,\"end_ns\":30,\"task_id\":2,\"label\":\"caf"
+        )
+        .into_bytes();
+        mid_utf8.push(0xC3);
+        std::fs::write(file.path(), &mid_utf8).unwrap();
+        let utf8_idx = TaskStitchIndex::from_path(file.path()).unwrap();
+        assert_eq!(utf8_idx.intervals_loaded(), 1);
+        assert!(utf8_idx.truncated_tail_dropped());
+        assert!(utf8_idx.warnings()[0].contains("line 2"));
+        let utf8_sum =
+            analyze_stitch_log_path(file.path(), &DEFAULT_LONG_POLL_THRESHOLDS_NS).unwrap();
+        assert_eq!(utf8_sum.overall.count, 1);
+        assert!(utf8_sum.truncated_tail_dropped);
+
+        // Invalid UTF-8 byte in the middle of a line is still rejected.
+        let mut bad_utf8 = format!("{poll}\n{{\"tid\":1,\"label\":\"").into_bytes();
+        bad_utf8.extend_from_slice(&[0xFF, b'"', b'}']);
+        std::fs::write(file.path(), &bad_utf8).unwrap();
+        assert!(TaskStitchIndex::from_path(file.path()).is_err());
+
         // Type mismatch without EOF is still rejected.
         std::fs::write(file.path(), r#"{"tid":"oops"}"#).unwrap();
         assert!(TaskStitchIndex::from_path(file.path()).is_err());
+    }
+
+    #[test]
+    fn parses_non_canonical_reordered_escaped_and_whitespace_json_lines() {
+        let jsonl = r#"  { "label" : "db\t\"quoted\"\u0008" , "task_id" : 9 , "end_ns" : 450 , "start_ns" : 100 , "tid" : 7 , "extra" : [1, 2] }
+{"kind":"clock_anchor","mono_ns":10,"unix_ns":20}
+{"tid":7,"start_ns":500,"end_ns":600,"task_id":9,"label":"db\t\"quoted\"\u0008"}
+"#;
+        let index = TaskStitchIndex::from_jsonl(jsonl).unwrap();
+        assert_eq!(index.intervals_loaded(), 2);
+        assert_eq!(
+            index.labels.len(),
+            1,
+            "repeated escaped labels should intern"
+        );
+        assert_eq!(index.find(7, 200).unwrap().label, "db\t\"quoted\"\u{8}");
+        assert_eq!(index.find(7, 550).unwrap().label, "db\t\"quoted\"\u{8}");
+        assert_eq!(
+            index.summarize(&DEFAULT_LONG_POLL_THRESHOLDS_NS),
+            analyze_stitch_jsonl(jsonl, &DEFAULT_LONG_POLL_THRESHOLDS_NS).unwrap()
+        );
     }
 
     #[test]
@@ -863,6 +1727,10 @@ mod tests {
         );
 
         let summary = analyze_stitch_jsonl(&jsonl, &[1_000_000, 5_000_000, 10_000_000]).unwrap();
+        let indexed_summary = TaskStitchIndex::from_jsonl(&jsonl)
+            .unwrap()
+            .summarize(&[1_000_000, 5_000_000, 10_000_000]);
+        assert_eq!(summary, indexed_summary);
         assert_eq!(summary.spawn_events, 2);
         assert_eq!(summary.terminate_events, 1);
         assert_eq!(summary.skipped_reversed_intervals, 1);
