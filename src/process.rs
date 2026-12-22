@@ -410,6 +410,14 @@ pub fn cancellation_signal() -> Option<i32> {
     None
 }
 
+/// Reports whether more than one cancellation signal has been observed in the
+/// active [`CancellationScope`].
+#[cfg(unix)]
+#[must_use]
+pub fn cancellation_repeated() -> bool {
+    cancellation::repeated()
+}
+
 thread_local! {
     static PEER_FAILURE: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) };
 }
@@ -1216,6 +1224,337 @@ fn status_is_interrupt(status_code: Option<i32>) -> bool {
     matches!(status_code, Some(code) if code == -SIGINT || code == -SIGTERM)
 }
 
+#[cfg(unix)]
+fn drain_pipe_bounded<P: std::io::Read>(
+    pipe: &mut Option<P>,
+    bytes: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<bool> {
+    let Some(reader) = pipe.as_mut() else {
+        return Ok(false);
+    };
+    let mut buffer = [0; 8192];
+    // Limit each turn so a continuously writing child cannot starve the wait
+    // loop or the other pipe. Excess bytes are still read and discarded so the
+    // child cannot block on a full pipe buffer.
+    for _ in 0..8 {
+        match reader.read(&mut buffer) {
+            Ok(0) => {
+                *pipe = None;
+                return Ok(false);
+            }
+            Ok(count) => {
+                let remaining = max_bytes.saturating_sub(bytes.len());
+                if remaining > 0 {
+                    let keep = remaining.min(count);
+                    bytes.extend_from_slice(&buffer[..keep]);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+/// A long-lived Unix subprocess running in its own process group with
+/// nonblocking stderr (and optionally stdout) capture, explicit signal
+/// targeting, and bounded shutdown without unconditional `SIGKILL` on exit.
+#[cfg(unix)]
+pub struct ManagedChild {
+    child: std::process::Child,
+    group: rustix::process::Pid,
+    reaped: bool,
+    exit_status: Option<i32>,
+    stdout: Option<std::process::ChildStdout>,
+    stderr: Option<std::process::ChildStderr>,
+}
+
+#[cfg(unix)]
+impl ManagedChild {
+    /// Returns the OS process identifier of the child leader.
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Drains available bytes from the child's nonblocking stdout and stderr
+    /// pipes without growing either buffer past `max_bytes`.
+    ///
+    /// Excess bytes are read and discarded so the child cannot deadlock on a
+    /// full pipe. Pipes are closed when EOF is observed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reading from either pipe fails with an error
+    /// other than `WouldBlock` or `Interrupted`.
+    pub fn drain_outputs(
+        &mut self,
+        stdout: &mut Vec<u8>,
+        stderr: &mut Vec<u8>,
+        max_bytes: usize,
+    ) -> std::io::Result<()> {
+        drain_pipe_bounded(&mut self.stdout, stdout, max_bytes)?;
+        drain_pipe_bounded(&mut self.stderr, stderr, max_bytes)?;
+        Ok(())
+    }
+
+    fn drain_remaining_outputs(
+        &mut self,
+        stdout: &mut Vec<u8>,
+        stderr: &mut Vec<u8>,
+        max_bytes: usize,
+    ) -> std::io::Result<()> {
+        // Bound the post-exit drain so an escaped descendant continuously
+        // writing to an inherited pipe cannot stall return indefinitely.
+        for _ in 0..16 {
+            let more_stdout = drain_pipe_bounded(&mut self.stdout, stdout, max_bytes)?;
+            let more_stderr = drain_pipe_bounded(&mut self.stderr, stderr, max_bytes)?;
+            if !more_stdout && !more_stderr {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Polls the child without blocking. Once the child exits, subsequent
+    /// calls continue returning the cached exit status.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if querying the child status fails.
+    pub fn try_wait(&mut self) -> std::io::Result<Option<i32>> {
+        if self.reaped {
+            return Ok(self.exit_status);
+        }
+        if let Some(status) = self.child.try_wait()? {
+            self.reaped = true;
+            self.exit_status = status_code(status);
+            return Ok(self.exit_status);
+        }
+        Ok(None)
+    }
+
+    /// Sends `signal` only to the child leader PID (not its process group).
+    /// No-op if the child has already been reaped.
+    pub fn signal_leader(&self, signal: rustix::process::Signal) {
+        if self.reaped {
+            return;
+        }
+        let _ = rustix::process::kill_process(self.group, signal);
+    }
+
+    /// Sends `signal` to the child's process group, matching
+    /// `OwnedProcess::signal` by also signaling the pinned leader PID if it
+    /// left the group or if `signal` is `SIGKILL`. No-op if already reaped.
+    pub fn signal_group(&self, signal: rustix::process::Signal) {
+        if self.reaped {
+            return;
+        }
+        let _ = rustix::process::kill_process_group(self.group, signal);
+        let leader_group = rustix::process::getpgid(Some(self.group)).ok();
+        if leader_group != Some(self.group) || signal == rustix::process::Signal::KILL {
+            let _ = rustix::process::kill_process(self.group, signal);
+        }
+    }
+
+    /// Waits for the child to exit while draining piped outputs within
+    /// `max_bytes`, returning `Ok(None)` if `timeout` elapses or
+    /// `should_abort()` returns `true`.
+    ///
+    /// When the child exits, remaining buffered pipe output is drained before
+    /// returning `Ok(Some(code))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if waiting, reading pipes, or polling fails.
+    pub fn wait_with_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+        stdout: &mut Vec<u8>,
+        stderr: &mut Vec<u8>,
+        max_bytes: usize,
+        should_abort: impl FnMut() -> bool,
+    ) -> std::io::Result<Option<i32>> {
+        self.wait_with_timeout_and_poll(timeout, stdout, stderr, max_bytes, should_abort, || {})
+    }
+
+    /// Variant of [`Self::wait_with_timeout`] that invokes `on_poll` on each
+    /// iteration so callers can drain sibling pipes while waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if waiting, reading pipes, or polling fails.
+    pub fn wait_with_timeout_and_poll(
+        &mut self,
+        timeout: std::time::Duration,
+        stdout: &mut Vec<u8>,
+        stderr: &mut Vec<u8>,
+        max_bytes: usize,
+        mut should_abort: impl FnMut() -> bool,
+        mut on_poll: impl FnMut(),
+    ) -> std::io::Result<Option<i32>> {
+        use std::os::fd::AsFd;
+        use std::time::Instant;
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            on_poll();
+            if let Some(code) = self.try_wait()? {
+                self.drain_remaining_outputs(stdout, stderr, max_bytes)?;
+                return Ok(Some(code));
+            }
+            self.drain_outputs(stdout, stderr, max_bytes)?;
+            if should_abort() || Instant::now() >= deadline {
+                return Ok(None);
+            }
+            poll_child_pipes([
+                self.stdout.as_ref().map(AsFd::as_fd),
+                self.stderr.as_ref().map(AsFd::as_fd),
+                None,
+            ])?;
+        }
+    }
+
+    /// Immediately sends `SIGTERM` to the leader, waits up to `grace`, then
+    /// sends `SIGKILL` to the process group and waits up to 200 ms.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if waiting, reading pipes, or polling fails.
+    pub fn terminate_now(
+        &mut self,
+        grace: std::time::Duration,
+        stdout: &mut Vec<u8>,
+        stderr: &mut Vec<u8>,
+        max_bytes: usize,
+    ) -> std::io::Result<Option<i32>> {
+        if self.reaped {
+            return Ok(self.exit_status);
+        }
+        self.signal_leader(rustix::process::Signal::TERM);
+        if let Some(code) = self.wait_with_timeout(grace, stdout, stderr, max_bytes, || false)? {
+            return Ok(Some(code));
+        }
+        self.signal_group(rustix::process::Signal::KILL);
+        self.wait_with_timeout(
+            std::time::Duration::from_millis(200),
+            stdout,
+            stderr,
+            max_bytes,
+            || false,
+        )
+    }
+
+    /// Stops the child gracefully: waits up to `grace`, then sends `SIGTERM`
+    /// to the leader and waits up to `grace`, then sends `SIGKILL` to the
+    /// process group and waits up to 200 ms.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if waiting, reading pipes, or polling fails.
+    pub fn stop_gracefully(
+        &mut self,
+        grace: std::time::Duration,
+        stdout: &mut Vec<u8>,
+        stderr: &mut Vec<u8>,
+        max_bytes: usize,
+    ) -> std::io::Result<Option<i32>> {
+        if self.reaped {
+            return Ok(self.exit_status);
+        }
+        if let Some(code) = self.wait_with_timeout(grace, stdout, stderr, max_bytes, || false)? {
+            return Ok(Some(code));
+        }
+        self.terminate_now(grace, stdout, stderr, max_bytes)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        self.stdout = None;
+        self.stderr = None;
+        self.signal_group(rustix::process::Signal::KILL);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.reaped = true;
+                    self.exit_status = status_code(status);
+                    return;
+                }
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// Spawns `command` in its own process group as a [`ManagedChild`].
+///
+/// Removes each environment variable in `env_remove` before applying
+/// `command.env`. When `stdin` or `stdout` is `None`, stdin defaults to
+/// `/dev/null` and stdout is piped (nonblocking). Stderr is always piped
+/// (nonblocking).
+///
+/// # Errors
+///
+/// Returns an I/O error if spawning the child or configuring nonblocking pipes
+/// fails.
+#[cfg(unix)]
+pub fn spawn_managed_child(
+    command: &CommandSpec,
+    env_remove: &[&str],
+    stdin: Option<std::os::fd::OwnedFd>,
+    stdout: Option<std::os::fd::OwnedFd>,
+) -> std::io::Result<ManagedChild> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut std_command = Command::new(&command.program);
+    std_command.args(&command.args);
+    for key in env_remove {
+        std_command.env_remove(key);
+    }
+    for (key, value) in &command.env {
+        std_command.env(key, value);
+    }
+    std_command.stdin(stdin.map_or_else(Stdio::null, Stdio::from));
+    std_command.stdout(stdout.map_or_else(Stdio::piped, Stdio::from));
+    std_command.stderr(Stdio::piped());
+    std_command.process_group(0);
+
+    let mut child = std_command.spawn()?;
+    let group = rustix::process::Pid::from_child(&child);
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+    let managed = ManagedChild {
+        child,
+        group,
+        reaped: false,
+        exit_status: None,
+        stdout: child_stdout,
+        stderr: child_stderr,
+    };
+    if let Some(pipe) = &managed.stdout {
+        nonblocking(pipe)?;
+    }
+    if let Some(pipe) = &managed.stderr {
+        nonblocking(pipe)?;
+    }
+    Ok(managed)
+}
+
 #[cfg(not(unix))]
 fn status_is_interrupt(_status_code: Option<i32>) -> bool {
     false
@@ -1403,5 +1742,149 @@ mod tests {
             wait_until_stopped_threads_settled(pid),
             StopSettleOutcome::NotStoppedOrExited
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod managed_child_tests {
+    use super::{CommandSpec, spawn_managed_child};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn clean_exit_returns_zero_without_kill() {
+        let command = CommandSpec::new("/bin/sh").args(["-c", "printf 'ok'; exit 0"]);
+        let mut child = spawn_managed_child(&command, &[], None, None).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let status = child
+            .wait_with_timeout(
+                Duration::from_secs(2),
+                &mut stdout,
+                &mut stderr,
+                1024,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(status, Some(0));
+        assert_eq!(child.try_wait().unwrap(), Some(0));
+        assert_eq!(stdout, b"ok");
+        assert_eq!(stderr, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn drain_outputs_captures_and_caps_memory_to_eof() {
+        let command = CommandSpec::new("/bin/sh").args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=200 2>/dev/null; printf 'stderr-data' >&2",
+        ]);
+        let mut child = spawn_managed_child(&command, &[], None, None).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let status = child
+            .wait_with_timeout(
+                Duration::from_secs(5),
+                &mut stdout,
+                &mut stderr,
+                128,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(status, Some(0));
+        assert_eq!(stdout.len(), 128);
+        assert_eq!(stderr, b"stderr-data");
+        assert!(child.stdout.is_none());
+        assert!(child.stderr.is_none());
+    }
+
+    #[test]
+    fn wait_with_timeout_handles_timeout_and_abort() {
+        let command = CommandSpec::new("/bin/sh").args(["-c", "exec sleep 30"]);
+        let mut child = spawn_managed_child(&command, &[], None, None).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let timed_out = child
+            .wait_with_timeout(
+                Duration::from_millis(60),
+                &mut stdout,
+                &mut stderr,
+                1024,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(timed_out, None);
+        assert_eq!(child.try_wait().unwrap(), None);
+
+        let started = Instant::now();
+        let aborted = child
+            .wait_with_timeout(
+                Duration::from_secs(5),
+                &mut stdout,
+                &mut stderr,
+                1024,
+                || true,
+            )
+            .unwrap();
+        assert_eq!(aborted, None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(child.try_wait().unwrap(), None);
+    }
+
+    #[test]
+    fn stop_gracefully_terminates_with_sigterm() {
+        let command = CommandSpec::new("/bin/sh").args(["-c", "exec sleep 30"]);
+        let mut child = spawn_managed_child(&command, &[], None, None).unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+
+        let status = child
+            .stop_gracefully(Duration::from_millis(80), &mut stdout, &mut stderr, 1024)
+            .unwrap();
+        assert_eq!(status, Some(-signal_hook::consts::SIGTERM));
+        assert_eq!(
+            child
+                .stop_gracefully(Duration::from_millis(80), &mut stdout, &mut stderr, 1024)
+                .unwrap(),
+            Some(-signal_hook::consts::SIGTERM)
+        );
+    }
+
+    #[test]
+    fn pipe_wiring_passes_bytes_between_managed_children() {
+        let (read_fd, write_fd) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+        let writer_cmd = CommandSpec::new("/bin/sh").args(["-c", "printf 'hello pipe'"]);
+        let reader_cmd = CommandSpec::new("/bin/sh").args(["-c", "exec cat"]);
+
+        let mut writer = spawn_managed_child(&writer_cmd, &[], None, Some(write_fd)).unwrap();
+        let mut reader = spawn_managed_child(&reader_cmd, &[], Some(read_fd), None).unwrap();
+
+        let mut writer_out = Vec::new();
+        let mut writer_err = Vec::new();
+        let writer_status = writer
+            .wait_with_timeout(
+                Duration::from_secs(2),
+                &mut writer_out,
+                &mut writer_err,
+                1024,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(writer_status, Some(0));
+
+        let mut reader_out = Vec::new();
+        let mut reader_err = Vec::new();
+        let reader_status = reader
+            .wait_with_timeout(
+                Duration::from_secs(2),
+                &mut reader_out,
+                &mut reader_err,
+                1024,
+                || false,
+            )
+            .unwrap();
+        assert_eq!(reader_status, Some(0));
+        assert_eq!(reader_out, b"hello pipe");
+        assert_eq!(reader_err, [] as [u8; 0]);
     }
 }

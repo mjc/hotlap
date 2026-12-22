@@ -2592,7 +2592,19 @@ impl CaptureRecord {
         summary: &crate::summary::heap::HeapProfileSummary,
         completion: ProfileCompletion,
     ) -> Self {
-        build_heap_capture(manifest, "heaptrack", summary, completion)
+        Self::from_heaptrack_with_pid(manifest, summary, completion, None)
+    }
+
+    /// Builds a capture record from a live `heaptrack` run, optionally recording
+    /// the attached target PID.
+    #[must_use]
+    pub(crate) fn from_heaptrack_with_pid(
+        manifest: &RunManifest,
+        summary: &crate::summary::heap::HeapProfileSummary,
+        completion: ProfileCompletion,
+        target_pid: Option<u32>,
+    ) -> Self {
+        build_heap_capture(manifest, "heaptrack", summary, completion, target_pid)
     }
 
     /// Builds a capture record from a live `macos_heap` run.
@@ -2602,7 +2614,7 @@ impl CaptureRecord {
         summary: &crate::summary::heap::HeapProfileSummary,
         completion: ProfileCompletion,
     ) -> Self {
-        build_heap_capture(manifest, "malloc_history", summary, completion)
+        build_heap_capture(manifest, "malloc_history", summary, completion, None)
     }
 
     /// Builds a capture record from a live `tokio-console` run with separate
@@ -2946,6 +2958,7 @@ fn build_heap_capture(
     mechanism: &str,
     summary: &crate::summary::heap::HeapProfileSummary,
     completion: ProfileCompletion,
+    target_pid: Option<u32>,
 ) -> CaptureRecord {
     let mut record = live_record_from_manifest(manifest);
     if let Some(series) = record.series.first_mut() {
@@ -2955,6 +2968,7 @@ fn build_heap_capture(
         series.method = CollectionMethod::Exact {
             mechanism: mechanism.to_owned(),
         };
+        series.process.pid = target_pid;
         series.process.exit_status = completion.workload.exit_status();
         series.coverage.observed_records = summary.total_allocations;
         series.coverage.total_value = summary.total_allocations;
@@ -2975,7 +2989,7 @@ fn build_heap_capture(
                 .push(format!("temporary_allocations={temp}"));
         }
         if summary.total_allocations.is_some() {
-            series.coverage.status = if is_complete_capture(completion) {
+            series.coverage.status = if target_pid.is_none() && is_complete_capture(completion) {
                 CoverageStatus::Complete
             } else {
                 CoverageStatus::Partial
@@ -3453,6 +3467,34 @@ mod backend_emission_tests {
                 .any(|n| n.contains("peak_heap_bytes=4096"))
         );
         assert_eq!(heap.series[0].stack.notes, [] as [String; 0]);
+    }
+
+    #[test]
+    fn heaptrack_with_pid_records_target_pid_and_record_target() {
+        let mut manifest = base_manifest(BackendName::Heaptrack, ProfileKind::Memory);
+        manifest.record_target = "process".to_owned();
+        let completion = ProfileCompletion {
+            recorder_status: Some(0),
+            workload: WorkloadOutcome::Unobserved,
+            cancellation_signal: None,
+        };
+        let record = CaptureRecord::from_heaptrack_with_pid(
+            &manifest,
+            &crate::summary::heap::HeapProfileSummary {
+                total_allocations: Some(12),
+                peak_heap_bytes: Some(1024),
+                temporary_allocations: None,
+                leaked_bytes: None,
+                peak_rss_bytes: None,
+                runtime_seconds: None,
+            },
+            completion,
+            Some(4242),
+        );
+        record.validate().unwrap();
+        assert_eq!(record.record_target, "process");
+        assert_eq!(record.series[0].process.pid, Some(4242));
+        assert_eq!(record.series[0].coverage.status, CoverageStatus::Partial);
     }
 
     #[test]

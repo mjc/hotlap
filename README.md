@@ -131,10 +131,13 @@ memory live at any one time.
 Heap measurements describe allocations observed by the recorder. Resident
 memory also includes other resources such as mapped files and thread stacks.
 
-Linux uses `heaptrack` and `heaptrack_print`. Some byte totals come from
-rounded values in the native report. On macOS, Hot Lap collects a memory
-graph at normal process exit and analyzes allocation history and reported
-leaks. The two platforms can report different allocation sizes and totals.
+Linux uses `heaptrack` and `heaptrack_print`, either launching a command or
+attaching to a running process with `hotlap memory --pid <PID> --duration-secs <N>`.
+Some byte totals come from rounded values in the native report, and PID attach
+records only allocations made during the attach window. On macOS, Hot Lap
+collects a memory graph at normal process exit and analyzes allocation history
+and reported leaks. The two platforms can report different allocation sizes and
+totals.
 
 ### Investigate system calls
 
@@ -182,8 +185,9 @@ hotlap offcpu --offcpu-method bpftrace --duration-secs 30 --out hotlap-runs/bloc
 
 **Check whether the workload finished.** `--duration-secs` defaults to
 3,600 seconds. It bounds Linux `bpftrace` recordings (off-CPU, async
-OS-thread fallback, and dual captures), CPU attachment, and `tokio-console` or
-dual `hstl --with-os-threads` async captures. Standalone `--async-backend hstl`
+OS-thread fallback, and dual captures), CPU attachment, Linux memory
+attachment, and `tokio-console` or dual `hstl --with-os-threads` async
+captures. Standalone `--async-backend hstl`
 rejects `--duration-secs` before launching (pass `--with-os-threads` when you
 need a duration bound). A `bpftrace` recording can stop the launched workload
 when its
@@ -504,14 +508,28 @@ hotlap cpu --tid 1234,1235 --duration-secs 30 --out hotlap-runs/threads
 hotlap cpu --threads-of-pid 1234 --duration-secs 30 --out hotlap-runs/process-threads
 ```
 
-Memory, syscall, off-CPU, and OS-thread async profiling require a launched
-command. Tokio task profiling also supports attaching to an existing
+Linux also supports attaching `heaptrack` to a running process by PID:
+
+```sh
+hotlap memory --pid 1234 --duration-secs 30 --out hotlap-runs/service-heap
+```
+
+Linux memory attach requires `gdb` on `PATH`, ptrace access (typically
+`/proc/sys/kernel/yama/ptrace_scope = 0` or matching ptrace capability),
+`zstd` (preferred) or `gzip`, and a target dynamically linked against `libc`
+and `libdl`. It accounts only for allocations inside the attach window
+(pre-attach allocations are excluded), leaves `libheaptrack_inject.so` loaded
+until the target exits, and carries upstream `heaptrack` runtime-attach
+instability risk on detach. `--tid` and `--threads-of-pid` remain CPU-only.
+
+Syscall, off-CPU, OS-thread async, and macOS memory profiling require a
+launched command. Tokio task profiling also supports attaching to an existing
 `console-subscriber` endpoint with `hotlap async --tokio-console-addr <URI>`.
 
 `--duration-secs` defaults to 3,600 seconds. It limits CPU attachment,
-Linux `bpftrace` recordings, and async task and dual captures. For a launched
-CPU workload, arrange for the program itself to finish after the work you
-want to measure.
+Linux memory attachment, Linux `bpftrace` recordings, and async task and dual
+captures. For a launched CPU workload, arrange for the program itself to
+finish after the work you want to measure.
 
 ## Read a saved capture
 
@@ -675,7 +693,7 @@ environment before recording.
 | Measurement | Linux | macOS |
 | --- | --- | --- |
 | CPU | `perf` | Xcode `xctrace`, CPU Profiler |
-| Memory | `heaptrack`, `heaptrack_print` | `leaks`, `malloc_history` |
+| Memory | `heaptrack`, `heaptrack_print` (`gdb` and `zstd`/`gzip` for `--pid`) | `leaks`, `malloc_history` |
 | System calls | `strace` | Xcode `xctrace`, System Trace |
 | Off-CPU (and `async` OS-thread fallback) | `perf sched` or `bpftrace` | Xcode `xctrace`, System Trace |
 | Async (Tokio tasks) | Default `hstl` backend with `crates/hotlap-tokio` (stable, zero `RUSTFLAGS`); optional `tracing` or `runtime-hooks` (`--cfg tokio_unstable`); optional `--features tokio-console` with `console-subscriber` and `--cfg tokio_unstable`. `--with-os-threads` also needs `bpftrace` | Same as Linux; `--with-os-threads` uses Xcode `xctrace` System Trace and stitches task labels into `stacks.stitched.folded` |
