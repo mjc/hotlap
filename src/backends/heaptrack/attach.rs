@@ -958,6 +958,7 @@ struct LiveAttachHooks {
     dlopen_expr: String,
     fifo: AttachFifo,
     ptrace_scope: Option<u32>,
+    owns_recording: bool,
     started: std::time::Instant,
     interpret: crate::process::ManagedChild,
     compressor: crate::process::ManagedChild,
@@ -1025,6 +1026,7 @@ impl LiveAttachHooks {
             dlopen_expr,
             fifo,
             ptrace_scope,
+            owns_recording: false,
             started: std::time::Instant::now(),
             interpret,
             compressor: compressor_child,
@@ -1090,22 +1092,75 @@ impl LiveAttachHooks {
                 "--eval-command=detach".to_string(),
             ])
     }
+
+    fn target_has_our_fifo(&self) -> std::io::Result<bool> {
+        let our_fifo = self.fifo.path_str();
+        Ok(target_open_heaptrack_fifos(self.identity.pid)?
+            .iter()
+            .any(|path| path == our_fifo))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn target_open_heaptrack_fifos(pid: u32) -> std::io::Result<Vec<String>> {
+    let mut matches = Vec::new();
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if let Ok(target) = std::fs::read_link(entry.path()) {
+            let text = target.to_string_lossy();
+            if text.ends_with("/heaptrack.fifo") || text.contains("/heaptrack_fifo") {
+                matches.push(text.into_owned());
+            }
+        }
+    }
+    Ok(matches)
 }
 
 #[cfg(target_os = "linux")]
 impl AttachHooks for LiveAttachHooks {
     fn inject(&mut self) -> Result<(), String> {
+        let existing_fifos = target_open_heaptrack_fifos(self.identity.pid).unwrap_or_default();
+        if !existing_fifos.is_empty() {
+            return Err(format!(
+                "target process {} already has an active heaptrack recording open ({})",
+                self.identity.pid,
+                existing_fifos.join(", ")
+            ));
+        }
+
         let cmd = self.build_gdb_inject_command();
         let (interpret, compressor) = (&mut self.interpret, &mut self.compressor);
         let (interpret_stdout, interpret_stderr) =
             (&mut self.interpret_stdout, &mut self.interpret_stderr);
         let (compressor_stdout, compressor_stderr) =
             (&mut self.compressor_stdout, &mut self.compressor_stderr);
-        let (status, stdout, stderr) = run_gdb_command(&cmd, GDB_TIMEOUT, || {
+        let gdb_result = run_gdb_command(&cmd, GDB_TIMEOUT, || {
             let _ = interpret.drain_outputs(interpret_stdout, interpret_stderr, MAX_STDERR_BYTES);
             let _ =
                 compressor.drain_outputs(compressor_stdout, compressor_stderr, MAX_STDERR_BYTES);
-        })?;
+        });
+        let (status, stdout, stderr) = match gdb_result {
+            Ok(output) => output,
+            Err(err) => {
+                // If gdb timed out or failed after heaptrack_inject() already
+                // opened this session's FIFO, attempt a bounded rollback so the
+                // target does not keep writing to a closed FIFO.
+                if self.target_has_our_fifo().unwrap_or(false) {
+                    self.owns_recording = true;
+                    return match self.stop_target() {
+                        Ok(()) => Err(format!(
+                            "{err}; rolled back target recording with heaptrack_stop()"
+                        )),
+                        Err(stop_err) => Err(format!(
+                            "{err}; heaptrack_inject() opened this session's FIFO and rollback failed: {stop_err}"
+                        )),
+                    };
+                }
+                return Err(err);
+            }
+        };
         let combined = combine_gdb_output(&stdout, &stderr);
         if status != Some(0) || gdb_stderr_indicates_failure(&combined) {
             return Err(format_inject_failure(
@@ -1115,7 +1170,31 @@ impl AttachHooks for LiveAttachHooks {
                 self.ptrace_scope,
             ));
         }
-        Ok(())
+        match self.target_has_our_fifo() {
+            Ok(true) => {
+                self.owns_recording = true;
+                // Measure --duration-secs from confirmed injection completion.
+                self.started = std::time::Instant::now();
+                Ok(())
+            }
+            Ok(false) | Err(_) if !self.identity.matches_live() => {
+                // Target exited right as injection returned; leave
+                // owns_recording false so stop_target() is skipped and let
+                // wait_for_stop observe TargetExited and flush the FIFO.
+                self.started = std::time::Instant::now();
+                Ok(())
+            }
+            Ok(false) => Err(format!(
+                "heaptrack_inject() returned in pid {} without opening this session's FIFO ({}); refusing to call heaptrack_stop() so any existing recording is untouched",
+                self.identity.pid,
+                self.fifo.path_str()
+            )),
+            Err(err) => Err(format!(
+                "could not confirm that pid {} opened this session's heaptrack FIFO ({}): {err}",
+                self.identity.pid,
+                self.fifo.path_str()
+            )),
+        }
     }
 
     fn target_matches_live(&mut self) -> bool {
@@ -1153,6 +1232,12 @@ impl AttachHooks for LiveAttachHooks {
     }
 
     fn stop_target(&mut self) -> Result<(), String> {
+        if !self.owns_recording {
+            return Err(format!(
+                "skipped heaptrack_stop() for pid {} because this session did not confirm recording ownership",
+                self.identity.pid
+            ));
+        }
         let cmd = self.build_gdb_stop_command();
         let (interpret, compressor) = (&mut self.interpret, &mut self.compressor);
         let (interpret_stdout, interpret_stderr) =
@@ -1179,6 +1264,7 @@ impl AttachHooks for LiveAttachHooks {
                 )
             });
         }
+        self.owns_recording = false;
         Ok(())
     }
 
@@ -1382,17 +1468,27 @@ fn attach_diagnostics(
         "heaptrack leaves libheaptrack_inject.so loaded in the target process until exit; runtime attach can destabilize the target".to_string(),
     ];
     match stop_reason {
-        StopReason::DurationElapsed => {
+        StopReason::DurationElapsed if stop_warning.is_none() => {
             diagnostics.push("duration limit reached; detached heaptrack cleanly".to_string());
+        }
+        StopReason::DurationElapsed => {
+            diagnostics.push(
+                "duration limit reached; heaptrack_stop() did not confirm clean detach".to_string(),
+            );
         }
         StopReason::TargetExited => {
             diagnostics.push(format!(
                 "target process {pid} exited before --duration-secs elapsed"
             ));
         }
-        StopReason::Cancelled(sig) => {
+        StopReason::Cancelled(sig) if stop_warning.is_none() => {
             diagnostics.push(format!(
                 "attach interrupted by signal {sig}; detached heaptrack and finalized captured data"
+            ));
+        }
+        StopReason::Cancelled(sig) => {
+            diagnostics.push(format!(
+                "attach interrupted by signal {sig}; heaptrack_stop() did not confirm clean detach (finalized captured data)"
             ));
         }
     }

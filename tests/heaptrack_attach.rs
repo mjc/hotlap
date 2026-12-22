@@ -265,17 +265,19 @@ fn wait_until_attached_and_allocating(
     actor_pid: i32,
     ticks_path: &Path,
 ) {
+    let attached =
+        || process_has_inject_lib(actor_pid) && !open_heaptrack_fifo_fds(actor_pid).is_empty();
     assert!(
         wait_until(
-            || process_has_inject_lib(actor_pid) || hotlap.exit_code().is_some(),
+            || attached() || hotlap.exit_code().is_some(),
             Duration::from_secs(15)
         ),
-        "timed out waiting for libheaptrack_inject.so in /proc/{actor_pid}/maps; stderr={}",
+        "timed out waiting for libheaptrack_inject.so and FIFO fd in /proc/{actor_pid}; stderr={}",
         std::fs::read_to_string(root.join("hotlap.stderr")).unwrap_or_default()
     );
     assert!(
-        process_has_inject_lib(actor_pid),
-        "hotlap exited ({:?}) before injecting libheaptrack_inject.so; stdout={}; stderr={}",
+        attached(),
+        "hotlap exited ({:?}) before completing heaptrack injection; stdout={}; stderr={}",
         hotlap.exit_code(),
         std::fs::read_to_string(root.join("hotlap.stdout")).unwrap_or_default(),
         std::fs::read_to_string(root.join("hotlap.stderr")).unwrap_or_default()

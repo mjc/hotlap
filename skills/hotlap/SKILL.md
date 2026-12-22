@@ -56,7 +56,7 @@ hotlap plumbing summarize hotlap-runs/syscalls --json
 hotlap plumbing summarize hotlap-runs/waits --json
 ```
 
-   Running another profiling command re-executes the workload (except CPU `--pid`/`--tid`/`--threads-of-pid` attach).
+   Running another profiling command re-executes the workload (except CPU `--pid`/`--tid`/`--threads-of-pid` attach and Linux `memory --pid` attach, which attach to an existing process).
 
 6. **Compare before and after on equivalent workloads:**
 

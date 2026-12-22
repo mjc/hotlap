@@ -168,52 +168,34 @@ fn detects_tokio_unstable_in_rustflags_and_encoded_rustflags() {
     assert!(!env_enables_tokio_unstable(None, None));
 }
 
-static CARGO_HOME_LOCK: Mutex<()> = Mutex::new(());
+const ISOLATED_CARGO_HOME_ENV: &str = "HOTLAP_TEST_ISOLATED_CARGO_HOME";
 
-struct ScopedCargoHome {
-    _guard: std::sync::MutexGuard<'static, ()>,
-    prev_cargo_home: Option<std::ffi::OsString>,
-    _tempdir: tempfile::TempDir,
-}
-
-impl ScopedCargoHome {
-    fn enter() -> Self {
-        let guard = CARGO_HOME_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let tempdir = tempfile::tempdir().unwrap();
-        let prev_cargo_home = std::env::var_os("CARGO_HOME");
-        // SAFETY: CARGO_HOME_LOCK serializes CARGO_HOME mutations across tests in this binary.
-        unsafe {
-            std::env::set_var("CARGO_HOME", tempdir.path());
-        }
-        Self {
-            _guard: guard,
-            prev_cargo_home,
-            _tempdir: tempdir,
-        }
+fn in_isolated_cargo_home(test_name: &str) -> bool {
+    if std::env::var_os(ISOLATED_CARGO_HOME_ENV).is_some() {
+        return true;
     }
-}
-
-impl Drop for ScopedCargoHome {
-    fn drop(&mut self) {
-        if let Some(value) = &self.prev_cargo_home {
-            // SAFETY: CARGO_HOME_LOCK is held until Drop completes.
-            unsafe {
-                std::env::set_var("CARGO_HOME", value);
-            }
-        } else {
-            // SAFETY: CARGO_HOME_LOCK is held until Drop completes.
-            unsafe {
-                std::env::remove_var("CARGO_HOME");
-            }
-        }
-    }
+    let cargo_home = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(exe)
+        .args(["--exact", test_name])
+        .env(ISOLATED_CARGO_HOME_ENV, "1")
+        .env("CARGO_HOME", cargo_home.path())
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "isolated CARGO_HOME child test '{test_name}' failed: {status}"
+    );
+    false
 }
 
 #[test]
 fn cargo_config_rustflags_ignores_comments_and_other_targets_and_walks_ancestors() {
-    let _cargo_home = ScopedCargoHome::enter();
+    if !in_isolated_cargo_home(
+        "cargo_config_rustflags_ignores_comments_and_other_targets_and_walks_ancestors",
+    ) {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let member = root.path().join("crates/app");
     std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
@@ -904,7 +886,9 @@ fn cargo_async_with_target_and_tokio_console_addr_does_not_skip_build() {
 #[test]
 fn quoted_target_rustflags_select_the_active_triple() {
     use hotlap::backends::async_runtime::config_enables_tokio_unstable_for_target;
-    let _cargo_home = ScopedCargoHome::enter();
+    if !in_isolated_cargo_home("quoted_target_rustflags_select_the_active_triple") {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join(".cargo")).unwrap();
     for quote in ["'", "\""] {
