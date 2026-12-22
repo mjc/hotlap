@@ -168,8 +168,52 @@ fn detects_tokio_unstable_in_rustflags_and_encoded_rustflags() {
     assert!(!env_enables_tokio_unstable(None, None));
 }
 
+static CARGO_HOME_LOCK: Mutex<()> = Mutex::new(());
+
+struct ScopedCargoHome {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    prev_cargo_home: Option<std::ffi::OsString>,
+    _tempdir: tempfile::TempDir,
+}
+
+impl ScopedCargoHome {
+    fn enter() -> Self {
+        let guard = CARGO_HOME_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tempdir = tempfile::tempdir().unwrap();
+        let prev_cargo_home = std::env::var_os("CARGO_HOME");
+        // SAFETY: CARGO_HOME_LOCK serializes CARGO_HOME mutations across tests in this binary.
+        unsafe {
+            std::env::set_var("CARGO_HOME", tempdir.path());
+        }
+        Self {
+            _guard: guard,
+            prev_cargo_home,
+            _tempdir: tempdir,
+        }
+    }
+}
+
+impl Drop for ScopedCargoHome {
+    fn drop(&mut self) {
+        if let Some(value) = &self.prev_cargo_home {
+            // SAFETY: CARGO_HOME_LOCK is held until Drop completes.
+            unsafe {
+                std::env::set_var("CARGO_HOME", value);
+            }
+        } else {
+            // SAFETY: CARGO_HOME_LOCK is held until Drop completes.
+            unsafe {
+                std::env::remove_var("CARGO_HOME");
+            }
+        }
+    }
+}
+
 #[test]
 fn cargo_config_rustflags_ignores_comments_and_other_targets_and_walks_ancestors() {
+    let _cargo_home = ScopedCargoHome::enter();
     let root = tempfile::tempdir().unwrap();
     let member = root.path().join("crates/app");
     std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
@@ -860,6 +904,7 @@ fn cargo_async_with_target_and_tokio_console_addr_does_not_skip_build() {
 #[test]
 fn quoted_target_rustflags_select_the_active_triple() {
     use hotlap::backends::async_runtime::config_enables_tokio_unstable_for_target;
+    let _cargo_home = ScopedCargoHome::enter();
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join(".cargo")).unwrap();
     for quote in ["'", "\""] {
