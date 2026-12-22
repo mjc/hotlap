@@ -1,4 +1,6 @@
+#[cfg(any(target_os = "linux", test))]
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "linux", test))]
 use std::time::Duration;
 
 use crate::artifacts::ArtifactLayout;
@@ -8,7 +10,7 @@ use crate::process::CommandRunner;
 use crate::process::FinalizationScope;
 #[cfg(target_os = "linux")]
 use crate::tools::ResolvedTool;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 use crate::tools::{GZIP, ZSTD};
 
 #[cfg(target_os = "linux")]

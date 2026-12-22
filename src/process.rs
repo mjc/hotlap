@@ -1851,13 +1851,13 @@ mod managed_child_tests {
 
     #[test]
     fn pipe_wiring_passes_bytes_between_managed_children() {
-        let (read_fd, write_fd) =
-            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+        let (read_fd, write_fd) = std::io::pipe().unwrap();
         let writer_cmd = CommandSpec::new("/bin/sh").args(["-c", "printf 'hello pipe'"]);
         let reader_cmd = CommandSpec::new("/bin/sh").args(["-c", "exec cat"]);
 
-        let mut writer = spawn_managed_child(&writer_cmd, &[], None, Some(write_fd)).unwrap();
-        let mut reader = spawn_managed_child(&reader_cmd, &[], Some(read_fd), None).unwrap();
+        let mut writer =
+            spawn_managed_child(&writer_cmd, &[], None, Some(write_fd.into())).unwrap();
+        let mut reader = spawn_managed_child(&reader_cmd, &[], Some(read_fd.into()), None).unwrap();
 
         let mut writer_out = Vec::new();
         let mut writer_err = Vec::new();
