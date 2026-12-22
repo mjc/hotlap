@@ -60,7 +60,7 @@ pub const HEAPTRACK_CAPABILITIES: BackendCapabilities = BackendCapabilities {
     platform: "linux",
     kind: ProfileKind::Memory,
     backend: "heaptrack",
-    supports_pid: false,
+    supports_pid: true,
     supports_threads: false,
     supports_frequency: false,
     supports_event: false,
@@ -68,9 +68,9 @@ pub const HEAPTRACK_CAPABILITIES: BackendCapabilities = BackendCapabilities {
     supports_no_symbols: true,
     supports_symbols_override: false,
     supports_symbolizer: false,
-    duration: DurationSupport::Unsupported,
+    duration: DurationSupport::AttachOnly,
     supports_offcpu_method: false,
-    unsupported_remedy: "heaptrack records allocations without sampling overrides; remove the flag",
+    unsupported_remedy: "remove the flag; --duration-secs applies only to attach targets",
 };
 
 pub const STRACE_CAPABILITIES: BackendCapabilities = BackendCapabilities {
@@ -258,8 +258,10 @@ fn validate_target_and_scope(
     let attaching = invocation.pid.is_some()
         || !invocation.tids.is_empty()
         || invocation.threads_of_pid.is_some();
-    if attaching && !(invocation.kind == ProfileKind::Cpu && matches!(platform, "linux" | "macos"))
-    {
+    let attach_supported = (invocation.kind == ProfileKind::Cpu
+        && matches!(platform, "linux" | "macos"))
+        || (invocation.kind == ProfileKind::Memory && platform == "linux");
+    if attaching && !attach_supported {
         return Err(format!(
             "{} profiling does not support attach targets on {platform}",
             profile_kind_name(invocation.kind)

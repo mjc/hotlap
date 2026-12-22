@@ -168,8 +168,34 @@ fn detects_tokio_unstable_in_rustflags_and_encoded_rustflags() {
     assert!(!env_enables_tokio_unstable(None, None));
 }
 
+const ISOLATED_CARGO_HOME_ENV: &str = "HOTLAP_TEST_ISOLATED_CARGO_HOME";
+
+fn in_isolated_cargo_home(test_name: &str) -> bool {
+    if std::env::var_os(ISOLATED_CARGO_HOME_ENV).is_some() {
+        return true;
+    }
+    let cargo_home = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(exe)
+        .args(["--exact", test_name])
+        .env(ISOLATED_CARGO_HOME_ENV, "1")
+        .env("CARGO_HOME", cargo_home.path())
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "isolated CARGO_HOME child test '{test_name}' failed: {status}"
+    );
+    false
+}
+
 #[test]
 fn cargo_config_rustflags_ignores_comments_and_other_targets_and_walks_ancestors() {
+    if !in_isolated_cargo_home(
+        "cargo_config_rustflags_ignores_comments_and_other_targets_and_walks_ancestors",
+    ) {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let member = root.path().join("crates/app");
     std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
@@ -860,6 +886,9 @@ fn cargo_async_with_target_and_tokio_console_addr_does_not_skip_build() {
 #[test]
 fn quoted_target_rustflags_select_the_active_triple() {
     use hotlap::backends::async_runtime::config_enables_tokio_unstable_for_target;
+    if !in_isolated_cargo_home("quoted_target_rustflags_select_the_active_triple") {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join(".cargo")).unwrap();
     for quote in ["'", "\""] {

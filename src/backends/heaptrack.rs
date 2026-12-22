@@ -1,3 +1,5 @@
+mod attach;
+
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -50,6 +52,9 @@ where
         validate_controls(request)?;
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
+        if request.pid.is_some() {
+            return attach::profile_attach(self.runner, request, &layout, started_at_unix_ms);
+        }
         let tool_versions = resolve_required_tools(self.runner, &[HEAPTRACK, HEAPTRACK_PRINT])?;
         layout.prepare()?;
 

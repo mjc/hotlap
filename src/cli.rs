@@ -31,7 +31,7 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
-    /// Allocations, peak live heap, temporary allocations, and leaks (alias: heap).
+    /// Allocations, peak heap, and leaks (alias: heap); launch or attach by PID on Linux.
     #[command(alias = "heap")]
     Memory(RunArgs),
     /// CPU hotspots and call paths; launch a command or attach by PID/TID.
@@ -237,7 +237,7 @@ pub struct RunArgs {
     #[arg(long, value_enum, default_value_t = PerfCallGraph::Dwarf)]
     pub call_graph: PerfCallGraph,
 
-    /// Attach to an existing process by PID (CPU profiling).
+    /// Attach to an existing process by PID (CPU profiling; Linux memory profiling).
     #[arg(long, conflicts_with_all = ["tids", "threads_of_pid"])]
     pub pid: Option<u32>,
 
@@ -435,7 +435,7 @@ pub struct ProfileArgs {
     #[arg(long, value_enum, default_value_t = PerfCallGraph::Dwarf)]
     pub call_graph: PerfCallGraph,
 
-    /// Attach to an existing process by PID (CPU profiling).
+    /// Attach to an existing process by PID (CPU profiling; Linux memory profiling).
     #[arg(long, conflicts_with_all = ["tids", "threads_of_pid"])]
     pub pid: Option<u32>,
 

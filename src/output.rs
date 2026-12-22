@@ -152,6 +152,9 @@ impl ErrorReason {
         if lower.contains("incompatible") {
             return Self::IncompatibleComparison;
         }
+        if has(&["no such process"]) {
+            return Self::InvalidArgument;
+        }
         if has(&[
             "permission denied",
             "not permitted",
@@ -159,6 +162,8 @@ impl ErrorReason {
             "requires root",
             "cap_perfmon",
             "sudo",
+            "ptrace_scope",
+            "could not attach to process",
         ]) {
             return Self::PermissionDenied;
         }
@@ -182,6 +187,7 @@ impl ErrorReason {
             "is only available for",
             "is only supported with",
             "has no folded stacks",
+            "cannot attach to individual threads",
         ]) {
             return Self::UnsupportedOption;
         }
@@ -198,6 +204,7 @@ impl ErrorReason {
             "requires a workload",
             "requires a command",
             "requires an async task collector",
+            "accepts only one of --pid",
         ]) {
             return Self::InvalidArgument;
         }

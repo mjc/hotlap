@@ -434,6 +434,17 @@ fn backend_capabilities_table_matches_supported_platforms_and_controls() {
     assert!(linux_cpu.supports_pid && linux_cpu.supports_threads && linux_cpu.supports_frequency);
     assert_eq!(linux_cpu.duration, DurationSupport::AttachOnly);
 
+    let linux_memory = backend_capabilities("linux", ProfileKind::Memory).expect("linux memory");
+    assert_eq!(linux_memory.backend, "heaptrack");
+    assert!(linux_memory.supports_pid);
+    assert!(!linux_memory.supports_threads);
+    assert_eq!(linux_memory.duration, DurationSupport::AttachOnly);
+    assert!(!linux_memory.supports_frequency);
+    assert!(!linux_memory.supports_event);
+    assert!(!linux_memory.supports_call_graph);
+    assert!(linux_memory.supports_no_symbols);
+    assert!(!linux_memory.supports_symbols_override);
+
     let mac_cpu = macos_xctrace_capabilities(ProfileKind::Cpu, false);
     assert!(mac_cpu.supports_pid && !mac_cpu.supports_threads && !mac_cpu.supports_frequency);
     assert_eq!(mac_cpu.duration, DurationSupport::AttachOnly);

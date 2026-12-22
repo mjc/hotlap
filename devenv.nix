@@ -93,6 +93,7 @@ in
         binutils
         bpftrace
         elfutils
+        gdb
         heaptrack
         perf
         strace

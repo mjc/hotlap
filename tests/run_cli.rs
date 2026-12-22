@@ -119,7 +119,7 @@ fn profiling_json_returns_named_run_and_artifact_paths() {
 #[test]
 fn unsupported_attach_is_rejected_before_launching_a_command() {
     for (kind, platform) in [
-        ("memory", "linux"),
+        ("memory", "macos"),
         ("latency", "linux"),
         ("cpu", "macos"),
         ("offcpu", "linux"),
@@ -139,6 +139,44 @@ fn unsupported_attach_is_rejected_before_launching_a_command() {
         let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, platform)
             .expect_err("unsupported target");
         assert!(error.to_string().contains("attach"), "{error}");
+        assert_eq!(runner.programs(), [] as [std::string::String; 0]);
+    }
+}
+
+#[test]
+fn linux_memory_attach_rejects_invalid_targets_and_options() {
+    let cases: &[(&[&str], &[&str])] = &[
+        (
+            &["--tid", "123"],
+            &["cannot attach to individual threads", "use --pid"],
+        ),
+        (
+            &["--threads-of-pid", "123"],
+            &["cannot attach to individual threads", "use --pid"],
+        ),
+        (&["--pid", "0"], &["positive PID"]),
+        (&["--pid", "4294967295"], &["positive PID"]),
+        (&["--pid", "123", "--", "must-not-run"], &["no command"]),
+        (
+            &["--pid", "123", "--duration-secs", "0"],
+            &["must be positive"],
+        ),
+    ];
+    for (extra_args, expected_fragments) in cases {
+        let root = tempfile::tempdir().unwrap();
+        let runner = RecordingRunner::default();
+        let mut args = vec!["hotlap", "memory", "--out", root.path().to_str().unwrap()];
+        args.extend_from_slice(extra_args);
+        let cli = hotlap::cli::Cli::parse_from(args);
+        let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux")
+            .expect_err("invalid linux memory attach request");
+        let message = error.to_string();
+        for fragment in *expected_fragments {
+            assert!(
+                message.contains(fragment),
+                "args={extra_args:?}: expected `{fragment}` in `{message}`"
+            );
+        }
         assert_eq!(runner.programs(), [] as [std::string::String; 0]);
     }
 }
