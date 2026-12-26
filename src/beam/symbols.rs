@@ -74,11 +74,15 @@ pub fn parse_beam_symbol(raw: &str, app_prefixes: &[&str]) -> ParsedBeamSymbol {
 
     let Some((mod_part, func_arity)) = split_module_and_func(base) else {
         let origin = classify_origin(None, base, app_prefixes);
+        let base_escaped = escape_folded_frame(base);
+        let version_tag = module_version
+            .as_deref()
+            .map_or(String::new(), |v| format!("@{v}"));
         return ParsedBeamSymbol {
             raw: bounded.to_owned(),
-            raw_escaped: raw_escaped.clone(),
+            raw_escaped,
             display: base.to_owned(),
-            group_key: format!("raw:{raw_escaped}"),
+            group_key: format!("raw:{base_escaped}{version_tag}"),
             search_keys: dedup_keys(vec![bounded.to_owned(), base.to_owned()]),
             module_raw: None,
             module_display: None,
@@ -118,20 +122,20 @@ pub fn parse_beam_symbol(raw: &str, app_prefixes: &[&str]) -> ParsedBeamSymbol {
     let version_tag = module_version
         .as_deref()
         .map_or(String::new(), |v| format!("@{v}"));
-    // Keep grouping keyed by raw module identity + raw function + arity + version
-    // so two modules with the same display text never conflate.
-    // Keep quoting in the identity. Unquoting before grouping makes distinct MFA
-    // tokenizations such as `'a:b':c/1` and `a:'b:c'/1` collide.
+    // Length-prefix unquoted module and function components so equivalent quoted
+    // and unquoted spellings (e.g. `'Elixir.Foo':bar/1` and `Elixir.Foo:bar/1`)
+    // share identity while `'a:b':c/1` (`3:a:b:1:c:1`) and `a:'b:c'/1`
+    // (`1:a:3:b:c:1`) remain distinct.
     let group_key = match arity {
         Some(a) => format!(
             "{}:{}:{a}{version_tag}",
-            raw_component_key(mod_part),
-            raw_component_key(func_part)
+            raw_component_key(&unquoted_mod),
+            raw_component_key(&unquoted_func)
         ),
         None => format!(
             "{}:{}{version_tag}",
-            raw_component_key(mod_part),
-            raw_component_key(func_part)
+            raw_component_key(&unquoted_mod),
+            raw_component_key(&unquoted_func)
         ),
     };
     let origin = classify_origin(Some(&unquoted_mod), &unquoted_func, app_prefixes);
@@ -433,6 +437,15 @@ mod tests {
         let right = parse_beam_symbol("a:'b:c'/1", &[]);
         assert_eq!(left.display, right.display);
         assert_ne!(left.group_key, right.group_key);
+
+        let quoted_elixir = parse_beam_symbol("'Elixir.Foo':bar/1", &[]);
+        let unquoted_elixir = parse_beam_symbol("Elixir.Foo:bar/1", &[]);
+        assert_eq!(quoted_elixir.group_key, unquoted_elixir.group_key);
+
+        let off_a = parse_beam_symbol("erts_garbage_collect+0x10", &[]);
+        let off_b = parse_beam_symbol("erts_garbage_collect+0x20", &[]);
+        assert_eq!(off_a.display, off_b.display);
+        assert_eq!(off_a.group_key, off_b.group_key);
     }
 
     #[test]

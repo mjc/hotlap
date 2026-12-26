@@ -51,6 +51,11 @@ fn heaptrack_backend_writes_heap_summary_artifacts() {
     assert!(persisted_logs.contains("[REDACTED]"));
     assert!(!persisted_logs.contains("heaptrack-stdout-cookie"));
     assert!(!persisted_logs.contains("heaptrack-stderr-cookie"));
+    assert!(
+        !std::fs::read_to_string(result.layout.summary_txt())
+            .unwrap()
+            .contains("heaptrack-print-cookie")
+    );
     assert_eq!(
         std::fs::read_to_string(result.layout.summary_txt()).expect("summary txt"),
         "total allocations: 42\npeak heap memory consumption: 1024 bytes\n"
@@ -392,13 +397,51 @@ impl CommandRunner for RecordingHeaptrackRunner {
             }
             "heaptrack_print" => Ok(CommandOutput {
                 status_code: Some(0),
-                stdout: b"total allocations: 42\npeak heap memory consumption: 1024 bytes\ntemporary memory allocations: 5\ntotal memory leaked: 256B\npeak RSS (including heaptrack overhead): 4.096K\ntotal runtime: 1.5s\n"
+                stdout: b"reading file for 'erl' '-setcookie' 'heaptrack-print-cookie'\ntotal allocations: 42\npeak heap memory consumption: 1024 bytes\ntemporary memory allocations: 5\ntotal memory leaked: 256B\npeak RSS (including heaptrack overhead): 4.096K\ntotal runtime: 1.5s\n"
                     .to_vec(),
                 stderr: Vec::new(),
             }),
             program => panic!("unexpected command: {program}"),
         }
     }
+}
+
+#[test]
+fn heaptrack_backend_preserves_trailing_flags_after_token_redacted_cookie() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let out = root.path().join("heap");
+    let runner = RecordingHeaptrackRunner::default();
+    let request = ProfileRequest {
+        kind: ProfileKind::Memory,
+        command: vec![
+            "erl".to_string(),
+            "-setcookie".to_string(),
+            "cmd-canary".to_string(),
+            "-noshell".to_string(),
+        ],
+        out_dir: out,
+        name: None,
+        json: false,
+        symbols: false,
+        symbolizer: SymbolizerKind::RustAddr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 3600,
+        offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
+    };
+
+    let result = HeaptrackBackend::new(&runner)
+        .profile(&request)
+        .expect("heaptrack profile");
+    let cmd_txt = std::fs::read_to_string(result.layout.command_txt()).expect("command txt");
+    assert_eq!(cmd_txt, "erl -setcookie [REDACTED] -noshell\n");
+    assert!(!cmd_txt.contains("cmd-canary"));
 }
 
 #[derive(Default)]

@@ -174,3 +174,76 @@ fn diagnostics_parsers_and_span_correlation_stay_bounded_and_non_causal() {
     assert_eq!(corr[0].peak_mailbox_depth, Some(12));
     assert_eq!(corr[0].causal_claim, "temporal_overlap_only");
 }
+
+#[test]
+fn foundation_round_one_regressions_hold() {
+    let dump_gate = evaluate_jpperf_gate(
+        &["erl".to_owned(), "+JPperf".to_owned(), "dump".to_owned()],
+        &[],
+    );
+    assert_eq!(dump_gate.mode, JpPerfMode::EnabledWithWxRisk);
+    assert!(dump_gate.single_mapped_wx);
+
+    let single_eq = evaluate_jpperf_gate(&["erl".to_owned(), "+JMsingle=true".to_owned()], &[]);
+    assert!(single_eq.single_mapped_wx);
+
+    let unterminated = "0x1000 0x40 my_mod:part";
+    let idx = read_beam_perf_map_reader(unterminated.as_bytes(), &[], 100).unwrap();
+    assert_eq!(idx.len(), 0);
+    assert!(idx.truncated_tail_dropped);
+
+    let multispace = "  0x1000   0x20\tgen_server:loop/7\n";
+    let idx2 = read_beam_perf_map_reader(multispace.as_bytes(), &[], 100).unwrap();
+    assert_eq!(idx2.len(), 1);
+    assert_eq!(
+        idx2.resolve(0x1000).unwrap().0.symbol.display,
+        "gen_server:loop/7"
+    );
+
+    let empty_md5 = BeamCodeEpoch {
+        module: "bench".to_owned(),
+        version: Some("1".to_owned()),
+        md5_hex: Some("   ".to_owned()),
+    };
+    assert!(matches!(
+        verify_code_epoch(&empty_md5, &empty_md5),
+        Err(SourceEpochError::MissingDigest { .. })
+    ));
+
+    let overflow_mem = ErtsMemoryBreakdown {
+        total_bytes: u64::MAX,
+        processes_bytes: u64::MAX,
+        system_bytes: 1,
+        ..ErtsMemoryBreakdown::default()
+    };
+    assert!(!overflow_mem.subcategories_fit_total());
+
+    let bad_sys_mem = ErtsMemoryBreakdown {
+        total_bytes: 1000,
+        processes_bytes: 400,
+        system_bytes: 600,
+        binary_bytes: 700,
+        ..ErtsMemoryBreakdown::default()
+    };
+    assert!(!bad_sys_mem.subcategories_fit_total());
+
+    assert_eq!(
+        CarrierUtilization::new("binary_alloc", 200, 100).utilization,
+        None
+    );
+
+    let neg_gc = classify_gc_behavior(-200, -100, (1, 20), (10, 20), (1000, 1000));
+    assert_eq!(neg_gc.behavior, GcBehavior::GcChurn);
+
+    let spaced_tprof = "'my mod':'my fun'/1 10 500\n";
+    let tprof_report =
+        parse_tprof_reader(spaced_tprof.as_bytes(), TprofMode::CallTime, &[]).unwrap();
+    assert_eq!(tprof_report.entries.len(), 1);
+    assert_eq!(tprof_report.entries[0].calls, 10);
+    assert_eq!(tprof_report.entries[0].measurement, 500);
+
+    let bad_lcnt = "run_queue 10 50 100\n";
+    let lcnt_report = parse_lcnt_reader(bad_lcnt.as_bytes()).unwrap();
+    assert_eq!(lcnt_report.locks, []);
+    assert_eq!(lcnt_report.skipped_lines, 1);
+}

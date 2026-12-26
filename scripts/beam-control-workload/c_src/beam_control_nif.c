@@ -1,4 +1,5 @@
 #include <erl_nif.h>
+#include <errno.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -73,8 +74,8 @@ static ERL_NIF_TERM beam_control_nif_dirty_io_sleep(
     struct timespec req;
     req.tv_sec = (time_t)(millis / 1000ULL);
     req.tv_nsec = (long)((millis % 1000ULL) * 1000000ULL);
-    struct timespec rem;
-    while (nanosleep(&req, &rem) == -1) {
+    struct timespec rem = {0, 0};
+    while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
         req = rem;
     }
     return enif_make_uint64(env, millis);

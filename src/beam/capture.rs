@@ -142,6 +142,13 @@ pub enum BeamAggregationRejection {
         first: String,
         second: String,
     },
+    MissingIdentity {
+        detail: &'static str,
+    },
+    IncompatiblePid {
+        first: Option<u32>,
+        second: Option<u32>,
+    },
     PidReuse {
         pid: u32,
         first_start: Option<u64>,
@@ -202,6 +209,12 @@ impl fmt::Display for BeamAggregationRejection {
                     f,
                     "incompatible BEAM exec incarnations: '{first}' vs '{second}'"
                 )
+            }
+            Self::MissingIdentity { detail } => {
+                write!(f, "missing BEAM lifetime identity: {detail}")
+            }
+            Self::IncompatiblePid { first, second } => {
+                write!(f, "incompatible BEAM OS PIDs: {first:?} vs {second:?}")
             }
             Self::PidReuse {
                 pid,
@@ -285,20 +298,29 @@ pub fn check_beam_pair_compatible(
     if left.metric_kind == BeamMetricKind::Gauge {
         return Err(BeamAggregationRejection::NonAdditiveGauge);
     }
-    if let (Some(pid_l), Some(pid_r)) = (left.node.os_pid, right.node.os_pid)
-        && pid_l == pid_r
-        && left.node.os_start_ns != right.node.os_start_ns
+    if left.node.exec_incarnation.trim().is_empty() || right.node.exec_incarnation.trim().is_empty()
     {
-        return Err(BeamAggregationRejection::PidReuse {
-            pid: pid_l,
-            first_start: left.node.os_start_ns,
-            second_start: right.node.os_start_ns,
+        return Err(BeamAggregationRejection::MissingIdentity {
+            detail: "exec_incarnation must be non-empty",
         });
     }
     if left.node.exec_incarnation != right.node.exec_incarnation {
         return Err(BeamAggregationRejection::MismatchedExecIncarnation {
             first: left.node.exec_incarnation.clone(),
             second: right.node.exec_incarnation.clone(),
+        });
+    }
+    if left.node.os_pid != right.node.os_pid {
+        return Err(BeamAggregationRejection::IncompatiblePid {
+            first: left.node.os_pid,
+            second: right.node.os_pid,
+        });
+    }
+    if left.node.os_pid.is_some() && left.node.os_start_ns != right.node.os_start_ns {
+        return Err(BeamAggregationRejection::PidReuse {
+            pid: left.node.os_pid.unwrap_or_default(),
+            first_start: left.node.os_start_ns,
+            second_start: right.node.os_start_ns,
         });
     }
     if left.node.node_name != right.node.node_name {
@@ -334,31 +356,55 @@ pub fn check_beam_pair_compatible(
 }
 
 /// Computes a checked monotonic counter delta, rejecting negative resets/wraparound
-/// and PID/exec-incarnation changes.
+/// and missing, differing, or reused VM identities.
 ///
 /// # Errors
-/// Returns [`BeamAggregationRejection`] on PID reuse, mismatched exec incarnation,
-/// or `current < previous`.
+/// Returns [`BeamAggregationRejection`] on missing identity, differing node/PID/exec
+/// incarnation, PID reuse, or `current < previous`.
 pub fn checked_counter_delta(
     prev_node: &BeamNodeIdentity,
     cur_node: &BeamNodeIdentity,
     previous: u64,
     current: u64,
 ) -> Result<u64, BeamAggregationRejection> {
-    if let (Some(pid_l), Some(pid_r)) = (prev_node.os_pid, cur_node.os_pid)
-        && pid_l == pid_r
-        && prev_node.os_start_ns != cur_node.os_start_ns
-    {
-        return Err(BeamAggregationRejection::PidReuse {
-            pid: pid_l,
-            first_start: prev_node.os_start_ns,
-            second_start: cur_node.os_start_ns,
+    if prev_node.exec_incarnation.trim().is_empty() || cur_node.exec_incarnation.trim().is_empty() {
+        return Err(BeamAggregationRejection::MissingIdentity {
+            detail: "exec_incarnation must be non-empty",
         });
     }
     if prev_node.exec_incarnation != cur_node.exec_incarnation {
         return Err(BeamAggregationRejection::MismatchedExecIncarnation {
             first: prev_node.exec_incarnation.clone(),
             second: cur_node.exec_incarnation.clone(),
+        });
+    }
+    let (Some(pid_l), Some(pid_r)) = (prev_node.os_pid, cur_node.os_pid) else {
+        return Err(BeamAggregationRejection::MissingIdentity {
+            detail: "os_pid is required for counter deltas",
+        });
+    };
+    if pid_l != pid_r {
+        return Err(BeamAggregationRejection::IncompatiblePid {
+            first: Some(pid_l),
+            second: Some(pid_r),
+        });
+    }
+    if prev_node.os_start_ns.is_none() || cur_node.os_start_ns.is_none() {
+        return Err(BeamAggregationRejection::MissingIdentity {
+            detail: "os_start_ns is required for counter deltas",
+        });
+    }
+    if prev_node.os_start_ns != cur_node.os_start_ns {
+        return Err(BeamAggregationRejection::PidReuse {
+            pid: pid_l,
+            first_start: prev_node.os_start_ns,
+            second_start: cur_node.os_start_ns,
+        });
+    }
+    if prev_node.node_name != cur_node.node_name {
+        return Err(BeamAggregationRejection::IncompatibleNode {
+            first: prev_node.node_name.clone(),
+            second: cur_node.node_name.clone(),
         });
     }
     current
@@ -543,11 +589,6 @@ pub fn read_sidecar_reader<R: Read>(
         if line_buf.is_empty() {
             continue;
         }
-        if records.len() >= limits.max_records {
-            return Err(SidecarReadError::TooManyRecords {
-                limit: limits.max_records,
-            });
-        }
         let parsed_val: Value = match serde_json::from_slice(&line_buf) {
             Ok(val) => val,
             Err(err) => {
@@ -561,6 +602,11 @@ pub fn read_sidecar_reader<R: Read>(
                 });
             }
         };
+        if records.len() >= limits.max_records {
+            return Err(SidecarReadError::TooManyRecords {
+                limit: limits.max_records,
+            });
+        }
         let rec = parse_sidecar_value(parsed_val, line_no)?;
         for name in &rec.unknown_fields {
             unknown_set.insert(name.clone());
@@ -615,6 +661,58 @@ pub(crate) fn read_bounded_line<R: BufRead>(
     }
 }
 
+fn opt_i64(
+    map: &serde_json::Map<String, Value>,
+    field: &'static str,
+    line_no: usize,
+) -> Result<Option<i64>, SidecarReadError> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .map(Some)
+            .ok_or_else(|| SidecarReadError::InvalidJson {
+                line: line_no,
+                detail: format!("invalid {field}: expected i64 or null"),
+            }),
+    }
+}
+
+fn opt_u64(
+    map: &serde_json::Map<String, Value>,
+    field: &'static str,
+    line_no: usize,
+) -> Result<Option<u64>, SidecarReadError> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| SidecarReadError::InvalidJson {
+                line: line_no,
+                detail: format!("invalid {field}: expected u64 or null"),
+            }),
+    }
+}
+
+fn opt_str(
+    map: &serde_json::Map<String, Value>,
+    field: &'static str,
+    line_no: usize,
+) -> Result<Option<String>, SidecarReadError> {
+    match map.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            v.as_str()
+                .map(|s| Some(s.to_owned()))
+                .ok_or_else(|| SidecarReadError::InvalidJson {
+                    line: line_no,
+                    detail: format!("invalid {field}: expected string or null"),
+                })
+        }
+    }
+}
+
 fn parse_sidecar_value(val: Value, line_no: usize) -> Result<BeamSidecarRecord, SidecarReadError> {
     let Value::Object(map) = val else {
         return Err(SidecarReadError::InvalidJson {
@@ -650,29 +748,20 @@ fn parse_sidecar_value(val: Value, line_no: usize) -> Result<BeamSidecarRecord, 
             field: "kind",
         })?
         .to_owned();
-    let monotonic_ns = map.get("monotonic_ns").and_then(Value::as_i64);
-    let value = map.get("value").and_then(Value::as_u64);
-    let unit = map
-        .get("unit")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let pid = map
-        .get("pid")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let monotonic_ns = opt_i64(&map, "monotonic_ns", line_no)?;
+    let value = opt_u64(&map, "value", line_no)?;
+    let unit = opt_str(&map, "unit", line_no)?;
+    let pid = opt_str(&map, "pid", line_no)?;
     let scheduler_class = match map.get("scheduler_class") {
+        None | Some(Value::Null) => None,
         Some(v) => Some(serde_json::from_value(v.clone()).map_err(|err| {
             SidecarReadError::InvalidJson {
                 line: line_no,
                 detail: format!("invalid scheduler_class: {err}"),
             }
         })?),
-        None => None,
     };
-    let exec_incarnation = map
-        .get("exec_incarnation")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let exec_incarnation = opt_str(&map, "exec_incarnation", line_no)?;
     let mut unknown_fields: Vec<String> = map
         .keys()
         .filter(|k| !KNOWN_SIDECAR_FIELDS.contains(&k.as_str()))
@@ -812,6 +901,63 @@ mod tests {
             checked_counter_delta(&a, &reused, 100, 200),
             Err(BeamAggregationRejection::PidReuse { pid: 1234, .. })
         ));
+        let mut other_pid = a.clone();
+        other_pid.os_pid = Some(9999);
+        assert!(matches!(
+            checked_counter_delta(&a, &other_pid, 100, 145),
+            Err(BeamAggregationRejection::IncompatiblePid {
+                first: Some(1234),
+                second: Some(9999)
+            })
+        ));
+        let mut other_node = a.clone();
+        other_node.node_name = Some("other@localhost".to_owned());
+        assert!(matches!(
+            checked_counter_delta(&a, &other_node, 100, 145),
+            Err(BeamAggregationRejection::IncompatibleNode { .. })
+        ));
+        let mut empty_inc = a.clone();
+        empty_inc.exec_incarnation.clear();
+        assert!(matches!(
+            checked_counter_delta(&empty_inc, &empty_inc, 100, 145),
+            Err(BeamAggregationRejection::MissingIdentity { .. })
+        ));
+        let mut no_start = a.clone();
+        no_start.os_start_ns = None;
+        assert!(matches!(
+            checked_counter_delta(&no_start, &no_start, 100, 145),
+            Err(BeamAggregationRejection::MissingIdentity { .. })
+        ));
+    }
+
+    #[test]
+    fn sidecar_reader_rejects_bad_field_types_and_accepts_null_and_tail_at_limit() {
+        let bad = "{\"schema_version\":1,\"kind\":\"reductions\",\"value\":-5}\n";
+        assert!(matches!(
+            read_sidecar_reader(bad.as_bytes(), SidecarLimits::default()),
+            Err(SidecarReadError::InvalidJson { line: 1, .. })
+        ));
+        let bad_mono = "{\"schema_version\":1,\"kind\":\"reductions\",\"monotonic_ns\":\"bad\"}\n";
+        assert!(matches!(
+            read_sidecar_reader(bad_mono.as_bytes(), SidecarLimits::default()),
+            Err(SidecarReadError::InvalidJson { line: 1, .. })
+        ));
+        let null_class =
+            "{\"schema_version\":1,\"kind\":\"reductions\",\"scheduler_class\":null}\n";
+        let ok = read_sidecar_reader(null_class.as_bytes(), SidecarLimits::default()).unwrap();
+        assert_eq!(ok.records[0].scheduler_class, None);
+        let at_limit =
+            "{\"schema_version\":1,\"kind\":\"a\"}\n{\"schema_version\":1,\"kind\":\"partial";
+        let capped = read_sidecar_reader(
+            at_limit.as_bytes(),
+            SidecarLimits {
+                max_records: 1,
+                ..SidecarLimits::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(capped.records.len(), 1);
+        assert!(capped.truncated_tail_dropped);
     }
 
     #[test]

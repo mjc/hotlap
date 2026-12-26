@@ -3,7 +3,7 @@ UNAME_S := $(shell uname -s)
 ERL ?= erl
 ERLC ?= erlc
 
-ERTS_INCLUDE_DIR := $(shell $(ERL) -noshell -eval 'io:format("~s", [filename:join([code:root_dir(), "erts-" ++ erlang:system_info(version), "include"])]), halt().')
+ERTS_INCLUDE_DIR = $(shell $(ERL) -noshell -eval 'io:format("~s", [filename:join([code:root_dir(), "erts-" ++ erlang:system_info(version), "include"])]), halt().')
 NIF_SRC := c_src/beam_control_nif.c
 NIF_OUT := priv/beam_control_nif.so
 
@@ -24,6 +24,7 @@ all: nif erl
 nif: $(NIF_OUT)
 
 $(NIF_OUT): $(NIF_SRC)
+	@test -n "$(ERTS_INCLUDE_DIR)" || { echo "error: failed to resolve ERTS include directory via $(ERL)" >&2; exit 1; }
 	@mkdir -p priv
 	$(CC) $(CFLAGS) $(BEAM_REQUIRED_CFLAGS) $(NIF_SRC) $(LDFLAGS) $(BEAM_REQUIRED_LDFLAGS) -o $(NIF_OUT)
 

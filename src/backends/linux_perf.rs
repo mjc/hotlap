@@ -213,8 +213,9 @@ where
                 "BEAM image mapped in perf for PIDs {:?}. Native CPU sample weights retained.",
                 profile_summary.beam_pids
             ));
-            let gate = crate::beam::jit::evaluate_jpperf_gate(&request.command, &[]);
-            manifest.diagnostics.extend(gate.warnings);
+            manifest
+                .diagnostics
+                .extend(jpperf_gate_warnings(&request.command));
         }
         let completion = super::ProfileCompletion::from_recorder(
             output.status_code,
@@ -235,6 +236,23 @@ where
             completion,
         })
     }
+}
+
+fn jpperf_gate_warnings(command: &[String]) -> Vec<String> {
+    let env_owned: Vec<(&str, String)> = [
+        "ERL_FLAGS",
+        "ERL_AFLAGS",
+        "ERL_ZFLAGS",
+        "ELIXIR_ERL_OPTIONS",
+    ]
+    .into_iter()
+    .filter_map(|name| std::env::var(name).ok().map(|value| (name, value)))
+    .collect();
+    let env_refs: Vec<(&str, &str)> = env_owned
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect();
+    crate::beam::jit::evaluate_jpperf_gate(command, &env_refs).warnings
 }
 
 fn build_perf_manifest(
