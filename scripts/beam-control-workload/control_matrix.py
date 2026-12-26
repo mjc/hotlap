@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import resource
@@ -43,6 +44,36 @@ def _terminate_group(proc, sig):
         pass
 
 
+def _group_alive(pid):
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def _stop_group(proc, grace_seconds=5.0):
+    _terminate_group(proc, signal.SIGTERM)
+    deadline = time.monotonic() + grace_seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if proc.poll() is None:
+            if remaining <= 0:
+                break
+            try:
+                proc.wait(timeout=min(0.05, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+        if not _group_alive(proc.pid):
+            return
+        if remaining <= 0:
+            break
+        time.sleep(min(0.05, remaining))
+    _terminate_group(proc, signal.SIGKILL)
+    if proc.poll() is None:
+        proc.wait()
+
+
 def run_one(name, cmd, cwd, logfile, timeout_seconds=120):
     start = time.monotonic()
     proc = subprocess.Popen(cmd, cwd=cwd, stdout=logfile, stderr=subprocess.STDOUT,
@@ -53,21 +84,11 @@ def run_one(name, cmd, cwd, logfile, timeout_seconds=120):
         status = proc.wait(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         timed_out = True
-        _terminate_group(proc, signal.SIGTERM)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            _terminate_group(proc, signal.SIGKILL)
-            proc.wait()
+        _stop_group(proc)
         status = 124
     except KeyboardInterrupt:
         cancelled = True
-        _terminate_group(proc, signal.SIGTERM)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            _terminate_group(proc, signal.SIGKILL)
-            proc.wait()
+        _stop_group(proc)
         status = 130
     return {"name": name, "workload_status": status, "cancelled": cancelled,
             "timed_out": timed_out, "elapsed_seconds": time.monotonic() - start,
@@ -102,7 +123,7 @@ def main(argv=None):
     parser.add_argument("--timeout-seconds", type=float, default=120.0,
                         help="per-step timeout in seconds")
     args = parser.parse_args(argv)
-    if args.timeout_seconds <= 0:
+    if not math.isfinite(args.timeout_seconds) or args.timeout_seconds <= 0:
         parser.error("--timeout-seconds must be positive")
     os.umask(0o077)
     out = args.output.expanduser().resolve()

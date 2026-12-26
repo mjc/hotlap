@@ -239,6 +239,9 @@ where
 }
 
 fn jpperf_gate_warnings(command: &[String]) -> Vec<String> {
+    if command.is_empty() {
+        return Vec::new();
+    }
     let env_owned: Vec<(&str, String)> = [
         "ERL_FLAGS",
         "ERL_AFLAGS",

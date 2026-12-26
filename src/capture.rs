@@ -445,7 +445,11 @@ impl ExecutionUnit {
                     scheduler_id: Some(i2),
                     node: n2,
                 },
-            ) => n1 == n2 && (c1.trim() != c2.trim() || i1 != i2),
+            ) => {
+                n1 == n2
+                    && (!c1.trim().is_empty() && !c2.trim().is_empty() && c1.trim() != c2.trim()
+                        || i1 != i2)
+            }
             _ => false,
         }
     }

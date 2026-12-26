@@ -54,23 +54,39 @@ pub(crate) struct AttachIdentity {
     pid: u32,
     start: String,
     image: String,
+    file_identity: Option<(u64, u64)>,
+    bound_to_process: bool,
 }
 
 impl AttachIdentity {
     #[cfg(target_os = "linux")]
     pub(crate) fn observe(pid: u32) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+
         let process = crate::platform::read_process_identity(pid)?;
-        let exe_path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let exe_link = format!("/proc/{pid}/exe");
+        let exe_path = std::fs::read_link(&exe_link).ok()?;
         let image = exe_path.to_str()?.to_owned();
-        (is_verified_beam_executable(&exe_path) && process.matches_live()).then(|| Self {
+        if !is_beam_image(&image) {
+            return None;
+        }
+        let (file, meta) = open_regular_nonblock(Path::new(&exe_link))?;
+        if !is_verified_beam_reader(file) || !process.matches_live() {
+            return None;
+        }
+        Some(Self {
             pid,
             start: format!("boot ticks {}", process.start_ticks),
             image,
+            file_identity: Some((meta.dev(), meta.ino())),
+            bound_to_process: true,
         })
     }
 
     #[cfg(target_os = "macos")]
     pub(crate) fn observe(pid: u32) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+
         let output = std::process::Command::new("/bin/ps")
             .env("LC_ALL", "C")
             .args(["-ww", "-p", &pid.to_string(), "-o", "lstart=,comm="])
@@ -82,10 +98,19 @@ impl AttachIdentity {
         let row = std::str::from_utf8(&output.stdout).ok()?.trim();
         let (start, image) = row.split_at_checked(24)?;
         let image = image.trim();
-        is_verified_beam_executable(Path::new(image)).then(|| Self {
+        if !is_beam_image(image) {
+            return None;
+        }
+        let (file, meta) = open_regular_nonblock(Path::new(image))?;
+        if !is_verified_beam_reader(file) {
+            return None;
+        }
+        Some(Self {
             pid,
             start: start.to_owned(),
             image: image.to_owned(),
+            file_identity: Some((meta.dev(), meta.ino())),
+            bound_to_process: false,
         })
     }
 
@@ -96,10 +121,17 @@ impl AttachIdentity {
 
     pub(crate) fn evidence(&self, after: Option<&Self>) -> String {
         if after == Some(self) {
-            format!(
-                "BEAM image observed at both attach boundaries for PID {} (start {}). Native samples cover OS threads.",
-                self.pid, self.start
-            )
+            if self.bound_to_process {
+                format!(
+                    "BEAM image observed at both attach boundaries for PID {} (start {}). Native samples cover OS threads.",
+                    self.pid, self.start
+                )
+            } else {
+                format!(
+                    "BEAM image name and launch timestamp observed at both attach boundaries for PID {} (start {}); executable object could not be bound directly to the running process. Native samples cover OS threads.",
+                    self.pid, self.start
+                )
+            }
         } else {
             format!(
                 "BEAM PID {} exited, changed identity or became inaccessible during attach. VM attribution unavailable.",
@@ -125,6 +157,8 @@ pub struct BeamVmIdentity {
     pub launcher_chain: Vec<u32>,
     #[serde(default)]
     pub redacted_argv: Vec<String>,
+    #[serde(default)]
+    pub verified: bool,
 }
 
 /// Detection outcome preserving requested vs actual backend, provenance, and redaction.
@@ -223,10 +257,40 @@ pub fn is_beam_image(executable: &str) -> bool {
     )
 }
 
+fn open_regular_nonblock(path: &Path) -> Option<(std::fs::File, std::fs::Metadata)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(not(unix))]
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    meta.is_file().then_some((file, meta))
+}
+
 /// Verifies that `path` has a BEAM emulator image name, is a regular ELF or Mach-O binary,
 /// and contains core ERTS markers (`erts_internal` and `erl_init`) within a bounded scan.
 #[must_use]
 pub fn is_verified_beam_executable(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !is_beam_image(name) {
+        return false;
+    }
+    let Some((file, _)) = open_regular_nonblock(path) else {
+        return false;
+    };
+    is_verified_beam_reader(file)
+}
+
+fn is_verified_beam_reader(file: std::fs::File) -> bool {
     use std::io::Read as _;
 
     const MAX_SCAN_BYTES: u64 = 32 * 1024 * 1024;
@@ -235,21 +299,6 @@ pub fn is_verified_beam_executable(path: &Path) -> bool {
     const MARKER_ERTS: &[u8] = b"erts_internal";
     const MARKER_INIT: &[u8] = b"erl_init";
 
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    if !is_beam_image(name) {
-        return false;
-    }
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
     let mut reader = file.take(MAX_SCAN_BYTES);
     let mut buf = vec![0_u8; OVERLAP_BYTES + CHUNK_BYTES];
     let mut carry = 0_usize;
@@ -345,14 +394,15 @@ pub fn detect_beam_vms(
     let mut vms = Vec::new();
     let mut vm_pids = BTreeSet::new();
     let mut launcher_set = BTreeSet::new();
-    let mut verified_any = false;
+    let mut verified_count = 0_usize;
 
     for snap in by_pid.values() {
         if !is_beam_image(&snap.executable) {
             continue;
         }
-        if is_verified_beam_executable(Path::new(&snap.executable)) {
-            verified_any = true;
+        let verified = is_verified_beam_executable(Path::new(&snap.executable));
+        if verified {
+            verified_count += 1;
         }
         vm_pids.insert(snap.pid);
         let mut chain = Vec::new();
@@ -365,7 +415,9 @@ pub fn detect_beam_vms(
             }
             if let Some(parent) = by_pid.get(&ppid) {
                 chain.push(parent.pid);
-                launcher_set.insert(parent.pid);
+                if verified {
+                    launcher_set.insert(parent.pid);
+                }
                 cursor = parent.ppid;
             } else {
                 break;
@@ -385,9 +437,17 @@ pub fn detect_beam_vms(
             hint,
             launcher_chain: chain,
             redacted_argv: redact_argv(&snap.argv),
+            verified,
         });
     }
 
+    if verified_count == 0 {
+        for vm in &vms {
+            for &pid in &vm.launcher_chain {
+                launcher_set.insert(pid);
+            }
+        }
+    }
     let launcher_pids: Vec<u32> = launcher_set
         .into_iter()
         .filter(|pid| !vm_pids.contains(pid))
@@ -397,8 +457,10 @@ pub fn detect_beam_vms(
         .copied()
         .filter(|pid| !vm_pids.contains(pid) && !launcher_pids.contains(pid))
         .collect();
-    let confirmed = verified_any;
-    let (control_provenance, remediation) = detection_provenance(confirmed, !vms.is_empty(), hint);
+    let confirmed = verified_count > 0;
+    let has_unverified = verified_count < vms.len();
+    let (control_provenance, remediation) =
+        detection_provenance(confirmed, has_unverified, !vms.is_empty(), hint);
 
     Ok(BeamDetectionReport {
         vms,
@@ -417,10 +479,19 @@ pub fn detect_beam_vms(
 
 fn detection_provenance(
     confirmed: bool,
+    has_unverified: bool,
     has_image_match: bool,
     hint: Option<BeamLaunchHint>,
 ) -> (String, Option<String>) {
-    if confirmed {
+    if confirmed && has_unverified {
+        (
+            "mixed_verified_and_hint".to_owned(),
+            Some(
+                "one or more candidate images matched a BEAM name without executable verification"
+                    .to_owned(),
+            ),
+        )
+    } else if confirmed {
         ("verified_beam_image".to_owned(), None)
     } else if has_image_match {
         (
@@ -844,12 +915,23 @@ mod attach_scope {
             pid: 123,
             start: start.to_owned(),
             image: "/opt/erts/bin/beam.smp".into(),
+            file_identity: Some((1, 2)),
+            bound_to_process: true,
         };
         let before = identity("111");
         assert!(
             before
                 .evidence(Some(&before))
                 .contains("both attach boundaries")
+        );
+        let unbound = AttachIdentity {
+            bound_to_process: false,
+            ..identity("111")
+        };
+        assert!(
+            unbound
+                .evidence(Some(&unbound))
+                .contains("could not be bound directly to the running process")
         );
         assert!(
             before
@@ -864,8 +946,57 @@ mod attach_scope {
         assert!(is_beam_image(&fake_beam.to_string_lossy()));
         assert!(!is_verified_beam_executable(&fake_beam));
 
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("beam.asan.smp");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(!is_verified_beam_executable(&fifo));
+        }
+
         let marker_beam = dir.path().join("beam.debug.smp");
         std::fs::write(&marker_beam, b"\x7fELF\0erts_internal\0erl_init\0").unwrap();
         assert!(is_verified_beam_executable(&marker_beam));
+
+        let mixed = vec![
+            ProcessSnapshot {
+                pid: 10,
+                ppid: Some(1),
+                start_ns: Some(1),
+                executable: "/bin/sh".to_owned(),
+                argv: vec!["sh".to_owned()],
+            },
+            ProcessSnapshot {
+                pid: 11,
+                ppid: Some(10),
+                start_ns: Some(2),
+                executable: marker_beam.to_string_lossy().into_owned(),
+                argv: vec!["beam.debug.smp".to_owned()],
+            },
+            ProcessSnapshot {
+                pid: 20,
+                ppid: Some(1),
+                start_ns: Some(3),
+                executable: "/bin/sh".to_owned(),
+                argv: vec!["sh".to_owned()],
+            },
+            ProcessSnapshot {
+                pid: 21,
+                ppid: Some(20),
+                start_ns: Some(4),
+                executable: fake_beam.to_string_lossy().into_owned(),
+                argv: vec!["beam.smp".to_owned()],
+            },
+        ];
+        let report = detect_beam_vms(&[], &mixed, "linux_perf", "linux_perf", None, &[]).unwrap();
+        assert!(report.confirmed);
+        assert_eq!(report.control_provenance, "mixed_verified_and_hint");
+        assert!(report.remediation.is_some());
+        assert_eq!(report.launcher_pids, vec![10]);
+        assert!(report.vms.iter().find(|v| v.pid == 11).unwrap().verified);
+        assert!(!report.vms.iter().find(|v| v.pid == 21).unwrap().verified);
     }
 }

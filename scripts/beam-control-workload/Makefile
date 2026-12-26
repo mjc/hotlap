@@ -9,7 +9,7 @@ NIF_OUT := priv/beam_control_nif.so
 
 # Keep ABI and warning flags even when callers supply optimization or other
 # compiler/linker flags on the make command line.
-BEAM_REQUIRED_CFLAGS := -Wall -Wextra -Werror -fPIC -I"$(ERTS_INCLUDE_DIR)"
+BEAM_REQUIRED_CFLAGS = -Wall -Wextra -Werror -fPIC -I"$(ERTS_INCLUDE_DIR)"
 
 ifeq ($(UNAME_S),Darwin)
   BEAM_REQUIRED_LDFLAGS := -dynamiclib -undefined dynamic_lookup

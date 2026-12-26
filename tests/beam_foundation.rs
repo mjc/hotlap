@@ -427,6 +427,26 @@ fn beam_replay_requires_verified_join_status_and_matching_provenance_for_diffs()
     )
     .unwrap();
     assert!(analyze(root, "beam_samples").is_err());
+    let padded_bad = format!(
+        "BEAM sidecar joined to native PID {}4242junk",
+        "0".repeat(230)
+    );
+    for bad_status in [
+        "BEAM sidecar joined to native PID ",
+        "BEAM sidecar joined to native PID abc.\n",
+        "BEAM sidecar joined to native PID 9999.\n",
+        padded_bad.as_str(),
+    ] {
+        std::fs::write(beam.join("join-status.txt"), bad_status).unwrap();
+        assert!(
+            analyze(root, "beam_samples").is_err(),
+            "expected rejection for {bad_status:?}"
+        );
+        assert!(
+            analyze(&beam, "beam_samples").is_err(),
+            "expected direct beam/ rejection for {bad_status:?}"
+        );
+    }
     std::fs::write(
         beam.join("join-status.txt"),
         "BEAM sidecar joined to native PID 4242.\n",
@@ -461,6 +481,55 @@ fn beam_replay_requires_verified_join_status_and_matching_provenance_for_diffs()
     let before = analyze(&beam, "beam_samples").unwrap();
     let after = analyze(other_dir.path(), "beam_samples").unwrap();
     assert!(hotlap::analysis::validate_diff_compatibility(&before.source, &after.source).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn beam_join_status_rejects_fifo_and_symlink_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let beam = root.join("beam");
+    std::fs::create_dir(&beam).unwrap();
+    std::fs::write(beam.join("stacks.beam.samples.folded"), "app;worker 3\n").unwrap();
+    let record = CaptureRecord {
+        schema_version: CAPTURE_SCHEMA_VERSION,
+        capture_id: "cap-beam-fifo".to_owned(),
+        name: None,
+        command: vec!["erl".to_owned()],
+        cwd: None,
+        platform: "linux".to_owned(),
+        started_at_unix_ms: 1_700_000_000_000,
+        ended_at_unix_ms: Some(1_700_000_001_000),
+        exit_status: Some(0),
+        record_target: "beam_sidecar".to_owned(),
+        series: vec![beam_series(
+            "beam_samples",
+            MeasurementQuantity::SampleCount,
+            MeasurementUnit::Samples,
+            ("beam", "hotlap_beam"),
+            (1000, 2000),
+            3,
+            Some(beam_meta(BeamMetricKind::Counter, "inc-1", 100)),
+        )],
+        diagnostics: Vec::new(),
+        legacy_manifest: None,
+    };
+    std::fs::write(beam.join("capture.json"), record.to_json_pretty().unwrap()).unwrap();
+    let status_path = beam.join("join-status.txt");
+    let mkfifo = std::process::Command::new("mkfifo")
+        .arg(&status_path)
+        .status()
+        .unwrap();
+    assert!(mkfifo.success());
+    assert!(hotlap::analysis::analyze_input(root, Some("beam_samples")).is_err());
+    assert!(hotlap::analysis::analyze_input(&beam, Some("beam_samples")).is_err());
+    std::fs::remove_file(&status_path).unwrap();
+
+    let target = root.join("real-status.txt");
+    std::fs::write(&target, "BEAM sidecar joined to native PID 4242.\n").unwrap();
+    std::os::unix::fs::symlink(&target, &status_path).unwrap();
+    assert!(hotlap::analysis::analyze_input(root, Some("beam_samples")).is_err());
+    assert!(hotlap::analysis::analyze_input(&beam, Some("beam_samples")).is_err());
 }
 
 #[test]
@@ -512,4 +581,5 @@ fn publish_preserves_token_redacted_command_txt_and_validates_beam_metadata() {
     ));
     assert_eq!(parse_err.exit_code, 2);
     assert!(!parse_err.stderr.contains("cli-canary"));
+    assert!(parse_err.stderr.ends_with('\n'));
 }

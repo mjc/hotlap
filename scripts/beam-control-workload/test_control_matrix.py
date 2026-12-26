@@ -44,29 +44,71 @@ class MatrixTests(unittest.TestCase):
     def test_interrupt_terminates_process_group_and_records_cancel(self):
         class Child:
             pid = 123
+            def __init__(self):
+                self.exited = False
+                self.calls = 0
+            def poll(self):
+                return -15 if self.exited else None
             def wait(self, timeout=None):
-                if timeout == 5:
-                    return -15
-                raise KeyboardInterrupt
+                self.calls += 1
+                if self.calls == 1:
+                    raise KeyboardInterrupt
+                self.exited = True
+                return -15
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "run.log"
-            with patch.object(cm.subprocess, "Popen", return_value=Child()), patch.object(cm.os, "killpg") as kill:
+            with patch.object(cm.subprocess, "Popen", return_value=Child()), patch.object(
+                cm.os, "killpg", side_effect=[None, ProcessLookupError]
+            ) as kill:
                 with log.open("w") as stream:
                     result = cm.run_one("mock", ["mock"], Path(tmp), stream)
             self.assertTrue(result["cancelled"])
             self.assertFalse(result["timed_out"])
             self.assertEqual(result["workload_status"], 130)
-            kill.assert_called_once()
+            self.assertEqual(kill.call_args_list[0].args, (123, cm.signal.SIGTERM))
+
+    def test_timeout_kills_surviving_descendants_after_leader_exits(self):
+        class LeaderExitsChild:
+            pid = 456
+            def __init__(self):
+                self.calls = 0
+                self.exited = False
+            def poll(self):
+                return 0 if self.exited else None
+            def wait(self, timeout=None):
+                self.calls += 1
+                if self.calls == 1:
+                    raise cm.subprocess.TimeoutExpired(["mock"], timeout)
+                self.exited = True
+                return 0
+        orig_stop = cm._stop_group
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "run.log"
+            with patch.object(cm.subprocess, "Popen", return_value=LeaderExitsChild()), patch.object(
+                cm.os, "killpg"
+            ) as kill, patch.object(
+                cm, "_stop_group", side_effect=lambda proc: orig_stop(proc, grace_seconds=0.05)
+            ):
+                with log.open("w") as stream:
+                    result = cm.run_one("mock", ["mock"], Path(tmp), stream, timeout_seconds=0.1)
+            self.assertTrue(result["timed_out"])
+            self.assertEqual(result["workload_status"], 124)
+            self.assertEqual(kill.call_args_list[0].args, (456, cm.signal.SIGTERM))
+            self.assertEqual(kill.call_args_list[-1].args, (456, cm.signal.SIGKILL))
 
     def test_timeout_and_missing_process_group_are_handled(self):
         class HangingChild:
             pid = 456
             def __init__(self):
                 self.calls = 0
+                self.exited = False
+            def poll(self):
+                return -15 if self.exited else None
             def wait(self, timeout=None):
                 self.calls += 1
                 if self.calls == 1:
                     raise cm.subprocess.TimeoutExpired(["mock"], timeout)
+                self.exited = True
                 return -15
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "run.log"
