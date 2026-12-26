@@ -338,15 +338,9 @@ fn pair_timeline_events(
     unmatched_runs: &mut usize,
     ambiguous_events: &mut usize,
 ) {
-    // Sort by timestamp, placing Wakeup before Run when timestamps are equal
-    // so zero-delay same-tick wakeup->run pairs stay ordered while preserving input order.
-    timeline.sort_by_key(|&(ts, idx, kind)| {
-        let order = match kind {
-            WakeRunEventKind::Wakeup => 0_u8,
-            WakeRunEventKind::Run => 1_u8,
-        };
-        (ts, order, idx)
-    });
+    // Preserve input order when timestamps are equal so adjacent same-tick
+    // transitions (e.g. Run(100), Wakeup(100) or Wakeup(100), Run(100)) stay intact.
+    timeline.sort_by_key(|&(ts, idx, _)| (ts, idx));
     let mut pending_wakeup: Option<i64> = None;
     let mut ambiguous_pending = false;
     for &(ts, _, kind) in timeline.iter() {

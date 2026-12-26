@@ -572,10 +572,14 @@ struct CallersAccumulator {
     matched_samples: u64,
     matched_symbols: BTreeMap<String, u64>,
     direct_callers: BTreeMap<String, u64>,
-    call_paths: BTreeMap<String, u64>,
+    frame_intern: rustc_hash::FxHashMap<String, u32>,
+    frame_names: Vec<String>,
+    path_nodes: Vec<(Option<usize>, u32)>,
+    path_children: rustc_hash::FxHashMap<(Option<usize>, u32), usize>,
+    call_paths: rustc_hash::FxHashMap<usize, u64>,
     seen_symbols: FxHashSet<String>,
     seen_callers: FxHashSet<String>,
-    seen_paths: FxHashSet<String>,
+    seen_paths: FxHashSet<usize>,
 }
 
 impl CallersAccumulator {
@@ -588,11 +592,86 @@ impl CallersAccumulator {
             matched_samples: 0,
             matched_symbols: BTreeMap::new(),
             direct_callers: BTreeMap::new(),
-            call_paths: BTreeMap::new(),
+            frame_intern: rustc_hash::FxHashMap::default(),
+            frame_names: Vec::new(),
+            path_nodes: Vec::new(),
+            path_children: rustc_hash::FxHashMap::default(),
+            call_paths: rustc_hash::FxHashMap::default(),
             seen_symbols: FxHashSet::default(),
             seen_callers: FxHashSet::default(),
             seen_paths: FxHashSet::default(),
         }
+    }
+
+    fn intern_frame(&mut self, frame: &str) -> u32 {
+        if let Some(&id) = self.frame_intern.get(frame) {
+            return id;
+        }
+        let id = u32::try_from(self.frame_names.len()).unwrap_or(u32::MAX);
+        self.frame_names.push(frame.to_owned());
+        self.frame_intern.insert(frame.to_owned(), id);
+        id
+    }
+
+    fn intern_path_child(&mut self, parent: Option<usize>, frame_id: u32) -> usize {
+        if let Some(&node) = self.path_children.get(&(parent, frame_id)) {
+            return node;
+        }
+        let node = self.path_nodes.len();
+        self.path_nodes.push((parent, frame_id));
+        self.path_children.insert((parent, frame_id), node);
+        node
+    }
+
+    fn materialize_path(&self, mut node: usize) -> String {
+        let mut ids = Vec::new();
+        loop {
+            let (parent, frame_id) = self.path_nodes[node];
+            ids.push(frame_id);
+            match parent {
+                Some(prev) => node = prev,
+                None => break,
+            }
+        }
+        ids.reverse();
+        let mut path = String::new();
+        for (pos, id) in ids.into_iter().enumerate() {
+            if pos > 0 {
+                path.push(';');
+            }
+            path.push_str(&self.frame_names[id as usize]);
+        }
+        path
+    }
+
+    fn compute_lex_ranks(&self) -> Vec<u32> {
+        let n = self.path_nodes.len();
+        let mut roots = Vec::new();
+        let mut children: Vec<Vec<(u32, usize)>> = vec![Vec::new(); n];
+        for (node, &(parent, frame_id)) in self.path_nodes.iter().enumerate() {
+            match parent {
+                Some(p) => children[p].push((frame_id, node)),
+                None => roots.push((frame_id, node)),
+            }
+        }
+        let cmp = |left: &(u32, usize), right: &(u32, usize)| {
+            self.frame_names[left.0 as usize].cmp(&self.frame_names[right.0 as usize])
+        };
+        roots.sort_by(cmp);
+        for list in &mut children {
+            list.sort_by(cmp);
+        }
+        let mut ranks = vec![0_u32; n];
+        let mut stack: Vec<usize> = roots.into_iter().rev().map(|(_, node)| node).collect();
+        let mut next_rank = 0_u32;
+        while let Some(node) = stack.pop() {
+            ranks[node] = next_rank;
+            next_rank = next_rank.saturating_add(1);
+            for &(_, child) in children[node].iter().rev() {
+                stack.push(child);
+            }
+        }
+        ranks
     }
 
     fn frame_matches(&self, frame: &str) -> bool {
@@ -628,6 +707,8 @@ impl CallersAccumulator {
         };
 
         let mut stack_matched = false;
+        let mut built_len = 0_usize;
+        let mut current_node: Option<usize> = None;
         for index in range {
             let frame = frames[index].as_ref();
             if !self.frame_matches(frame) {
@@ -651,15 +732,15 @@ impl CallersAccumulator {
                     .checked_add(weight)
                     .ok_or_else(|| invalid_data("direct caller weight overflow"))?;
             }
-            let mut path = String::new();
-            for (pos, segment) in frames[..=index].iter().enumerate() {
-                if pos > 0 {
-                    path.push(';');
-                }
-                path.push_str(segment.as_ref());
+            while built_len <= index {
+                let frame_id = self.intern_frame(frames[built_len].as_ref());
+                current_node = Some(self.intern_path_child(current_node, frame_id));
+                built_len += 1;
             }
-            if self.seen_paths.insert(path.clone()) {
-                let entry = self.call_paths.entry(path).or_insert(0);
+            if let Some(node_id) = current_node
+                && self.seen_paths.insert(node_id)
+            {
+                let entry = self.call_paths.entry(node_id).or_insert(0);
                 *entry = entry
                     .checked_add(weight)
                     .ok_or_else(|| invalid_data("call path weight overflow"))?;
@@ -715,6 +796,33 @@ impl CallersAccumulator {
         let symbols_truncated = matched_symbols.len() > capped_limit;
         matched_symbols.truncate(capped_limit);
 
+        let lex_ranks = self.compute_lex_ranks();
+        let mut eligible_paths = self
+            .call_paths
+            .iter()
+            .filter(|(_, samples)| **samples > 0)
+            .filter(|(_, samples)| pct_total(**samples) >= min_percent)
+            .map(|(&node_id, &samples)| (node_id, samples))
+            .collect::<Vec<_>>();
+        eligible_paths.sort_by(|left, right| {
+            right
+                .1
+                .cmp(&left.1)
+                .then_with(|| lex_ranks[left.0].cmp(&lex_ranks[right.0]))
+        });
+        let total_call_paths = eligible_paths.len();
+        let paths_truncated = total_call_paths > capped_limit;
+        eligible_paths.truncate(capped_limit);
+        let call_paths = eligible_paths
+            .into_iter()
+            .map(|(node_id, samples)| CallPathEntry {
+                path: self.materialize_path(node_id),
+                samples,
+                percent: pct_total(samples),
+                percent_of_matched: pct_matched(samples),
+            })
+            .collect::<Vec<_>>();
+
         let mut direct_callers = self
             .direct_callers
             .into_iter()
@@ -736,28 +844,6 @@ impl CallersAccumulator {
         let total_direct_callers = direct_callers.len();
         let callers_truncated = total_direct_callers > capped_limit;
         direct_callers.truncate(capped_limit);
-
-        let mut call_paths = self
-            .call_paths
-            .into_iter()
-            .filter(|(_, samples)| *samples > 0)
-            .map(|(path, samples)| CallPathEntry {
-                path,
-                samples,
-                percent: pct_total(samples),
-                percent_of_matched: pct_matched(samples),
-            })
-            .filter(|entry| entry.percent >= min_percent)
-            .collect::<Vec<_>>();
-        call_paths.sort_by(|left, right| {
-            right
-                .samples
-                .cmp(&left.samples)
-                .then_with(|| left.path.cmp(&right.path))
-        });
-        let total_call_paths = call_paths.len();
-        let paths_truncated = total_call_paths > capped_limit;
-        call_paths.truncate(capped_limit);
 
         Ok(CallersAnalysis {
             schema_version: PROFILE_REPORT_SCHEMA_VERSION,

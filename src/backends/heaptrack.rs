@@ -296,8 +296,10 @@ fn record_launch(
             "Native allocation capture unavailable: heaptrack produced no nonempty recording before cancellation.",
         );
     }
-    let mut summary =
-        summarize_heaptrack(&cookies.text(&String::from_utf8_lossy(&print_output.stdout)));
+    // Parse numeric metrics from raw heaptrack_print output before cookie value
+    // replacement so a cookie equal to a common word (e.g. "allocation") cannot
+    // break metric parsing; persisted logs and errors stay redacted.
+    let mut summary = summarize_heaptrack(&String::from_utf8_lossy(&print_output.stdout));
     if summary.total_allocations.is_none() {
         return fail(
             "Native allocation capture unavailable: heaptrack_print did not report an allocation count.",

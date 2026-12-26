@@ -304,11 +304,9 @@ fn unwrap_env_command<'a>(
             break;
         }
         let mut idx = 1_usize;
-        let mut end_of_options = false;
         while let Some(tok) = rest.get(idx) {
             if tok == "--" {
                 idx += 1;
-                end_of_options = true;
                 break;
             }
             if tok == "-i" || tok == "--ignore-environment" {
@@ -342,19 +340,17 @@ fn unwrap_env_command<'a>(
                 break;
             }
         }
-        if !end_of_options {
-            while let Some(tok) = rest.get(idx) {
-                let Some((name, value)) = tok.split_once('=') else {
-                    break;
-                };
-                if !is_valid_env_name(name) {
-                    break;
-                }
-                if is_beam_env_var(name) {
-                    env_map.insert(name.to_owned(), value.to_owned());
-                }
-                idx += 1;
+        while let Some(tok) = rest.get(idx) {
+            let Some((name, value)) = tok.split_once('=') else {
+                break;
+            };
+            if !is_valid_env_name(name) {
+                break;
             }
+            if is_beam_env_var(name) {
+                env_map.insert(name.to_owned(), value.to_owned());
+            }
+            idx += 1;
         }
         rest = &rest[idx..];
     }
@@ -1584,6 +1580,17 @@ mod tests {
         let (argv, env) = unwrap_env_command(&after_ddash, &[]);
         assert_eq!(argv, &["erl", "+JPperf", "true"]);
         assert_eq!(env, Vec::new());
+
+        let assign_after_ddash: Vec<String> = ["env", "--", "ERL_FLAGS=+JPperf true", "erl"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (argv, env) = unwrap_env_command(&assign_after_ddash, &[]);
+        assert_eq!(argv, &["erl"]);
+        assert_eq!(
+            env,
+            vec![("ERL_FLAGS".to_owned(), "+JPperf true".to_owned())]
+        );
 
         let unknown_opt: Vec<String> = ["env", "-S", "ERL_FLAGS=+JPperf true mix"]
             .into_iter()

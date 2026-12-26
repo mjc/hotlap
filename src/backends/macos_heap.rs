@@ -152,6 +152,18 @@ fn record_and_capture(
         .env("DYLD_INSERT_LIBRARIES", dyld_insert)
         .interactive();
     let launcher = crate::beam::detect::classify_launch_hint(&request.command);
+    let strict_beam_launcher = matches!(
+        launcher,
+        Some(
+            crate::beam::detect::BeamLaunchHint::Erl
+                | crate::beam::detect::BeamLaunchHint::Elixir
+                | crate::beam::detect::BeamLaunchHint::Iex
+                | crate::beam::detect::BeamLaunchHint::Escript
+                | crate::beam::detect::BeamLaunchHint::MixTest
+                | crate::beam::detect::BeamLaunchHint::MixPhxServer
+                | crate::beam::detect::BeamLaunchHint::MixOther
+        )
+    );
     let workload = if request.json || cookies.sensitive() {
         workload.capture_output()
     } else {
@@ -165,7 +177,7 @@ fn record_and_capture(
         if capture_result.is_some() {
             return Ok(());
         }
-        if launcher.is_some() && !stopped_beam_emulator(pid) {
+        if strict_beam_launcher && !stopped_beam_emulator(pid) {
             skipped_launcher_stop = true;
             return Ok(());
         }
