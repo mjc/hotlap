@@ -194,7 +194,7 @@ where
             target_pid,
             &layout,
         )?;
-        std::fs::write(layout.tool_errors_log(), "")?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), "")?;
 
         let mut manifest = RunManifest {
             name: request.name.clone(),
@@ -321,7 +321,7 @@ fn export_switch_samples(
             switch_output.status_code,
             String::from_utf8_lossy(&switch_output.stderr)
         );
-        std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"))?;
         return Err(error.into());
     }
     Ok(Some(path))
@@ -335,12 +335,17 @@ fn record_and_export(
     export: &CommandSpec,
 ) -> BackendResult<crate::process::CommandOutput> {
     let record_output = runner.run(record_command)?;
-    std::fs::write(layout.stdout_log(), &record_output.stdout)?;
-    std::fs::write(layout.stderr_log(), &record_output.stderr)?;
+    crate::beam::detect::write_log(layout.stdout_log(), &record_output.stdout)?;
+    crate::beam::detect::write_log(layout.stderr_log(), &record_output.stderr)?;
     std::fs::write(
         layout.command_txt(),
         request.pid.map_or_else(
-            || format!("{}\n", request.command.join(" ")),
+            || {
+                format!(
+                    "{}\n",
+                    crate::beam::detect::safe_command_line(&request.command)
+                )
+            },
             |pid| format!("pid:{pid}\n"),
         ),
     )?;
@@ -352,12 +357,12 @@ fn record_and_export(
             export_output.status_code,
             String::from_utf8_lossy(&export_output.stderr)
         );
-        std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"))?;
         return Err(error.into());
     }
 
     if record_output.status_code != Some(0) && !record_output.stderr.is_empty() {
-        std::fs::write(layout.tool_errors_log(), &record_output.stderr)?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), &record_output.stderr)?;
     }
     Ok(record_output)
 }

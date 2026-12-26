@@ -17,7 +17,10 @@ impl ProfilerBackend for FakeBackend {
 
         write_file(layout.stdout_log(), "")?;
         write_file(layout.stderr_log(), "")?;
-        write_file(layout.command_txt(), request.command.join(" "))?;
+        write_file(
+            layout.command_txt(),
+            crate::beam::detect::safe_command_line(&request.command),
+        )?;
         write_file(layout.summary_txt(), "fake profile complete\n")?;
         write_file(layout.summary_json(), "{}\n")?;
         write_file(layout.tool_errors_log(), "")?;

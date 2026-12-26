@@ -95,6 +95,7 @@ struct RecordedHeapRun {
     _stack_log_dir: tempfile::TempDir,
 }
 
+#[allow(clippy::too_many_lines)]
 fn record_and_capture(
     runner: &impl CommandRunner,
     request: &ProfileRequest,
@@ -142,10 +143,13 @@ fn record_and_capture(
     let cancellation_signal = runner.cancellation_signal();
     std::fs::write(
         layout.command_txt(),
-        format!("{}\n", request.command.join(" ")),
+        format!(
+            "{}\n",
+            crate::beam::detect::safe_command_line(&request.command)
+        ),
     )?;
-    std::fs::write(layout.stdout_log(), &workload_output.stdout)?;
-    std::fs::write(layout.stderr_log(), &workload_output.stderr)?;
+    crate::beam::detect::write_log(layout.stdout_log(), &workload_output.stdout)?;
+    crate::beam::detect::write_log(layout.stderr_log(), &workload_output.stderr)?;
 
     let capture_output = match capture_result {
         Some(Ok(capture)) => capture,
@@ -162,7 +166,7 @@ fn record_and_capture(
                     workload_output.status_code,
                 )
             };
-            std::fs::write(layout.tool_errors_log(), format!("{detail}\n"))?;
+            crate::beam::detect::write_log(layout.tool_errors_log(), format!("{detail}\n"))?;
             return Err(detail.into());
         }
         None => {
@@ -176,7 +180,7 @@ fn record_and_capture(
                     " Detected a BEAM launcher command; wrapper exec into beam.smp can drop DYLD_INSERT_LIBRARIES/libLeaksAtExit hooks. Target beam.smp directly or collect ERTS memory categories via hotlap_beam.",
                 );
             }
-            std::fs::write(layout.tool_errors_log(), format!("{detail}\n"))?;
+            crate::beam::detect::write_log(layout.tool_errors_log(), format!("{detail}\n"))?;
             return Err(detail.into());
         }
     };
@@ -187,13 +191,13 @@ fn record_and_capture(
             workload_output.status_code,
             String::from_utf8_lossy(&capture_output.stderr).trim()
         );
-        std::fs::write(layout.tool_errors_log(), format!("{detail}\n"))?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), format!("{detail}\n"))?;
         return Err(detail.into());
     }
     if let Err(error) = ensure_uncompacted_stderr(&String::from_utf8_lossy(&workload_output.stderr))
         .and_then(|()| ensure_uncompacted_stderr(&String::from_utf8_lossy(&capture_output.stderr)))
     {
-        std::fs::write(layout.tool_errors_log(), error.to_string())?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), error.to_string())?;
         return Err(error);
     }
     Ok(RecordedHeapRun {
@@ -292,7 +296,7 @@ fn summarize_graph(
     if history.status_code != Some(0) {
         let mut diagnostics = capture_stderr.to_vec();
         diagnostics.extend_from_slice(&history.stderr);
-        std::fs::write(layout.tool_errors_log(), diagnostics)?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), diagnostics)?;
         return Err(format!(
             "malloc_history failed (status {:?}): {}",
             history.status_code,
@@ -311,7 +315,7 @@ fn summarize_graph(
     let mut diagnostics = capture_stderr.to_vec();
     diagnostics.extend_from_slice(&history.stderr);
     diagnostics.extend_from_slice(&report.stderr);
-    std::fs::write(layout.tool_errors_log(), diagnostics)?;
+    crate::beam::detect::write_log(layout.tool_errors_log(), diagnostics)?;
     // leaks returns 1 for a successful scan with leaks, 0 for a clean scan.
     let leaked = leaked_bytes(&String::from_utf8_lossy(&report.stdout), report.status_code)?;
     summary.leaked_bytes = Some(leaked);

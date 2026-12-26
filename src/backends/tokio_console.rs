@@ -324,7 +324,10 @@ impl TokioConsoleBackend {
 
         layout.prepare()?;
         let command_line = if launching {
-            format!("{}\n", request.command.join(" "))
+            format!(
+                "{}\n",
+                crate::beam::detect::safe_command_line(&request.command)
+            )
         } else {
             format!("endpoint:{}\n", endpoint.uri())
         };
@@ -917,14 +920,14 @@ fn write_capture_result(
     let mut summary = aggregator.finish(capture_window_ms);
     let zero_updates = summary.updates_received == 0;
     let tool_error = record_outcome_diagnostics(&mut summary, outcome, zero_updates);
-    std::fs::write(layout.stdout_log(), stdout)?;
-    std::fs::write(layout.stderr_log(), stderr)?;
+    crate::beam::detect::write_log(layout.stdout_log(), stdout)?;
+    crate::beam::detect::write_log(layout.stderr_log(), stderr)?;
     std::fs::write(layout.summary_txt(), summary.text())?;
     std::fs::write(
         layout.summary_json(),
         format!("{}\n", serde_json::to_string_pretty(&summary)?),
     )?;
-    std::fs::write(layout.tool_errors_log(), tool_error.unwrap_or_default())?;
+    crate::beam::detect::write_log(layout.tool_errors_log(), tool_error.unwrap_or_default())?;
 
     let (completion, manifest_exit_status) =
         build_capture_completion(launching, outcome, zero_updates, child_exit_status);
@@ -1574,9 +1577,9 @@ fn write_failure_logs(
     stderr: &[u8],
     message: &str,
 ) -> BackendResult<()> {
-    std::fs::write(layout.stdout_log(), stdout)?;
-    std::fs::write(layout.stderr_log(), stderr)?;
-    std::fs::write(layout.tool_errors_log(), format!("{message}\n"))?;
+    crate::beam::detect::write_log(layout.stdout_log(), stdout)?;
+    crate::beam::detect::write_log(layout.stderr_log(), stderr)?;
+    crate::beam::detect::write_log(layout.tool_errors_log(), format!("{message}\n"))?;
     Ok(())
 }
 

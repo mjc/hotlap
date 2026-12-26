@@ -100,7 +100,7 @@ fn render_json_error(
         "{}\n",
         serde_json::json!({
             "status": "failed",
-            "error": message,
+            "error": beam::detect::redact_diagnostic(message),
             "reason": reason.as_str(),
             "stage": stage.as_str(),
             "exit_code": exit_code,

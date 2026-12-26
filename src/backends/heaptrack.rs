@@ -65,11 +65,14 @@ where
         // Snapshot cancellation at recorder return; this only permits artifact
         // finalization and does not classify the workload's exit status.
         let recorder_cancellation_signal = self.runner.cancellation_signal();
-        std::fs::write(layout.stdout_log(), &output.stdout)?;
-        std::fs::write(layout.stderr_log(), &output.stderr)?;
+        crate::beam::detect::write_log(layout.stdout_log(), &output.stdout)?;
+        crate::beam::detect::write_log(layout.stderr_log(), &output.stderr)?;
         std::fs::write(
             layout.command_txt(),
-            format!("{}\n", request.command.join(" ")),
+            format!(
+                "{}\n",
+                crate::beam::detect::safe_command_line(&request.command)
+            ),
         )?;
 
         let matching_parent_cancellation =
@@ -88,7 +91,7 @@ where
                 output.status_code,
                 String::from_utf8_lossy(&output.stderr)
             );
-            std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
+            crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"))?;
             return Err(error.into());
         }
 
@@ -101,7 +104,7 @@ where
                 print_output.status_code,
                 String::from_utf8_lossy(&print_output.stderr)
             );
-            std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
+            crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"))?;
             return Err(error.into());
         }
 
@@ -168,7 +171,7 @@ fn write_tool_errors(
     recorder_failed: bool,
 ) -> std::io::Result<()> {
     if recorder_failed {
-        std::fs::write(
+        crate::beam::detect::write_log(
             layout.tool_errors_log(),
             format!(
                 "heaptrack exited with {status_code:?}: {}\n",
@@ -176,9 +179,9 @@ fn write_tool_errors(
             ),
         )
     } else if !stderr.is_empty() {
-        std::fs::write(layout.tool_errors_log(), stderr)
+        crate::beam::detect::write_log(layout.tool_errors_log(), stderr)
     } else {
-        std::fs::write(layout.tool_errors_log(), "")
+        crate::beam::detect::write_log(layout.tool_errors_log(), "")
     }
 }
 
