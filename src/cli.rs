@@ -91,6 +91,17 @@ pub enum ParseCommand {
         #[command(subcommand)]
         command: ParseHstlCommand,
     },
+    /// Parse `hotlap_beam` JSONL runtime sidecars into unified Hot Lap artifacts.
+    Beam {
+        #[command(subcommand)]
+        command: ParseBeamCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ParseBeamCommand {
+    /// Summarize BEAM processes, scheduler classes, ERTS memory, ETS, and GC deltas.
+    Summary(ParseBeamSummaryArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -331,6 +342,9 @@ impl CliCommand {
                     } => args.json,
                     ParseCommand::Hstl {
                         command: ParseHstlCommand::Summary(args),
+                    } => args.json,
+                    ParseCommand::Beam {
+                        command: ParseBeamCommand::Summary(args),
                     } => args.json,
                     ParseCommand::Flamegraph { command } => match command {
                         ParseFlamegraphCommand::Top(args) => args.json,
@@ -696,6 +710,22 @@ pub struct ParseHstlSummaryArgs {
     /// defaults to 1ms, 5ms, and 10ms).
     #[arg(long = "threshold-ns", value_delimiter = ',')]
     pub thresholds_ns: Vec<u64>,
+
+    pub input: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ParseBeamSummaryArgs {
+    #[arg(long)]
+    pub json: bool,
+
+    /// Optional output directory for unified stacks, multi-lane SVG, summaries, and capture.json.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Application module prefix used for origin classification (repeatable).
+    #[arg(long = "app-prefix")]
+    pub app_prefixes: Vec<String>,
 
     pub input: PathBuf,
 }

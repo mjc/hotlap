@@ -28,8 +28,8 @@ use backends::{ProfileRequest, ProfilerBackend};
 use clap::Parser;
 use cli::{
     AnalyzeFlamegraphArgs, AnalyzePerfdataArgs, Cli, CliCommand, FlamegraphAnalysisMode,
-    FlamegraphReportArgs, FlamegraphReportCommand, ParseCommand, ParseFlamegraphCommand,
-    ParseHstlCommand, ParsePerfCommand, PlumbingCommand,
+    FlamegraphReportArgs, FlamegraphReportCommand, ParseBeamCommand, ParseCommand,
+    ParseFlamegraphCommand, ParseHstlCommand, ParsePerfCommand, PlumbingCommand,
 };
 use flamegraph::analysis::{
     FlamegraphCategory, FlamegraphDelta, FlamegraphEntry, diff_flamegraphs, parse_category_rules,
@@ -1628,6 +1628,38 @@ fn run_parse_command(command: ParseCommand) -> backends::BackendResult<CliOutput
         ParseCommand::Perf { command } => run_parse_perf_command(command),
         ParseCommand::Flamegraph { command } => run_parse_flamegraph_command(command),
         ParseCommand::Hstl { command } => run_parse_hstl_command(command),
+        ParseCommand::Beam { command } => run_parse_beam_command(command),
+    }
+}
+
+fn run_parse_beam_command(command: ParseBeamCommand) -> backends::BackendResult<CliOutput> {
+    match command {
+        ParseBeamCommand::Summary(args) => {
+            let prefixes: Vec<&str> = args.app_prefixes.iter().map(String::as_str).collect();
+            let report = beam::report::analyze_beam_sidecar_path(
+                &args.input,
+                &prefixes,
+                beam::capture::SidecarLimits::default(),
+            )?;
+            if let Some(out_dir) = &args.out {
+                let started_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis());
+                let capture_id = format!("cap-beam-{started_ms}");
+                let _ =
+                    beam::report::write_beam_artifacts(&report, out_dir, &capture_id, started_ms)?;
+            }
+            let stdout = if args.json {
+                format!("{}\n", serde_json::to_string_pretty(&report)?)
+            } else {
+                report.text()
+            };
+            Ok(CliOutput {
+                stdout,
+                stderr: String::new(),
+                exit_code: 0,
+            })
+        }
     }
 }
 
