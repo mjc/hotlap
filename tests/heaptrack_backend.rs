@@ -42,6 +42,15 @@ fn heaptrack_backend_writes_heap_summary_artifacts() {
         std::fs::read_to_string(result.layout.command_txt()).expect("command txt"),
         "target/release/app --serve\n"
     );
+    let persisted_logs = format!(
+        "{}{}{}",
+        std::fs::read_to_string(result.layout.stdout_log()).unwrap(),
+        std::fs::read_to_string(result.layout.stderr_log()).unwrap(),
+        std::fs::read_to_string(result.layout.tool_errors_log()).unwrap(),
+    );
+    assert!(persisted_logs.contains("[REDACTED]"));
+    assert!(!persisted_logs.contains("heaptrack-stdout-cookie"));
+    assert!(!persisted_logs.contains("heaptrack-stderr-cookie"));
     assert_eq!(
         std::fs::read_to_string(result.layout.summary_txt()).expect("summary txt"),
         "total allocations: 42\npeak heap memory consumption: 1024 bytes\n"
@@ -377,8 +386,8 @@ impl CommandRunner for RecordingHeaptrackRunner {
                 std::fs::write(output_prefix, b"raw heaptrack bytes")?;
                 Ok(CommandOutput {
                     status_code: Some(0),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
+                    stdout: b"RELEASE_COOKIE=heaptrack-stdout-cookie\n".to_vec(),
+                    stderr: b"-setcookie heaptrack-stderr-cookie\n".to_vec(),
                 })
             }
             "heaptrack_print" => Ok(CommandOutput {

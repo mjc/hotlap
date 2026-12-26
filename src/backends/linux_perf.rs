@@ -186,15 +186,15 @@ where
         }) {
             Ok(output) => output,
             Err(error) => {
-                std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
+                crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"))?;
                 return Err(error);
             }
         };
 
-        std::fs::write(layout.stdout_log(), &output.stdout)?;
+        crate::beam::detect::write_log(layout.stdout_log(), &output.stdout)?;
         let mut stderr = output.stderr;
         stderr.extend(flamegraph_output.stderr);
-        std::fs::write(layout.stderr_log(), &stderr)?;
+        crate::beam::detect::write_log(layout.stderr_log(), &stderr)?;
         std::fs::write(layout.command_txt(), command_text(request, &target))?;
         write_profile_summary(&layout, &profile_summary, &folded_summary)?;
         write_tool_errors(&layout, output.status_code, &stderr, recorder_failed)?;
@@ -208,6 +208,14 @@ where
             tool_versions,
             recorder_failed,
         )?;
+        if !profile_summary.beam_pids.is_empty() {
+            manifest.diagnostics.push(format!(
+                "BEAM image mapped in perf for PIDs {:?}. Native CPU sample weights retained.",
+                profile_summary.beam_pids
+            ));
+            let gate = crate::beam::jit::evaluate_jpperf_gate(&request.command, &[]);
+            manifest.diagnostics.extend(gate.warnings);
+        }
         let completion = super::ProfileCompletion::from_recorder(
             output.status_code,
             self.runner.cancellation_signal(),
@@ -312,8 +320,8 @@ fn fold_with_logs<R: CommandRunner>(
     ) {
         Ok(result) => Ok(result),
         Err(error) => {
-            std::fs::write(layout.stdout_log(), &output.stdout)?;
-            std::fs::write(layout.stderr_log(), &output.stderr)?;
+            crate::beam::detect::write_log(layout.stdout_log(), &output.stdout)?;
+            crate::beam::detect::write_log(layout.stderr_log(), &output.stderr)?;
             let message = if recorder_failed {
                 format!(
                     "perf record exited with {:?}: {}; failed to fold perf.data: {error}\n",
@@ -323,7 +331,7 @@ fn fold_with_logs<R: CommandRunner>(
             } else {
                 format!("{error}\n")
             };
-            std::fs::write(layout.tool_errors_log(), message)?;
+            crate::beam::detect::write_log(layout.tool_errors_log(), message)?;
             Err(error)
         }
     }
@@ -336,7 +344,7 @@ fn write_tool_errors(
     recorder_failed: bool,
 ) -> std::io::Result<()> {
     if recorder_failed {
-        std::fs::write(
+        crate::beam::detect::write_log(
             layout.tool_errors_log(),
             format!(
                 "perf record exited with {status_code:?}: {}\n",
@@ -344,9 +352,9 @@ fn write_tool_errors(
             ),
         )
     } else if !stderr.is_empty() {
-        std::fs::write(layout.tool_errors_log(), stderr)
+        crate::beam::detect::write_log(layout.tool_errors_log(), stderr)
     } else {
-        std::fs::write(layout.tool_errors_log(), "")
+        crate::beam::detect::write_log(layout.tool_errors_log(), "")
     }
 }
 
@@ -368,14 +376,14 @@ fn record_perf_failure(
     output: &CommandOutput,
     layout: &ArtifactLayout,
 ) -> Box<dyn std::error::Error + Send + Sync> {
-    let _ = std::fs::write(layout.stdout_log(), &output.stdout);
-    let _ = std::fs::write(layout.stderr_log(), &output.stderr);
+    let _ = crate::beam::detect::write_log(layout.stdout_log(), &output.stdout);
+    let _ = crate::beam::detect::write_log(layout.stderr_log(), &output.stderr);
     let error = format!(
         "perf record exited with {:?}: {}",
         output.status_code,
         String::from_utf8_lossy(&output.stderr)
     );
-    let _ = std::fs::write(layout.tool_errors_log(), format!("{error}\n"));
+    let _ = crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"));
     error.into()
 }
 
@@ -494,7 +502,10 @@ fn command_text(request: &ProfileRequest, target: &PerfRecordTarget) -> String {
                 .join(",")
         )
     } else if request.tids.is_empty() {
-        format!("{}\n", request.command.join(" "))
+        format!(
+            "{}\n",
+            crate::beam::detect::safe_command_line(&request.command)
+        )
     } else {
         format!(
             "tids:{}\n",

@@ -100,7 +100,7 @@ fn render_json_error(
         "{}\n",
         serde_json::json!({
             "status": "failed",
-            "error": message,
+            "error": beam::detect::redact_diagnostic(message),
             "reason": reason.as_str(),
             "stage": stage.as_str(),
             "exit_code": exit_code,
@@ -568,7 +568,18 @@ where
         async_backend: invocation.async_backend,
         tokio_console_addr: invocation.tokio_console_addr,
     };
-    let result = match request.kind {
+    let attach = request
+        .pid
+        .or(request.threads_of_pid)
+        .and_then(beam::detect::AttachIdentity::observe);
+    if let Some(path) = &invocation.beam_sidecar {
+        beam::sidecar_join::preflight_destination(
+            path,
+            request.kind,
+            !request.command.is_empty() || attach.is_some(),
+        )?;
+    }
+    let mut result = match request.kind {
         cli::ProfileKind::Cpu if platform == "linux" => {
             LinuxPerfBackend::with_renderer(runner, flamegraph_renderer).profile(&request)?
         }
@@ -604,11 +615,24 @@ where
             .into());
         }
     };
+    record_runtime_scope(
+        &mut result,
+        &request,
+        attach.as_ref(),
+        invocation.beam_sidecar.as_deref(),
+    )?;
+    render_profile_result(&request, &result)
+}
+
+fn render_profile_result(
+    request: &ProfileRequest,
+    result: &backends::ProfileResult,
+) -> backends::BackendResult<CliOutput> {
     let exit_code = result.completion.exit_code()?;
     let stderr = if request.json {
         String::new()
     } else {
-        completion_summary(&request, &result, exit_code)
+        completion_summary(request, result, exit_code)
     };
     Ok(CliOutput {
         stdout: if request.json {
@@ -619,6 +643,60 @@ where
         stderr,
         exit_code,
     })
+}
+
+fn record_runtime_scope(
+    result: &mut backends::ProfileResult,
+    request: &ProfileRequest,
+    before: Option<&beam::detect::AttachIdentity>,
+    sidecar: Option<&std::path::Path>,
+) -> backends::BackendResult<()> {
+    if let Some(path) = sidecar {
+        let verified = before.and_then(|identity| {
+            let pid = request.pid.or(request.threads_of_pid)?;
+            (beam::detect::AttachIdentity::observe(pid).as_ref() == Some(identity)).then_some(pid)
+        });
+        let note = beam::sidecar_join::join_after_recording(path, result, verified)
+            .unwrap_or_else(|error| format!("BEAM sidecar evidence unavailable. {error}"));
+        return save_runtime_note(result, note);
+    }
+    let note = if let Some(before) = before {
+        let after = request
+            .pid
+            .or(request.threads_of_pid)
+            .and_then(beam::detect::AttachIdentity::observe);
+        before.evidence(after.as_ref())
+    } else if beam::detect::classify_launch_hint(&request.command).is_some() {
+        let scope = match request.kind {
+            cli::ProfileKind::Memory => {
+                "Native heap measurements exclude VM allocator and GC breakdowns."
+            }
+            cli::ProfileKind::Cpu => "Native CPU weights do not measure BEAM reductions.",
+            cli::ProfileKind::Offcpu | cli::ProfileKind::Async => {
+                "OS thread waits do not establish logical process queue delay."
+            }
+            cli::ProfileKind::Latency => {
+                "Syscall latency does not establish request or mailbox latency."
+            }
+        };
+        format!(
+            "BEAM launcher detected. {scope} Use a consenting local exporter for logical process evidence."
+        )
+    } else {
+        return Ok(());
+    };
+    save_runtime_note(result, note)
+}
+
+fn save_runtime_note(
+    result: &mut backends::ProfileResult,
+    note: String,
+) -> backends::BackendResult<()> {
+    result.manifest.diagnostics.push(note.clone());
+    let mut capture = capture::CaptureRecord::read_from_path(&result.layout.capture_json())?;
+    capture.diagnostics.push(note);
+    capture.publish_manifest_and_capture(&result.layout, &mut result.manifest)?;
+    Ok(())
 }
 
 fn completion_summary(
@@ -635,7 +713,7 @@ fn completion_summary(
     .into_iter()
     .find(|(_, path)| path.is_file())
     .map(|(id, _)| id.to_owned());
-    output::CompletionSummary {
+    let mut summary = output::CompletionSummary {
         kind: backends::capabilities::profile_kind_name(request.kind).to_owned(),
         backend: backend_label(result.manifest.actual_backend).to_owned(),
         artifact_dir: layout.root().to_path_buf(),
@@ -647,7 +725,17 @@ fn completion_summary(
         flamegraph_available: layout.stacks_folded().is_file() || layout.flamegraph_svg().is_file(),
         lane,
     }
-    .render()
+    .render();
+    for note in result
+        .manifest
+        .diagnostics
+        .iter()
+        .filter(|line| line.starts_with("BEAM "))
+    {
+        summary.push_str(note);
+        summary.push('\n');
+    }
+    summary
 }
 
 const fn backend_label(backend: manifest::BackendName) -> &'static str {
@@ -1633,7 +1721,9 @@ fn run_parse_command(command: ParseCommand) -> backends::BackendResult<CliOutput
 }
 
 fn run_parse_beam_command(command: ParseBeamCommand) -> backends::BackendResult<CliOutput> {
-    match command {
+    use crate::beam::diagnostics::{parse_lcnt_reader, parse_tprof_reader};
+
+    let (json, rendered) = match command {
         ParseBeamCommand::Summary(args) => {
             let prefixes: Vec<&str> = args.app_prefixes.iter().map(String::as_str).collect();
             let report = beam::report::analyze_beam_sidecar_path(
@@ -1654,13 +1744,38 @@ fn run_parse_beam_command(command: ParseBeamCommand) -> backends::BackendResult<
             } else {
                 report.text()
             };
-            Ok(CliOutput {
+            return Ok(CliOutput {
                 stdout,
                 stderr: String::new(),
                 exit_code: 0,
-            })
+            });
         }
-    }
+        ParseBeamCommand::Tprof(args) => {
+            let input = std::fs::File::open(&args.input)?;
+            let prefixes = args
+                .app_prefixes
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let report = parse_tprof_reader(input, args.mode, &prefixes)?;
+            (args.json, serde_json::to_value(report)?)
+        }
+        ParseBeamCommand::Lcnt(args) => {
+            let input = std::fs::File::open(&args.input)?;
+            let report = parse_lcnt_reader(input)?;
+            (args.json, serde_json::to_value(report)?)
+        }
+    };
+    let stdout = if json {
+        format!("{}\n", serde_json::to_string_pretty(&rendered)?)
+    } else {
+        format!("{rendered}\n")
+    };
+    Ok(CliOutput {
+        stdout,
+        stderr: String::new(),
+        exit_code: 0,
+    })
 }
 
 fn run_parse_hstl_command(command: ParseHstlCommand) -> backends::BackendResult<CliOutput> {

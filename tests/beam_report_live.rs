@@ -16,6 +16,8 @@ fn parses_beam_sidecar_and_writes_unified_multilane_artifacts() {
         "\n",
         r#"{"schema_version":1,"kind":"ets_snapshot","exec_incarnation":"beam-42-1","monotonic_ns":2000,"table":"sessions","size":128,"memory_words":2048}"#,
         "\n",
+        r#"{"schema_version":1,"kind":"scheduler_msacc","exec_incarnation":"beam-42-1","monotonic_ns":1000,"scheduler_class":"normal","scheduler_id":1,"busy":0,"wait":0,"aux":0,"gc":0,"nif":0}"#,
+        "\n",
         r#"{"schema_version":1,"kind":"scheduler_msacc","exec_incarnation":"beam-42-1","monotonic_ns":2000,"scheduler_class":"normal","scheduler_id":1,"busy":500,"wait":200,"aux":50,"gc":40,"nif":10}"#,
         "\n",
         r#"{"schema_version":1,"kind":"footer","monotonic_ns":2100,"samples_emitted":2,"dropped_procs":0}"#,
@@ -35,6 +37,7 @@ fn parses_beam_sidecar_and_writes_unified_multilane_artifacts() {
     assert_eq!(report.memory.gc_words_delta, 700);
     assert_eq!(report.ets_tables[0].table, "sessions");
     assert_eq!(report.schedulers.len(), 1);
+    assert_eq!(report.schedulers[0].busy_ticks, 500);
     assert!(
         report
             .stacks_folded
@@ -42,22 +45,144 @@ fn parses_beam_sidecar_and_writes_unified_multilane_artifacts() {
     );
     assert!(report.text().contains("reds+=4500"));
     assert!(report.text().contains("separate from native heap"));
+    assert!(report.busy_folded.contains("beam_process:<0.10.0> 4500"));
+    assert!(
+        report.scheduled_folded.is_empty(),
+        "mailbox is a gauge, not a sum"
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let layout = write_beam_artifacts(&report, dir.path(), "cap-test", 1_700_000_000_000).unwrap();
-    assert!(layout.stacks_folded().is_file());
-    assert!(layout.stacks_tasks_busy_folded().is_file());
-    assert!(layout.stacks_tasks_scheduled_folded().is_file());
+    assert!(!layout.stacks_folded().exists());
+    assert!(
+        std::fs::read_to_string(dir.path().join("stacks.beam.samples.folded"))
+            .unwrap()
+            .contains(" 2\n")
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("stacks.beam.reductions.folded"))
+            .unwrap()
+            .trim(),
+        "beam_process:<0.10.0> 4500"
+    );
     assert!(layout.summary_txt().is_file());
     assert!(layout.summary_json().is_file());
     assert!(layout.capture_json().is_file());
     let svg = std::fs::read_to_string(layout.flamegraph_svg()).unwrap();
     assert!(svg.contains("<svg"));
-    assert!(svg.contains("Reductions Delta"));
-    assert!(svg.contains("Mailbox Queue Gauge"));
+    assert!(svg.contains("BEAM Process Reductions"));
     assert!(svg.contains("MyApp.Orders.handle_call/3"));
 
     // capture.json must validate cleanly via CaptureRecord::read_from_path.
     let cap = hotlap::capture::CaptureRecord::read_from_path(&layout.capture_json()).unwrap();
-    assert_eq!(cap.series.len(), 2);
+    assert_eq!(cap.series.len(), 3);
+    for (lane, unit, weight) in [
+        ("beam_samples", "samples", 2),
+        ("beam_reductions", "reductions", 4500),
+    ] {
+        let replay = hotlap::analysis::analyze_input(layout.root(), Some(lane)).unwrap();
+        assert_eq!(replay.source.unit, unit);
+        assert_eq!(replay.total_samples, weight);
+    }
+    assert_eq!(cap.platform, "unknown");
+    assert_eq!(cap.exit_status, None);
+    assert_eq!(
+        cap.series[0]
+            .observations
+            .iter()
+            .map(|o| o.value)
+            .sum::<u64>(),
+        4500
+    );
+}
+
+#[test]
+fn reductions_fold_by_process_across_counter_reset_without_endpoint_mfa() {
+    let jsonl = concat!(
+        r#"{"schema_version":1,"kind":"header","exec_incarnation":"inc","node":"n@h","os_pid":1}"#,
+        "\n",
+        r#"{"schema_version":1,"kind":"process_sample","pid":"<0.1.0>","reductions":100,"current_function":"app:first/0","stack":["app:first/0"]}"#,
+        "\n",
+        r#"{"schema_version":1,"kind":"process_sample","pid":"<0.1.0>","reductions":112,"current_function":"app:second/0","stack":["app:second/0"]}"#,
+        "\n",
+        r#"{"schema_version":1,"kind":"process_sample","pid":"<0.1.0>","reductions":3,"current_function":"app:third/0","stack":["app:third/0"]}"#,
+        "\n",
+        r#"{"schema_version":1,"kind":"process_sample","pid":"<0.1.0>","reductions":8,"current_function":"app:fourth/0","stack":["app:fourth/0"]}"#,
+        "\n"
+    );
+    let report =
+        analyze_beam_sidecar_reader(jsonl.as_bytes(), &[], SidecarLimits::default()).unwrap();
+    assert_eq!(report.processes[0].reduction_delta, 17);
+    assert_eq!(report.processes[0].reduction_counter_resets, 1);
+    assert!(report.busy_folded.contains("beam_process:<0.1.0> 17"));
+    assert!(!report.busy_folded.contains("app:"));
+}
+
+#[test]
+fn negative_clock_and_missing_memory_do_not_invent_evidence() {
+    let rows = concat!(
+        r#"{"schema_version":1,"kind":"header","os_pid":7,"exec_incarnation":"vm","monotonic_ns":-100,"system_time_ns":1000000000}"#,
+        "\n",
+        r#"{"schema_version":1,"kind":"process_sample","pid":"<0.1.0>","exec_incarnation":"vm","monotonic_ns":-43,"reductions":1,"stack":["run:f/0"]}"#,
+        "\n",
+        r#"{"schema_version":1,"kind":"footer","os_pid":7,"exec_incarnation":"vm","monotonic_ns":-40,"system_time_ns":1000000060,"samples_emitted":1}"#,
+        "\n"
+    );
+    let report =
+        analyze_beam_sidecar_reader(rows.as_bytes(), &[], SidecarLimits::default()).unwrap();
+    let capture = report.to_capture_record("vm", 88);
+    capture.validate().unwrap();
+    assert_eq!(capture.started_at_unix_ms, 1000);
+    assert_eq!(capture.ended_at_unix_ms, Some(1000));
+    assert!(
+        capture
+            .series
+            .iter()
+            .all(|s| s.id != "beam_vm_memory_bytes")
+    );
+    let window = &capture.series[0].window;
+    assert_eq!(window.end_ns.unwrap() - window.start_ns.unwrap(), 60);
+    assert!(report.text().contains("memory unavailable"));
+    assert!(
+        analyze_beam_sidecar_reader(rows.repeat(2).as_bytes(), &[], SidecarLimits::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn reset_intervals_are_skipped_and_missing_categories_stay_unknown() {
+    let input = [(40,80),(46,84),(1,1),(4,10)].into_iter().map(|(count,words)|{
+        format!(r#"{{"schema_version":1,"kind":"memory_snapshot","total":88,"gc_count":{count},"gc_words":{words},"carrier_bytes":20,"block_bytes":50}}"#)
+    }).collect::<Vec<_>>().join("\n");
+    let report =
+        analyze_beam_sidecar_reader(input.as_bytes(), &[], SidecarLimits::default()).unwrap();
+    assert_eq!(report.memory.gc_count_delta, 9);
+    assert_eq!(report.memory.gc_words_delta, 13);
+    assert_eq!(report.memory.gc_intervals, 2);
+    assert_eq!(report.memory.gc_counter_resets, 1);
+    assert!(report.memory.latest_binary_bytes.is_none());
+    assert!(report.text().contains("Blocks exceed carrier capacity"));
+}
+
+#[test]
+fn folded_stacks_preserve_distinct_quoted_mfas_and_code_versions() {
+    let names = ["'a:b':c/1", "a:'b:c'/1", "a:c/1@v1", "a:c/1@v2"];
+    let mut input = String::new();
+    for name in names {
+        let row = serde_json::json!({
+            "schema_version": 1, "kind": "process_sample", "pid": "<0.1.0>",
+            "stack": [name],
+        });
+        input.push_str(&row.to_string());
+        input.push('\n');
+    }
+    let report =
+        analyze_beam_sidecar_reader(input.as_bytes(), &[], SidecarLimits::default()).unwrap();
+    for name in names {
+        assert!(
+            report.stacks_folded.contains(&format!(";{name} 1\n")),
+            "{}",
+            report.stacks_folded
+        );
+    }
 }

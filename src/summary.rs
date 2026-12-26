@@ -34,6 +34,9 @@ pub(crate) fn write_perf_loss_counters(
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct PerfProfileSummary {
+    /// PIDs with recorded BEAM image mappings. This alone cannot prove VM lifetime.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub beam_pids: Vec<u32>,
     pub total_samples: usize,
     pub weighted_samples: u64,
     /// Native unsigned wrapping sum of `PERF_RECORD_LOST` payloads.
@@ -60,6 +63,7 @@ pub fn summarize_perf_summary(
     limit: usize,
 ) -> Result<PerfProfileSummary, String> {
     Ok(PerfProfileSummary {
+        beam_pids: Vec::new(),
         total_samples: input.sample_stacks.len(),
         weighted_samples: input.sample_stacks.iter().fold(0_u64, |total, sample| {
             total.saturating_add(sample.period.unwrap_or(1))

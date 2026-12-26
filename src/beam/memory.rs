@@ -41,11 +41,11 @@ impl CarrierUtilization {
         allocated_bytes: u64,
         carriers_size_bytes: u64,
     ) -> Self {
-        let utilization = if carriers_size_bytes == 0 {
+        let utilization = if carriers_size_bytes == 0 || allocated_bytes > carriers_size_bytes {
             None
         } else {
             #[allow(clippy::cast_precision_loss)]
-            let u = allocated_bytes.min(carriers_size_bytes) as f64 / carriers_size_bytes as f64;
+            let u = allocated_bytes as f64 / carriers_size_bytes as f64;
             Some(u)
         };
         Self {

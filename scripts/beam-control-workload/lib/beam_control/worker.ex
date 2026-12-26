@@ -5,12 +5,14 @@ defmodule BeamControl.Worker do
     GenServer.start_link(__MODULE__, :ok, Keyword.put_new(opts, :name, __MODULE__))
   end
 
-  def run(overrides \\ %{}) do
-    GenServer.call(__MODULE__, {:run, overrides}, 30_000)
+  # Calls can include explicitly long benchmark phases. The VM call deadline
+  # must exceed the requested work instead of racing it at a fixed 30 seconds.
+  def run(overrides \\ %{}, timeout \\ :infinity) do
+    GenServer.call(__MODULE__, {:run, overrides}, timeout)
   end
 
-  def run_phase(phase, overrides \\ %{}) do
-    GenServer.call(__MODULE__, {:run_phase, phase, overrides}, 30_000)
+  def run_phase(phase, overrides \\ %{}, timeout \\ :infinity) do
+    GenServer.call(__MODULE__, {:run_phase, phase, overrides}, timeout)
   end
 
   @impl true

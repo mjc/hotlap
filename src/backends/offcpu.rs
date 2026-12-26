@@ -197,7 +197,10 @@ where
 
         std::fs::write(
             layout.command_txt(),
-            format!("{}\n", request.command.join(" ")),
+            format!(
+                "{}\n",
+                crate::beam::detect::safe_command_line(&request.command)
+            ),
         )?;
 
         let mut run = match method {
@@ -216,8 +219,8 @@ where
             );
         }
 
-        std::fs::write(layout.stdout_log(), &run.stdout)?;
-        std::fs::write(layout.stderr_log(), &run.stderr)?;
+        crate::beam::detect::write_log(layout.stdout_log(), &run.stdout)?;
+        crate::beam::detect::write_log(layout.stderr_log(), &run.stderr)?;
         std::fs::write(layout.summary_txt(), &run.summary_text)?;
         std::fs::write(
             layout.summary_json(),
@@ -233,7 +236,7 @@ where
                 })?;
             }
         }
-        std::fs::write(layout.tool_errors_log(), "")?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), "")?;
 
         let mut manifest = RunManifest {
             name: request.name.clone(),
@@ -402,8 +405,8 @@ where
         if !output.succeeded_or_interrupted() && cancellation_signal.is_none() {
             return offcpu_command_error("bpftrace", &output, layout);
         }
-        std::fs::write(layout.stdout_log(), &output.stdout)?;
-        std::fs::write(layout.stderr_log(), &output.stderr)?;
+        crate::beam::detect::write_log(layout.stdout_log(), &output.stdout)?;
+        crate::beam::detect::write_log(layout.stderr_log(), &output.stderr)?;
 
         // -o redirects bpftrace's Output stream, not the child's file descriptors.
         // Never collapse stdout: it belongs to the workload, even if it looks
@@ -675,9 +678,9 @@ fn offcpu_command_error<T>(
         output.status_code,
         String::from_utf8_lossy(&output.stderr)
     );
-    std::fs::write(layout.stdout_log(), &output.stdout)?;
-    std::fs::write(layout.stderr_log(), &output.stderr)?;
-    std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
+    crate::beam::detect::write_log(layout.stdout_log(), &output.stdout)?;
+    crate::beam::detect::write_log(layout.stderr_log(), &output.stderr)?;
+    crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"))?;
     Err(error.into())
 }
 

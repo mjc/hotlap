@@ -101,6 +101,7 @@ impl CargoHotlapCommand {
             offcpu_method: args.offcpu_method,
             async_backend: args.async_backend,
             tokio_console_addr: args.tokio_console_addr.clone(),
+            beam_sidecar: args.beam_sidecar.clone(),
             with_os_threads: args.with_os_threads,
             kind,
             out: args.out.clone(),
@@ -126,6 +127,7 @@ impl CargoHotlapCommand {
     ///
     /// Returns an error when target selection, cargo build output parsing, or
     /// executable resolution fails.
+    #[allow(clippy::too_many_lines)]
     pub fn into_profile_invocation<R>(self, runner: &R) -> BackendResult<ProfileInvocation>
     where
         R: CommandRunner,
@@ -217,6 +219,7 @@ impl CargoHotlapCommand {
             offcpu_method: args.offcpu_method,
             async_backend,
             tokio_console_addr: args.tokio_console_addr,
+            beam_sidecar: args.beam_sidecar,
             with_os_threads: args.with_os_threads,
             kind,
             out: args.out,
@@ -307,6 +310,9 @@ pub struct CargoRunArgs {
     /// Attach to an async profiling endpoint (`http://...` or `file://localhost/...`).
     #[arg(long = "async-endpoint", alias = "tokio-console-addr")]
     pub tokio_console_addr: Option<String>,
+    /// Read consented BEAM sidecar evidence from a private local path.
+    #[arg(long, value_name = "PATH")]
+    pub beam_sidecar: Option<std::path::PathBuf>,
     /// Capture OS worker-thread scheduling alongside async task profiling.
     #[arg(long)]
     pub with_os_threads: bool,

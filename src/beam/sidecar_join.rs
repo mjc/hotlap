@@ -1,0 +1,381 @@
+//! Policy and validation for explicitly consented local BEAM sidecars.
+
+use serde_json::Value;
+use std::path::Path;
+
+use crate::backends::{BackendResult, ProfileResult};
+use crate::cli::ProfileKind;
+use std::io::Read;
+
+/// Checks that a sidecar destination is local, fresh, and private before the
+/// native recorder starts the workload. The exporter is responsible for
+/// creating the file inside this already-private directory.
+///
+/// # Errors
+/// Returns an error when the request is not a supported fresh local launch,
+/// or when the parent directory is missing, shared, or owned by another user.
+pub fn preflight_destination(
+    path: &Path,
+    kind: ProfileKind,
+    has_command: bool,
+) -> BackendResult<()> {
+    if !matches!(
+        kind,
+        ProfileKind::Cpu
+            | ProfileKind::Async
+            | ProfileKind::Memory
+            | ProfileKind::Offcpu
+            | ProfileKind::Latency
+    ) {
+        return Err("BEAM sidecar evidence is unavailable for this profile kind".into());
+    }
+    if !has_command {
+        return Err(
+            "--beam-sidecar requires a launched workload or a verified live BEAM attach target"
+                .into(),
+        );
+    }
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err("--beam-sidecar must use a normalized local path without '..'".into());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let metadata = std::fs::metadata(parent)?;
+    if !metadata.is_dir() {
+        return Err(format!(
+            "BEAM sidecar parent is not a directory: {}",
+            parent.display()
+        )
+        .into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = rustix::process::geteuid().as_raw();
+        if metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+            return Err(
+                "--beam-sidecar parent directory must be owned by the current user with mode 0700"
+                    .into(),
+            );
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(format!(
+            "BEAM sidecar destination already exists and is not fresh: {}",
+            path.display()
+        )
+        .into()),
+    }
+}
+
+/// Read only the file explicitly requested by the user. Keep native evidence
+/// usable even when the exporter was absent or produced incomplete records.
+pub(crate) fn join_after_recording(
+    path: &Path,
+    result: &ProfileResult,
+    attach: Option<u32>,
+) -> BackendResult<String> {
+    let dir = result.layout.root().join("beam");
+    if dir.is_symlink()
+        || (dir.exists()
+            && !dir.join("capture.json").is_file()
+            && std::fs::read_dir(&dir)?.next().is_some())
+    {
+        return Err("BEAM output directory is already occupied".into());
+    }
+    if dir.join("capture.json").exists() {
+        let capture = crate::capture::CaptureRecord::read_from_path(&dir.join("capture.json"))?;
+        if capture.record_target != "beam_sidecar" {
+            return Err("unrelated capture in BEAM output directory".into());
+        }
+        crate::artifacts::ArtifactLayout::new(dir.clone()).prepare()?;
+    }
+    let status = match try_join(path, result, attach, &dir) {
+        Ok(note) => note,
+        Err(error) => format!("BEAM sidecar evidence unavailable. {error}"),
+    };
+    std::fs::create_dir_all(&dir)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join("join-status.txt"))
+        .and_then(|mut file| std::io::Write::write_all(&mut file, status.as_bytes()))?;
+    Ok(status)
+}
+
+fn try_join(
+    path: &Path,
+    result: &ProfileResult,
+    attach: Option<u32>,
+    dir: &Path,
+) -> BackendResult<String> {
+    if !path.is_file() {
+        return Err("the configured exporter did not create its file".into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.mode() & 0o077 != 0
+        {
+            return Err("export file is not private to the current user".into());
+        }
+    }
+    let report = crate::beam::report::analyze_beam_sidecar_reader(
+        file,
+        &[],
+        crate::beam::capture::SidecarLimits::default(),
+    )?;
+    if !report.has_header
+        || !report.has_footer
+        || report.truncated_tail_dropped
+        || report.identity_gaps > 0
+    {
+        return Err("incomplete BEAM boundaries, identity or timestamps".into());
+    }
+    let pid = report.node.os_pid.ok_or("missing BEAM PID")?;
+    if attach.is_some() || result.manifest.command.is_empty() {
+        if attach != Some(pid) {
+            return Err("BEAM attach lifetime could not be verified".into());
+        }
+    } else {
+        let pids = observed_native_pids(result)?;
+        if pids.len() != 1 || !pids.contains(&pid) {
+            return Err("native recording does not identify exactly this sidecar OS PID".into());
+        }
+    }
+    let start = result.manifest.started_at_unix_ms;
+    let end = result
+        .manifest
+        .ended_at_unix_ms
+        .ok_or("native recording has no end timestamp")?;
+    let begin = report.start_wall_ns.ok_or("missing BEAM start clock")? / 1_000_000;
+    let finish = report.end_wall_ns.ok_or("missing BEAM end clock")? / 1_000_000;
+    if u128::from(begin) < start || u128::from(finish) > end {
+        return Err("BEAM wall-clock window is outside the native recording".into());
+    }
+    crate::beam::report::write_beam_artifacts(&report, dir, &format!("{start}-beam"), start)?;
+    Ok(format!(
+        "BEAM sidecar joined to native PID {pid}.\n{}",
+        report.text()
+    ))
+}
+
+fn observed_native_pids(result: &ProfileResult) -> BackendResult<std::collections::BTreeSet<u32>> {
+    let root = result.layout.root();
+    let mut pids = std::collections::BTreeSet::new();
+    for name in ["xctrace-target.pid", "offcpu-target.pid"] {
+        let xctrace_pid = root.join(name);
+        if !xctrace_pid.is_file() {
+            continue;
+        }
+        pids.insert(
+            std::fs::read_to_string(xctrace_pid)?
+                .trim()
+                .parse::<u32>()?,
+        );
+    }
+    if result.manifest.actual_backend == crate::manifest::BackendName::MacosMallocHistory {
+        let mut prefix = Vec::new();
+        std::fs::File::open(result.layout.raw_profile("malloc_history"))?
+            .take(4096)
+            .read_to_end(&mut prefix)?;
+        let pid = heap_vm_pid(&String::from_utf8_lossy(&prefix))
+            .ok_or("allocation history does not identify a BEAM VM")?;
+        pids.insert(pid);
+    }
+    let summary_path = root.join("summary.json");
+    if summary_path.is_file() {
+        let value: Value = serde_json::from_slice(&std::fs::read(summary_path)?)?;
+        if let Some(values) = value
+            .get("profile")
+            .and_then(|v| v.get("beam_pids"))
+            .and_then(Value::as_array)
+        {
+            for pid in values {
+                pids.insert(u32::try_from(
+                    pid.as_u64()
+                        .ok_or("profile.beam_pids contains a non-number")?,
+                )?);
+            }
+        }
+    }
+    Ok(pids)
+}
+
+fn heap_vm_pid(header: &str) -> Option<u32> {
+    let process = header
+        .lines()
+        .take_while(|line| *line != "----")
+        .find_map(|line| line.strip_prefix("Process:"))?;
+    let (image, pid) = process.trim().strip_suffix(']')?.rsplit_once(" [")?;
+    if !super::detect::is_beam_image(image) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifacts::ArtifactLayout;
+    use crate::backends::{ProfileCompletion, ProfileResult, WorkloadOutcome};
+    use crate::cli::{PerfCallGraph, PerfEvent};
+    use crate::manifest::{BackendName, RequestedControls, RunManifest};
+    use crate::symbols::SymbolizerKind;
+
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn heap_identity_comes_from_target_header_only() {
+        assert_eq!(
+            heap_vm_pid("Process:         beam.smp [54009]\n----\n"),
+            Some(54009)
+        );
+        assert_eq!(
+            heap_vm_pid("Process: sh [90]\nParent Process: beam.smp [3]\n----\n"),
+            None
+        );
+        assert_eq!(heap_vm_pid("----\nProcess: beam.smp [123]\n"), None);
+    }
+
+    fn private_dir() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "hotlap-beam-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        path
+    }
+
+    fn result(root: PathBuf) -> ProfileResult {
+        ProfileResult {
+            layout: ArtifactLayout::new(root),
+            manifest: RunManifest {
+                name: None,
+                command: vec!["erl".into()],
+                cwd: PathBuf::from("/tmp"),
+                profile_kind: ProfileKind::Cpu,
+                requested_backend: BackendName::Fake,
+                actual_backend: BackendName::Fake,
+                fallback_reason: None,
+                platform: "linux".into(),
+                started_at_unix_ms: 1000,
+                ended_at_unix_ms: Some(2000),
+                exit_status: Some(7),
+                requested_controls: RequestedControls {
+                    frequency: 997,
+                    event: PerfEvent::Default,
+                    call_graph: PerfCallGraph::Dwarf,
+                    symbols: true,
+                    symbolizer: SymbolizerKind::RustAddr2line,
+                    duration_secs: 1,
+                },
+                measurement: None,
+                record_target: "command".into(),
+                duration_secs: Some(1),
+                tool_versions: Vec::new(),
+                artifacts: Vec::new(),
+                diagnostics: Vec::new(),
+            },
+            completion: ProfileCompletion {
+                recorder_status: Some(7),
+                workload: WorkloadOutcome::Completed(7),
+                cancellation_signal: None,
+            },
+        }
+    }
+
+    #[test]
+    fn accepts_fresh_private_launch_destination() {
+        let dir = private_dir();
+        let path = dir.join("export.jsonl");
+        assert!(preflight_destination(&path, ProfileKind::Cpu, true).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_attach_and_existing_destination() {
+        let dir = private_dir();
+        let path = dir.join("export.jsonl");
+        assert!(preflight_destination(&path, ProfileKind::Cpu, false).is_err());
+        std::fs::write(&path, b"").unwrap();
+        assert!(preflight_destination(&path, ProfileKind::Cpu, true).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn command_parser_carries_explicit_sidecar_policy() {
+        let parsed = crate::cli::Cli::parse_from([
+            "hotlap",
+            "cpu",
+            "--beam-sidecar",
+            "/tmp/private/beam.jsonl",
+            "--",
+            "erl",
+        ]);
+        let invocation = parsed.command.profile_invocation().unwrap();
+        assert_eq!(
+            invocation.beam_sidecar.as_deref(),
+            Some(Path::new("/tmp/private/beam.jsonl"))
+        );
+        assert_eq!(invocation.command, ["erl"]);
+    }
+
+    #[test]
+    fn join_rejects_changed_incarnation_even_with_matching_pid() {
+        let json = concat!(
+            r#"{"schema_version":1,"kind":"header","os_pid":37,"exec_incarnation":"one","monotonic_ns":-30}"#,
+            "\n",
+            r#"{"schema_version":1,"kind":"footer","os_pid":37,"exec_incarnation":"two","monotonic_ns":-20}"#,
+            "\n",
+        );
+        let error = crate::beam::report::analyze_beam_sidecar_reader(
+            json.as_bytes(),
+            &[],
+            crate::beam::capture::SidecarLimits::default(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("incarnations"));
+    }
+
+    #[test]
+    fn missing_exporter_is_reported_without_changing_native_status() {
+        let out = private_dir();
+        let sidecar = out.join("sidecar.jsonl");
+        let result = result(out.join("run"));
+        let status = join_after_recording(&sidecar, &result, None).unwrap();
+        assert!(status.contains("did not create its file"));
+        assert_eq!(result.completion.workload, WorkloadOutcome::Completed(7));
+        assert!(result.layout.root().join("beam/join-status.txt").is_file());
+        std::fs::remove_dir_all(out).unwrap();
+    }
+}

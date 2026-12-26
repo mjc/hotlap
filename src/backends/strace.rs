@@ -71,11 +71,14 @@ where
         let raw_strace = layout.raw_profile("strace");
         let command = build_strace_command(&raw_strace, request.command.clone()).capture_output();
         let output = self.runner.run(&command)?;
-        std::fs::write(layout.stdout_log(), &output.stdout)?;
-        std::fs::write(layout.stderr_log(), &output.stderr)?;
+        crate::beam::detect::write_log(layout.stdout_log(), &output.stdout)?;
+        crate::beam::detect::write_log(layout.stderr_log(), &output.stderr)?;
         std::fs::write(
             layout.command_txt(),
-            format!("{}\n", request.command.join(" ")),
+            format!(
+                "{}\n",
+                crate::beam::detect::safe_command_line(&request.command)
+            ),
         )?;
 
         let recorder_failed = !output.succeeded_or_interrupted();
@@ -85,7 +88,7 @@ where
                 output.status_code,
                 String::from_utf8_lossy(&output.stderr)
             );
-            std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
+            crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"))?;
             return Err(error.into());
         }
 
@@ -93,7 +96,7 @@ where
         let summary = parse_strace_summary(&raw_output);
         write_syscalls(&layout, &summary)?;
         if recorder_failed {
-            std::fs::write(
+            crate::beam::detect::write_log(
                 layout.tool_errors_log(),
                 format!(
                     "strace exited with {:?}: {}\n",
@@ -102,9 +105,9 @@ where
                 ),
             )?;
         } else if !output.stderr.is_empty() {
-            std::fs::write(layout.tool_errors_log(), &output.stderr)?;
+            crate::beam::detect::write_log(layout.tool_errors_log(), &output.stderr)?;
         } else {
-            std::fs::write(layout.tool_errors_log(), "")?;
+            crate::beam::detect::write_log(layout.tool_errors_log(), "")?;
         }
 
         let mut diagnostics = vec!["strace executed".to_string()];

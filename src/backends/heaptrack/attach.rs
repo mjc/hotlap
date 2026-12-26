@@ -209,7 +209,7 @@ pub(super) fn profile_attach<R: CommandRunner>(
     )
     .inspect_err(|err| {
         let _ = std::fs::remove_file(&raw_output);
-        let _ = std::fs::write(layout.tool_errors_log(), format!("{err}\n"));
+        let _ = crate::beam::detect::write_log(layout.tool_errors_log(), format!("{err}\n"));
     })?;
 
     let config = AttachConfig {
@@ -226,14 +226,14 @@ pub(super) fn profile_attach<R: CommandRunner>(
             }
             let combined_stderr =
                 format_pipeline_stderr(&error.interpret_stderr, &error.compressor_stderr);
-            std::fs::write(layout.stdout_log(), "")?;
-            std::fs::write(layout.stderr_log(), &combined_stderr)?;
+            crate::beam::detect::write_log(layout.stdout_log(), "")?;
+            crate::beam::detect::write_log(layout.stderr_log(), &combined_stderr)?;
             let tool_error = format_tool_errors(
                 &combined_stderr,
                 error.stop_warning.as_deref(),
                 Some(&error.message),
             );
-            std::fs::write(layout.tool_errors_log(), tool_error)?;
+            crate::beam::detect::write_log(layout.tool_errors_log(), tool_error)?;
             return Err(error.message.into());
         }
     };
@@ -243,8 +243,8 @@ pub(super) fn profile_attach<R: CommandRunner>(
 
     let combined_stderr =
         format_pipeline_stderr(&outcome.interpret_stderr, &outcome.compressor_stderr);
-    std::fs::write(layout.stdout_log(), "")?;
-    std::fs::write(layout.stderr_log(), &combined_stderr)?;
+    crate::beam::detect::write_log(layout.stdout_log(), "")?;
+    crate::beam::detect::write_log(layout.stderr_log(), &combined_stderr)?;
 
     let print_stdout = finalize_raw_output(
         runner,
@@ -281,7 +281,7 @@ fn finalize_raw_output<R: CommandRunner>(
             raw_output.display()
         );
         let tool_error = format_tool_errors(combined_stderr, stop_warning, Some(&error));
-        std::fs::write(layout.tool_errors_log(), tool_error)?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), tool_error)?;
         return Err(error.into());
     }
     let _finalization = FinalizationScope::enter();
@@ -293,7 +293,7 @@ fn finalize_raw_output<R: CommandRunner>(
             String::from_utf8_lossy(&print_output.stderr)
         );
         let tool_error = format_tool_errors(combined_stderr, stop_warning, Some(&error));
-        std::fs::write(layout.tool_errors_log(), tool_error)?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), tool_error)?;
         return Err(error.into());
     }
     Ok(String::from_utf8_lossy(&print_output.stdout).into_owned())
@@ -330,7 +330,7 @@ fn publish_attach_artifacts<R: CommandRunner>(
         format!("{}\n", serde_json::to_string_pretty(&heap_summary)?),
     )?;
     let tool_error = format_tool_errors(combined_stderr, outcome.stop_warning.as_deref(), None);
-    std::fs::write(layout.tool_errors_log(), tool_error)?;
+    crate::beam::detect::write_log(layout.tool_errors_log(), tool_error)?;
 
     let exit_status = match outcome.stop_reason {
         StopReason::DurationElapsed | StopReason::TargetExited => Some(0),

@@ -7,12 +7,14 @@ ERTS_INCLUDE_DIR := $(shell $(ERL) -noshell -eval 'io:format("~s", [filename:joi
 NIF_SRC := c_src/beam_control_nif.c
 NIF_OUT := priv/beam_control_nif.so
 
-CFLAGS ?= -O2 -g -Wall -Wextra -Werror -fPIC -I"$(ERTS_INCLUDE_DIR)"
+# Keep ABI and warning flags even when callers supply optimization or other
+# compiler/linker flags on the make command line.
+BEAM_REQUIRED_CFLAGS := -Wall -Wextra -Werror -fPIC -I"$(ERTS_INCLUDE_DIR)"
 
 ifeq ($(UNAME_S),Darwin)
-  LDFLAGS ?= -dynamiclib -undefined dynamic_lookup
+  BEAM_REQUIRED_LDFLAGS := -dynamiclib -undefined dynamic_lookup
 else
-  LDFLAGS ?= -shared
+  BEAM_REQUIRED_LDFLAGS := -shared
 endif
 
 .PHONY: all nif erl clean
@@ -23,7 +25,7 @@ nif: $(NIF_OUT)
 
 $(NIF_OUT): $(NIF_SRC)
 	@mkdir -p priv
-	$(CC) $(CFLAGS) $(NIF_SRC) $(LDFLAGS) -o $(NIF_OUT)
+	$(CC) $(CFLAGS) $(BEAM_REQUIRED_CFLAGS) $(NIF_SRC) $(LDFLAGS) $(BEAM_REQUIRED_LDFLAGS) -o $(NIF_OUT)
 
 erl: ebin/beam_control_nif.beam ebin/bench.beam
 

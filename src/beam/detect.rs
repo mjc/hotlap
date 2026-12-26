@@ -48,6 +48,67 @@ pub struct ProcessSnapshot {
     pub argv: Vec<String>,
 }
 
+/// A live attach identity is scoped to a single PID. Never read unrelated argv.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AttachIdentity {
+    pid: u32,
+    start: String,
+    image: String,
+}
+
+impl AttachIdentity {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn observe(pid: u32) -> Option<Self> {
+        let process = crate::platform::read_process_identity(pid)?;
+        let image = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let image = image.to_str()?.to_owned();
+        (is_beam_image(&image) && process.matches_live()).then(|| Self {
+            pid,
+            start: format!("boot ticks {}", process.start_ticks),
+            image,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn observe(pid: u32) -> Option<Self> {
+        let output = std::process::Command::new("/bin/ps")
+            .env("LC_ALL", "C")
+            .args(["-ww", "-p", &pid.to_string(), "-o", "lstart=,comm="])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let row = std::str::from_utf8(&output.stdout).ok()?.trim();
+        let (start, image) = row.split_at_checked(24)?;
+        let image = image.trim();
+        is_beam_image(image).then(|| Self {
+            pid,
+            start: start.to_owned(),
+            image: image.to_owned(),
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn observe(_: u32) -> Option<Self> {
+        None
+    }
+
+    pub(crate) fn evidence(&self, after: Option<&Self>) -> String {
+        if after == Some(self) {
+            format!(
+                "BEAM image observed at both attach boundaries for PID {} (start {}). Native samples cover OS threads.",
+                self.pid, self.start
+            )
+        } else {
+            format!(
+                "BEAM PID {} exited, changed identity or became inaccessible during attach. VM attribution unavailable.",
+                self.pid
+            )
+        }
+    }
+}
+
 /// Verified BEAM VM identity retained across `exec` and launcher trees.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BeamVmIdentity {
@@ -158,10 +219,7 @@ pub fn is_beam_image(executable: &str) -> bool {
     matches!(
         name,
         "beam" | "beam.smp" | "beam.debug.smp" | "beam.asan.smp"
-    ) || (name.starts_with("beam.")
-        && Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("smp")))
+    )
 }
 
 /// Detects confirmed BEAM VMs from process snapshots without modifying workloads or probing
@@ -281,82 +339,86 @@ fn is_cookie_flag(flag: &str) -> bool {
     matches!(flag, "-setcookie" | "--cookie" | "-cookie")
 }
 
-/// Redacts Erlang/Elixir cookies and sensitive environment tokens from argv before any
-/// manifest or diagnostic write.
+/// Produces a safe persistence copy. The recorder still receives the original argv.
 #[must_use]
 pub fn redact_argv(argv: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(argv.len());
-    let mut redact_next = false;
-    for arg in argv {
-        if redact_next {
-            out.push(REDACTED_VALUE.to_owned());
-            redact_next = false;
+    let mut safe = Vec::with_capacity(argv.len());
+    let mut remaining = argv.iter().peekable();
+    while let Some(arg) = remaining.next() {
+        if arg == "-env"
+            && let Some(key) =
+                remaining.next_if(|s| matches!(s.as_str(), "RELEASE_COOKIE" | "ERL_COOKIE"))
+        {
+            safe.extend([arg.clone(), key.clone()]);
+        } else if is_cookie_flag(arg) {
+            safe.push(arg.clone());
+        } else {
+            safe.push(redact_diagnostic(arg));
             continue;
         }
-        if is_cookie_flag(arg) {
-            out.push(arg.clone());
-            redact_next = true;
-            continue;
+        if remaining.next().is_some() {
+            safe.push(REDACTED_VALUE.to_owned());
         }
-        out.push(redact_diagnostic(arg));
+        // OTP accepts both -setcookie COOKIE and -setcookie NODE COOKIE.
+        if arg == "-setcookie" && remaining.next_if(|s| !s.starts_with('-')).is_some() {
+            safe.push(REDACTED_VALUE.to_owned());
+        }
     }
-    out
+    safe
 }
 
-/// Redacts cookies embedded in flags, env assignments, and nested option strings.
+/// Joins argv only after applying the persistence redactor.
+#[must_use]
+pub fn safe_command_line(argv: &[String]) -> String {
+    redact_argv(argv).join(" ")
+}
+
+// Once a command has been flattened into text, nested quotes and token
+// boundaries cannot be recovered reliably. Omit the remainder of that field.
+fn cookie_prefix(text: &str) -> Option<&str> {
+    [
+        "-setcookie",
+        "--cookie",
+        "-cookie",
+        "RELEASE_COOKIE",
+        "ERL_COOKIE",
+    ]
+    .into_iter()
+    .flat_map(|key| text.match_indices(key))
+    .filter_map(|(pos, key)| {
+        let end = pos + key.len();
+        text[end..]
+            .starts_with(|c: char| c == '=' || c.is_whitespace())
+            .then_some(&text[..end])
+    })
+    .min_by_key(|prefix| prefix.len())
+}
+
+/// Masks cookie-bearing command fragments in nested options and diagnostics.
 #[must_use]
 pub fn redact_diagnostic(text: &str) -> String {
-    let mut result = text.to_owned();
-    for key in [
-        "-setcookie=",
-        "--cookie=",
-        "-cookie=",
-        "RELEASE_COOKIE=",
-        "ERL_COOKIE=",
-    ] {
-        result = redact_key_value_token(&result, key);
+    match cookie_prefix(text) {
+        Some(prefix) => format!("{prefix}={REDACTED_VALUE}"),
+        None => text.to_owned(),
     }
-    for flag in ["-setcookie ", "--cookie ", "-cookie "] {
-        result = redact_flag_value_token(&result, flag);
-    }
-    result
 }
 
-fn redact_key_value_token(input: &str, key: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(idx) = rest.find(key) {
-        let prefix_end = idx + key.len();
-        out.push_str(&rest[..prefix_end]);
-        let after = &rest[prefix_end..];
-        let val_end = after
-            .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == ',' || c == ';')
-            .unwrap_or(after.len());
-        out.push_str(REDACTED_VALUE);
-        rest = &after[val_end..];
+/// Preserve opaque output byte-for-byte except for lines containing cookie options.
+pub(crate) fn write_log(path: impl AsRef<Path>, output: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut writer = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for line in output.as_ref().split_inclusive(|byte| *byte == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        if let Some(prefix) = cookie_prefix(&text) {
+            write!(writer, "{prefix}={REDACTED_VALUE}")?;
+            if line.ends_with(b"\n") {
+                writer.write_all(b"\n")?;
+            }
+        } else {
+            writer.write_all(line)?;
+        }
     }
-    out.push_str(rest);
-    out
-}
-
-fn redact_flag_value_token(input: &str, flag: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(idx) = rest.find(flag) {
-        let prefix_end = idx + flag.len();
-        out.push_str(&rest[..prefix_end]);
-        let after = &rest[prefix_end..];
-        let trimmed_len = after.len() - after.trim_start().len();
-        out.push_str(&after[..trimmed_len]);
-        let value_start = &after[trimmed_len..];
-        let val_end = value_start
-            .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == ',' || c == ';')
-            .unwrap_or(value_start.len());
-        out.push_str(REDACTED_VALUE);
-        rest = &value_start[val_end..];
-    }
-    out.push_str(rest);
-    out
+    writer.flush()
 }
 
 #[cfg(test)]
@@ -503,5 +565,96 @@ mod tests {
             );
         }
         assert!(joined.contains(REDACTED_VALUE));
+    }
+
+    #[test]
+    fn redacts_quoted_and_node_cookie_forms_before_persistence() {
+        let argv = s(&[
+            "erl",
+            "-setcookie",
+            "node-secret",
+            "--cookie=quoted-secret",
+            "-env",
+            "RELEASE_COOKIE",
+            "release-secret",
+            "-eval",
+            "application:set_env(x, y, \"-setcookie nested-secret\")",
+        ]);
+        let safe = safe_command_line(&argv);
+        for secret in [
+            "node-secret",
+            "quoted-secret",
+            "release-secret",
+            "nested-secret",
+        ] {
+            assert!(!safe.contains(secret), "leaked {secret} in {safe}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::{redact_argv, redact_diagnostic};
+
+    #[test]
+    fn persisted_logs_preserve_opaque_lines_and_scrub_cookie_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tool-errors.log");
+        super::write_log(&path, b"ok\xff\n--cookie=canary\nlast").unwrap();
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            b"ok\xff\n--cookie=[REDACTED]\nlast"
+        );
+    }
+
+    #[test]
+    fn node_and_quoted_cookies_do_not_reach_persisted_text() {
+        let args = [
+            "erl",
+            "-setcookie",
+            "worker@host",
+            "cookie-canary",
+            "-noshell",
+        ]
+        .map(str::to_owned);
+        let safe = redact_argv(&args);
+        assert_eq!(safe.last().unwrap(), "-noshell");
+        assert!(!safe.join(" ").contains("canary"));
+        for diagnostic in [
+            "erl -setcookie worker@host cookie-canary",
+            "ERL_FLAGS=\"-setcookie 'one two canary'\"",
+            "-env RELEASE_COOKIE cookie-canary",
+            "--cookie\tsecret-canary",
+            "RELEASE_COOKIE='token with spaces canary'",
+        ] {
+            assert!(!redact_diagnostic(diagnostic).contains("canary"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod attach_scope {
+    use super::*;
+
+    #[test]
+    fn a_changed_start_or_disappeared_vm_loses_attribution() {
+        let identity = |start: &str| AttachIdentity {
+            pid: 123,
+            start: start.to_owned(),
+            image: "/opt/erts/bin/beam.smp".into(),
+        };
+        let before = identity("111");
+        assert!(
+            before
+                .evidence(Some(&before))
+                .contains("both attach boundaries")
+        );
+        assert!(
+            before
+                .evidence(Some(&identity("222")))
+                .contains("unavailable")
+        );
+        assert!(before.evidence(None).contains("unavailable"));
+        assert!(!is_beam_image("/tmp/beam.unrelated.smp"));
     }
 }

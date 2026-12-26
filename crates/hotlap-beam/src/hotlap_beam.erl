@@ -33,7 +33,8 @@ default_opts() ->
         max_procs => 64,
         max_stack_depth => 24,
         max_ets => 32,
-        enable_msacc => true
+        max_bytes => 64 * 1024 * 1024,
+        enable_msacc => false
     }.
 
 start(OutPath) ->
@@ -41,93 +42,96 @@ start(OutPath) ->
 
 start(OutPath, OptOverrides) when is_map(OptOverrides) ->
     Opts = maps:merge(default_opts(), OptOverrides),
-    EnableMsacc = maps:get(enable_msacc, Opts),
-    MsaccStarted =
-        case EnableMsacc of
-            true ->
-                try
-                    msacc:start(),
-                    msacc:reset(),
-                    true
-                catch
-                    _:_ -> false
-                end;
-            false ->
-                false
-        end,
-    ExecInc = make_exec_incarnation(),
     Parent = self(),
     Ref = make_ref(),
-    IntervalMs = max(1, maps:get(interval_ms, Opts)),
-    DurationMs = max(1, maps:get(duration_ms, Opts)),
-    MaxSamples = max(1, maps:get(max_samples, Opts)),
-    Collector = spawn(fun() ->
-        case file:open(OutPath, [write, raw, binary, delayed_write]) of
-            {ok, Io} ->
-                ok = write_header(Io, ExecInc),
-                Deadline = erlang:monotonic_time(millisecond) + DurationMs,
-                Parent ! {ready, Ref, ok},
-                loop(#{
-                    io => Io,
-                    exec_inc => ExecInc,
-                    opts => Opts,
-                    msacc => MsaccStarted,
-                    interval_ms => IntervalMs,
-                    deadline_ms => Deadline,
-                    max_samples => MaxSamples,
-                    samples => 0,
-                    dropped_procs => 0,
-                    parent => Parent,
-                    ref => Ref
-                });
-            {error, Reason} ->
-                Parent ! {ready, Ref, {error, Reason}}
-        end
+    {Pid, Monitor} = spawn_monitor(fun() ->
+        Result = try collect(OutPath, Opts, Parent, Ref)
+        catch
+            error:{badmatch, {error, Reason}} -> {error, Reason};
+            Class:Reason -> {error, {Class, Reason}}
+        end,
+        Parent ! {closed, Ref, Result}
     end),
     receive
-        {ready, Ref, ok} ->
-            {ok, #{
-                collector => Collector,
-                ref => Ref,
-                msacc => MsaccStarted,
-                exec_inc => ExecInc
-            }};
-        {ready, Ref, {error, Reason}} ->
-            {error, Reason}
+        {ready, Ref} ->
+            erlang:demonitor(Monitor, [flush]),
+            {ok, #{collector => Pid, ref => Ref}};
+        {closed, Ref, Error} ->
+            erlang:demonitor(Monitor, [flush]),
+            Error;
+        {'DOWN', Monitor, process, Pid, Reason} -> {error, Reason}
     after 5000 ->
-        exit(Collector, kill),
+        Pid ! {stop, Ref},
+        erlang:demonitor(Monitor, [flush]),
         {error, start_timeout}
     end.
 
-snapshot(#{collector := Collector, ref := Ref}) ->
-    Collector ! {snapshot_now, self(), Ref},
-    receive
-        {snapshot_done, Ref} -> ok
-    after 5000 ->
-        {error, snapshot_timeout}
+collect(OutPath, Opts, Parent, Ref) ->
+    {ok, File} = file:open(OutPath, [write, raw, binary, exclusive, {mode, 8#600}]),
+    try
+        ok = file:change_mode(OutPath, 8#600),
+        MaxBytes = min(maps:get(max_bytes, Opts), 64 * 1024 * 1024),
+        Io = {File, counters:new(2, []), MaxBytes},
+        ExecInc = make_exec_incarnation(),
+        ok = write_header(Io, ExecInc),
+        State = #{
+            io => Io, exec_inc => ExecInc, opts => Opts,
+            interval_ms => max(1, maps:get(interval_ms, Opts)),
+            deadline_ms => erlang:monotonic_time(millisecond) + max(1, maps:get(duration_ms, Opts)),
+            max_samples => max(1, maps:get(max_samples, Opts)),
+            samples => 0, dropped_procs => 0,
+            parent => Parent, parent_monitor => erlang:monitor(process, Parent), ref => Ref
+        },
+        Owned = maps:get(enable_msacc, Opts) andalso not erlang:system_flag(microstate_accounting, true),
+        Final = try
+            Parent ! {ready, Ref},
+            loop(State)
+        after
+            case Owned of true -> erlang:system_flag(microstate_accounting, false); false -> ok end
+        end,
+        Summary = maps:with([samples, dropped_procs], Final),
+        ok = write_footer(Io, Summary#{exec_inc => ExecInc}),
+        ok = file:sync(File),
+        {ok, Summary}
+    after
+        ok = file:close(File)
     end.
 
-stop(#{collector := Collector, ref := Ref, msacc := MsaccStarted}) ->
-    Collector ! {stop, self(), Ref},
-    Summary =
+write_row({File, Counts, MaxBytes}, Line) ->
+    Bytes = iolist_size(Line),
+    counters:add(Counts, 1, Bytes),
+    counters:add(Counts, 2, 1),
+    case Bytes =< 262144 andalso counters:get(Counts, 1) =< MaxBytes
+        andalso counters:get(Counts, 2) =< 200000 of
+        true -> ok = file:write(File, Line);
+        false -> error(output_limit)
+    end.
+
+snapshot(#{collector := Collector, ref := Ref}) ->
+    Monitor = erlang:monitor(process, Collector),
+    Collector ! {snapshot_now, self(), Ref},
+    try
         receive
-            {stopped, Ref, Info} -> Info
-        after 5000 ->
-            exit(Collector, kill),
-            #{samples => 0, dropped_procs => 0, timed_out => true}
-        end,
-    _ =
-        case MsaccStarted of
-            true ->
-                try
-                    msacc:stop()
-                catch
-                    _:_ -> ok
-                end;
-            false ->
-                ok
-        end,
-    {ok, Summary}.
+            {snapshot_done, Ref} -> ok;
+            {'DOWN', Monitor, process, Collector, _} -> {error, closed}
+        after 5000 -> {error, snapshot_timeout}
+        end
+    after
+        erlang:demonitor(Monitor, [flush])
+    end.
+
+stop(#{collector := Collector, ref := Ref}) ->
+    Monitor = erlang:monitor(process, Collector),
+    Collector ! {stop, Ref},
+    try
+        receive
+            {closed, Ref, Result} -> Result;
+            {'DOWN', Monitor, process, Collector, _} -> {error, closed}
+        after 5000 -> {error, stop_timeout}
+        end
+    after
+        erlang:demonitor(Monitor, [flush])
+    end.
 
 run_with(OutPath, Opts, Fun) when is_function(Fun, 0) ->
     {ok, Handle} = start(OutPath, Opts),
@@ -139,63 +143,31 @@ run_with(OutPath, Opts, Fun) when is_function(Fun, 0) ->
         _ = stop(Handle)
     end.
 
-loop(State = #{
-    interval_ms := IntervalMs,
-    deadline_ms := Deadline,
-    max_samples := MaxSamples,
-    samples := Samples
-}) ->
-    Now = erlang:monotonic_time(millisecond),
-    case Now >= Deadline orelse Samples >= MaxSamples of
-        true ->
-            wait_for_stop(State);
+loop(State = #{interval_ms := Interval, deadline_ms := Deadline, ref := Ref,
+        parent_monitor := Monitor, samples := Samples, max_samples := Max}) ->
+    Left = Deadline - erlang:monotonic_time(millisecond),
+    case Left =< 0 orelse Samples >= Max of
+        true -> State;
         false ->
             receive
-                {stop, From, Ref} ->
-                    State1 = emit_tick(State),
-                    Summary = #{
-                        samples => maps:get(samples, State1),
-                        dropped_procs => maps:get(dropped_procs, State1)
-                    },
-                    finish_io(maps:get(io, State1), Summary),
-                    From ! {stopped, Ref, Summary},
-                    ok;
+                {'DOWN', Monitor, process, _, _} -> State;
+                {stop, Ref} -> State;
                 {snapshot_now, From, Ref} ->
-                    State1 = emit_tick(State),
+                    Next = emit_tick(State),
                     From ! {snapshot_done, Ref},
-                    loop(State1)
-            after IntervalMs ->
-                State1 = emit_tick(State),
-                loop(State1)
+                    loop(Next)
+            after min(Interval, Left) ->
+                case erlang:monotonic_time(millisecond) >= Deadline of
+                    true -> State;
+                    false -> loop(emit_tick(State))
+                end
             end
     end.
-
-wait_for_stop(State) ->
-    receive
-        {snapshot_now, From, Ref} ->
-            From ! {snapshot_done, Ref},
-            wait_for_stop(State);
-        {stop, From, Ref} ->
-            Summary = #{
-                samples => maps:get(samples, State),
-                dropped_procs => maps:get(dropped_procs, State)
-            },
-            finish_io(maps:get(io, State), Summary),
-            From ! {stopped, Ref, Summary},
-            ok
-    end.
-
-finish_io(Io, Summary) ->
-    _ = write_footer(Io, Summary),
-    _ = file:sync(Io),
-    _ = file:close(Io),
-    ok.
 
 emit_tick(State = #{
     io := Io,
     exec_inc := ExecInc,
     opts := Opts,
-    msacc := MsaccStarted,
     samples := Samples,
     dropped_procs := Dropped
 }) ->
@@ -203,10 +175,10 @@ emit_tick(State = #{
     MaxProcs = max(1, maps:get(max_procs, Opts)),
     MaxDepth = max(1, maps:get(max_stack_depth, Opts)),
     MaxEts = max(1, maps:get(max_ets, Opts)),
-    NewDropped = emit_processes(Io, ExecInc, MonoNs, MaxProcs, MaxDepth),
+    NewDropped = emit_processes(Io, ExecInc, MonoNs, MaxProcs, MaxDepth, Samples),
     emit_memory(Io, ExecInc, MonoNs),
     emit_ets(Io, ExecInc, MonoNs, MaxEts),
-    case MsaccStarted of
+    case maps:get(enable_msacc, Opts, false) of
         true -> emit_msacc(Io, ExecInc, MonoNs);
         false -> ok
     end,
@@ -217,8 +189,48 @@ make_exec_incarnation() ->
     StartNs = erlang:system_time(nanosecond),
     lists:flatten(io_lib:format("beam-~s-~B", [OsPid, StartNs])).
 
+platform_name() ->
+    case os:type() of
+        {unix, linux} -> "linux";
+        {unix, darwin} -> "macos";
+        {unix, Other} -> atom_to_list(Other);
+        {Family, Name} -> atom_to_list(Family) ++ "-" ++ atom_to_list(Name)
+    end.
+
+allocator_evidence() ->
+    try
+        Sizes = erlang:system_info({allocator_sizes, binary_alloc}),
+        {Blocks, Carriers} = allocator_totals(Sizes, 0, 0),
+        [",\"block_bytes\":", integer_to_list(Blocks),
+            ",\"carrier_bytes\":", integer_to_list(Carriers)]
+    catch
+        _:_ -> ""
+    end.
+
+allocator_totals({blocks, Allocators}, Blocks, Carriers) when is_list(Allocators) ->
+    allocator_totals(Allocators, Blocks, Carriers);
+allocator_totals({carriers_size, Current, _Used, _Allocated}, Blocks, Carriers)
+        when is_integer(Current) ->
+    {Blocks, Carriers + Current};
+allocator_totals({carriers_size, Current, _Allocated}, Blocks, Carriers)
+    when is_integer(Current) ->
+    {Blocks, Carriers + Current};
+allocator_totals({size, Current, _Used, _Allocated}, Blocks, Carriers)
+        when is_integer(Current) ->
+    {Blocks + Current, Carriers};
+allocator_totals([Head | Tail], Blocks, Carriers) ->
+    {B1, C1} = allocator_totals(Head, Blocks, Carriers),
+    allocator_totals(Tail, B1, C1);
+allocator_totals([], Blocks, Carriers) ->
+    {Blocks, Carriers};
+allocator_totals(Tuple, Blocks, Carriers) when is_tuple(Tuple) ->
+    allocator_totals(tuple_to_list(Tuple), Blocks, Carriers);
+allocator_totals(_, Blocks, Carriers) ->
+    {Blocks, Carriers}.
+
 write_header(Io, ExecInc) ->
     MonoNs = erlang:monotonic_time(nanosecond),
+    SystemNs = erlang:system_time(nanosecond),
     Otp = erlang:system_info(otp_release),
     Erts = erlang:system_info(version),
     OsPid = list_to_integer(os:getpid()),
@@ -231,11 +243,15 @@ write_header(Io, ExecInc) ->
             Other -> list_to_binary(atom_to_list(Other))
         end,
     NodeStr = atom_to_list(node()),
+    Platform = platform_name(),
+    Architecture = erlang:system_info(system_architecture),
+    WordBytes = erlang:system_info(wordsize),
     Line = io_lib:format(
         "{\"schema_version\":~B,\"kind\":\"header\",\"exec_incarnation\":\"~s\","
         "\"node\":\"~s\",\"os_pid\":~B,\"otp_release\":\"~s\",\"erts_version\":\"~s\","
+        "\"platform\":\"~s\",\"architecture\":\"~s\",\"word_size_bytes\":~B,"
         "\"jit_mode\":\"~s\",\"schedulers\":~B,\"dirty_cpu\":~B,\"dirty_io\":~B,"
-        "\"monotonic_ns\":~B}\n",
+        "\"monotonic_ns\":~B,\"system_time_ns\":~B}\n",
         [
             ?SCHEMA_VERSION,
             esc(ExecInc),
@@ -243,23 +259,29 @@ write_header(Io, ExecInc) ->
             OsPid,
             esc(Otp),
             esc(Erts),
+            esc(Platform),
+            esc(Architecture),
+            WordBytes,
             JitInfo,
             Sched,
             DirtyCpu,
             DirtyIo,
-            MonoNs
+            MonoNs,
+            SystemNs
         ]
     ),
-    file:write(Io, Line).
+    write_row(Io, Line).
 
-emit_processes(Io, ExecInc, MonoNs, MaxProcs, MaxDepth) ->
+emit_processes(Io, ExecInc, MonoNs, MaxProcs, MaxDepth, Samples) ->
     Self = self(),
     AllProcs = [P || P <- erlang:processes(), P =/= Self],
     Total = length(AllProcs),
-    Selected = lists:sublist(AllProcs, MaxProcs),
+    Offset = (Samples * MaxProcs) rem max(1, Total),
+    {Prefix, Rest} = lists:split(Offset, AllProcs),
+    Selected = lists:sublist(Rest ++ Prefix, MaxProcs),
     Dropped = max(0, Total - length(Selected)),
-    lists:foreach(
-        fun(Pid) ->
+    lists:foldl(
+        fun(Pid, Lost) ->
             case process_info(Pid, [
                 registered_name,
                 initial_call,
@@ -271,14 +293,14 @@ emit_processes(Io, ExecInc, MonoNs, MaxProcs, MaxDepth) ->
                 current_stacktrace
             ]) of
                 undefined ->
-                    ok;
+                    Lost + 1;
                 Info ->
-                    emit_one_process(Io, ExecInc, MonoNs, Pid, Info, MaxDepth)
+                    emit_one_process(Io, ExecInc, MonoNs, Pid, Info, MaxDepth),
+                    Lost
             end
         end,
-        Selected
-    ),
-    Dropped.
+        Dropped, Selected
+    ).
 
 emit_one_process(Io, ExecInc, MonoNs, Pid, Info, MaxDepth) ->
     RegName =
@@ -317,11 +339,12 @@ emit_one_process(Io, ExecInc, MonoNs, Pid, Info, MaxDepth) ->
             StackJson
         ]
     ),
-    _ = file:write(Io, Line),
+    _ = write_row(Io, Line),
     ok.
 
 emit_memory(Io, ExecInc, MonoNs) ->
     Mem = erlang:memory(),
+    AllocatorEvidence = allocator_evidence(),
     {GcCount, GcWords, _} = erlang:statistics(garbage_collection),
     Total = proplists:get_value(total, Mem, 0),
     Procs = proplists:get_value(processes, Mem, 0),
@@ -334,7 +357,7 @@ emit_memory(Io, ExecInc, MonoNs) ->
         "{\"schema_version\":~B,\"kind\":\"memory_snapshot\",\"exec_incarnation\":\"~s\","
         "\"monotonic_ns\":~B,\"total\":~B,\"processes\":~B,\"system\":~B,"
         "\"atom\":~B,\"binary\":~B,\"code\":~B,\"ets\":~B,"
-        "\"gc_count\":~B,\"gc_words\":~B}\n",
+        "\"gc_count\":~B,\"gc_words\":~B~s}\n",
         [
             ?SCHEMA_VERSION,
             esc(ExecInc),
@@ -347,10 +370,11 @@ emit_memory(Io, ExecInc, MonoNs) ->
             Code,
             Ets,
             GcCount,
-            GcWords
+            GcWords,
+            AllocatorEvidence
         ]
     ),
-    _ = file:write(Io, Line),
+    _ = write_row(Io, Line),
     ok.
 
 emit_ets(Io, ExecInc, MonoNs, MaxEts) ->
@@ -379,18 +403,17 @@ emit_ets(Io, ExecInc, MonoNs, MaxEts) ->
                                 Words
                             ]
                         ),
-                        _ = file:write(Io, Line)
+                        _ = write_row(Io, Line)
                 end
             catch
-                _:_ -> ok
+                error:badarg -> ok
             end
         end,
         Tabs
     ).
 
 emit_msacc(Io, ExecInc, MonoNs) ->
-    try
-        Stats = msacc:stats(),
+    Stats = erlang:statistics(microstate_accounting),
         lists:foreach(
             fun(#{type := Type, id := Id, counters := Counters}) ->
                 Class =
@@ -399,6 +422,7 @@ emit_msacc(Io, ExecInc, MonoNs) ->
                         scheduler -> "normal";
                         dirty_cpu_scheduler -> "dirty_cpu";
                         dirty_io_scheduler -> "dirty_io";
+                        poll -> "poll";
                         aux -> "aux";
                         async -> "aux";
                         _ -> "unknown"
@@ -422,29 +446,39 @@ emit_msacc(Io, ExecInc, MonoNs) ->
                     "\"busy\":~B,\"wait\":~B,\"aux\":~B,\"gc\":~B,\"nif\":~B}\n",
                     [?SCHEMA_VERSION, esc(ExecInc), MonoNs, Class, Id, Busy, Wait, Aux, Gc, Nif]
                 ),
-                _ = file:write(Io, Line)
+                _ = write_row(Io, Line)
             end,
             Stats
-        )
-    catch
-        _:_ -> ok
-    end.
+        ).
 
 write_footer(Io, Summary) ->
     MonoNs = erlang:monotonic_time(nanosecond),
+    SystemNs = erlang:system_time(nanosecond),
+    ExecInc = maps:get(exec_inc, Summary, "unknown"),
+    OsPid = list_to_integer(os:getpid()),
     Samples = maps:get(samples, Summary, 0),
     Dropped = maps:get(dropped_procs, Summary, 0),
     Line = io_lib:format(
-        "{\"schema_version\":~B,\"kind\":\"footer\",\"monotonic_ns\":~B,"
+        "{\"schema_version\":~B,\"kind\":\"footer\",\"exec_incarnation\":\"~s\","
+        "\"os_pid\":~B,\"monotonic_ns\":~B,\"system_time_ns\":~B,"
         "\"samples_emitted\":~B,\"dropped_procs\":~B}\n",
-        [?SCHEMA_VERSION, MonoNs, Samples, Dropped]
+        [?SCHEMA_VERSION, esc(ExecInc), OsPid, MonoNs, SystemNs, Samples, Dropped]
     ),
-    file:write(Io, Line).
+    write_row(Io, Line).
 
 fmt_mfa({M, F, A}) when is_atom(M), is_atom(F), is_integer(A) ->
-    lists:flatten(io_lib:format("~s:~s/~B", [atom_to_list(M), atom_to_list(F), A]));
+    lists:flatten(io_lib:format("~ts:~ts/~B", [mfa_atom(M), mfa_atom(F), A]));
 fmt_mfa(_) ->
     "unknown".
+
+%% Keep the ordinary Elixir display, but quote atoms that can change where
+%% the reader splits module and function or interprets a quoted atom.
+mfa_atom(Atom) ->
+    Name = atom_to_list(Atom),
+    case lists:member($:, Name) orelse lists:member($', Name) of
+        true -> io_lib:format("~tw", [Atom]);
+        false -> Name
+    end.
 
 fmt_stack_item({M, F, A, _Loc}) when is_atom(M), is_atom(F), is_integer(A) ->
     fmt_mfa({M, F, A});
@@ -471,7 +505,7 @@ esc(Value) when is_list(Value) ->
             ($\t) -> "\\t";
             (C) when is_integer(C), C < 16#20 ->
                 lists:flatten(io_lib:format("\\u~4.16.0b", [C]));
-            (C) when is_integer(C) -> [C];
+            (C) when is_integer(C) -> binary_to_list(unicode:characters_to_binary([C]));
             (_) -> "?"
         end,
         Value

@@ -38,6 +38,8 @@ defmodule Mix.Tasks.Compile.Nif do
       {output, status} = System.cmd("make", ["nif"], stderr_to_stdout: true)
 
       if status == 0 do
+        # A clean checkout has no priv/ when Mix first builds the app structure.
+        Mix.Project.build_structure()
         {:ok, []}
       else
         Mix.raise("failed to build beam_control_nif:\n#{output}")
