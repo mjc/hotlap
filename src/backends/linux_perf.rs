@@ -264,24 +264,117 @@ struct JpPerfLaunch {
     directory: Option<PathBuf>,
 }
 
+const BEAM_ENV_VARS: &[&str] = &[
+    "ERL_FLAGS",
+    "ERL_AFLAGS",
+    "ERL_ZFLAGS",
+    "ELIXIR_ERL_OPTIONS",
+];
+
+fn is_beam_env_var(name: &str) -> bool {
+    BEAM_ENV_VARS.contains(&name)
+}
+
+fn is_env_wrapper(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some("env")
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn unwrap_env_command<'a>(
+    command: &'a [String],
+    inherited: &[(&str, String)],
+) -> (&'a [String], Vec<(String, String)>) {
+    let mut env_map = std::collections::BTreeMap::new();
+    for (name, value) in inherited {
+        if is_beam_env_var(name) {
+            env_map.insert((*name).to_owned(), value.clone());
+        }
+    }
+    let mut rest = command;
+    while let Some(program) = rest.first() {
+        if !is_env_wrapper(program) {
+            break;
+        }
+        let mut idx = 1_usize;
+        let mut end_of_options = false;
+        while let Some(tok) = rest.get(idx) {
+            if tok == "--" {
+                idx += 1;
+                end_of_options = true;
+                break;
+            }
+            if tok == "-i" || tok == "--ignore-environment" {
+                env_map.clear();
+                idx += 1;
+            } else if tok == "-u" || tok == "--unset" {
+                let Some(name) = rest.get(idx + 1) else {
+                    return (
+                        command,
+                        inherited
+                            .iter()
+                            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                            .collect(),
+                    );
+                };
+                env_map.remove(name.as_str());
+                idx += 2;
+            } else if let Some(name) = tok.strip_prefix("--unset=") {
+                env_map.remove(name);
+                idx += 1;
+            } else if tok.starts_with('-') && tok.len() > 1 {
+                // Unknown env flag (such as -S or -C); avoid guessing operand boundaries.
+                return (
+                    command,
+                    inherited
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                        .collect(),
+                );
+            } else {
+                break;
+            }
+        }
+        if !end_of_options {
+            while let Some(tok) = rest.get(idx) {
+                let Some((name, value)) = tok.split_once('=') else {
+                    break;
+                };
+                if !is_valid_env_name(name) {
+                    break;
+                }
+                if is_beam_env_var(name) {
+                    env_map.insert(name.to_owned(), value.to_owned());
+                }
+                idx += 1;
+            }
+        }
+        rest = &rest[idx..];
+    }
+    (rest, env_map.into_iter().collect())
+}
+
 impl JpPerfLaunch {
     fn new(command: &[String]) -> Self {
-        let env_owned: Vec<(&str, String)> = [
-            "ERL_FLAGS",
-            "ERL_AFLAGS",
-            "ERL_ZFLAGS",
-            "ELIXIR_ERL_OPTIONS",
-        ]
-        .into_iter()
-        .filter_map(|name| std::env::var(name).ok().map(|value| (name, value)))
-        .collect();
+        let inherited: Vec<(&str, String)> = BEAM_ENV_VARS
+            .iter()
+            .filter_map(|name| std::env::var(name).ok().map(|value| (*name, value)))
+            .collect();
+        let (effective_argv, env_owned) = unwrap_env_command(command, &inherited);
         let env: Vec<_> = env_owned
             .iter()
-            .map(|(name, value)| (*name, value.as_str()))
+            .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect();
         Self {
-            gate: crate::beam::jit::evaluate_jpperf_gate(command, &env),
-            directory: crate::beam::jit::jpperf_directory(command, &env),
+            gate: crate::beam::jit::evaluate_jpperf_gate(effective_argv, &env),
+            directory: crate::beam::jit::jpperf_directory(effective_argv, &env),
         }
     }
 
@@ -1446,5 +1539,61 @@ mod tests {
         record.extend(u16::try_from(payload.len() + 8).unwrap().to_le_bytes());
         record.extend(payload);
         record
+    }
+
+    #[test]
+    fn unwrap_env_command_handles_beam_flags_without_leaking_other_vars() {
+        let inherited = vec![("ERL_FLAGS", "+S 2:2 +JPperf true".to_owned())];
+        let cmd: Vec<String> = [
+            "env",
+            "ERL_COOKIE=secret",
+            "ERL_FLAGS=+S 2:2 +JPperf true",
+            "mix",
+            "run",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (argv, env) = unwrap_env_command(&cmd, &[]);
+        assert_eq!(argv, &["mix", "run"]);
+        assert_eq!(
+            env,
+            vec![("ERL_FLAGS".to_owned(), "+S 2:2 +JPperf true".to_owned())]
+        );
+
+        let cleared: Vec<String> = ["/usr/bin/env", "-i", "mix", "run"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (argv, env) = unwrap_env_command(&cleared, &inherited);
+        assert_eq!(argv, &["mix", "run"]);
+        assert_eq!(env, Vec::new());
+
+        let unset: Vec<String> = ["env", "-u", "ERL_FLAGS", "erl"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (argv, env) = unwrap_env_command(&unset, &inherited);
+        assert_eq!(argv, &["erl"]);
+        assert_eq!(env, Vec::new());
+
+        let after_ddash: Vec<String> = ["env", "--", "erl", "+JPperf", "true"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (argv, env) = unwrap_env_command(&after_ddash, &[]);
+        assert_eq!(argv, &["erl", "+JPperf", "true"]);
+        assert_eq!(env, Vec::new());
+
+        let unknown_opt: Vec<String> = ["env", "-S", "ERL_FLAGS=+JPperf true mix"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (argv, env) = unwrap_env_command(&unknown_opt, &inherited);
+        assert_eq!(argv, unknown_opt.as_slice());
+        assert_eq!(
+            env,
+            vec![("ERL_FLAGS".to_owned(), "+S 2:2 +JPperf true".to_owned())]
+        );
     }
 }
