@@ -64,11 +64,14 @@ class MatrixTests(unittest.TestCase):
                     raise cm.subprocess.TimeoutExpired(["mock"], timeout)
                 self.exited = True
                 return 0
+        orig_stop = cm._stop_group
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "run.log"
             with patch.object(cm.subprocess, "Popen", return_value=LeaderExitsChild()), patch.object(
                 cm.os, "killpg"
-            ) as kill, patch.object(cm, "_stop_group", wraps=cm._stop_group):
+            ) as kill, patch.object(
+                cm, "_stop_group", side_effect=lambda proc: orig_stop(proc, grace_seconds=0.05)
+            ):
                 with log.open("w") as stream:
                     result = cm.run_one("mock", ["mock"], Path(tmp), stream, timeout_seconds=0.1)
             self.assertTrue(result["timed_out"])

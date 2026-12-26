@@ -55,6 +55,7 @@ pub(crate) struct AttachIdentity {
     start: String,
     image: String,
     file_identity: Option<(u64, u64)>,
+    bound_to_process: bool,
 }
 
 impl AttachIdentity {
@@ -69,9 +70,8 @@ impl AttachIdentity {
         if !is_beam_image(&image) {
             return None;
         }
-        let file = std::fs::File::open(&exe_link).ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() || !is_verified_beam_reader(file) || !process.matches_live() {
+        let (file, meta) = open_regular_nonblock(Path::new(&exe_link))?;
+        if !is_verified_beam_reader(file) || !process.matches_live() {
             return None;
         }
         Some(Self {
@@ -79,6 +79,7 @@ impl AttachIdentity {
             start: format!("boot ticks {}", process.start_ticks),
             image,
             file_identity: Some((meta.dev(), meta.ino())),
+            bound_to_process: true,
         })
     }
 
@@ -97,16 +98,16 @@ impl AttachIdentity {
         let row = std::str::from_utf8(&output.stdout).ok()?.trim();
         let (start, image) = row.split_at_checked(24)?;
         let image = image.trim();
-        let path = Path::new(image);
-        if !is_verified_beam_executable(path) {
+        let (file, meta) = open_regular_nonblock(Path::new(image))?;
+        if !is_beam_image(image) || !is_verified_beam_reader(file) {
             return None;
         }
-        let file_identity = std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()));
         Some(Self {
             pid,
             start: start.to_owned(),
             image: image.to_owned(),
-            file_identity,
+            file_identity: Some((meta.dev(), meta.ino())),
+            bound_to_process: false,
         })
     }
 
@@ -117,10 +118,17 @@ impl AttachIdentity {
 
     pub(crate) fn evidence(&self, after: Option<&Self>) -> String {
         if after == Some(self) {
-            format!(
-                "BEAM image observed at both attach boundaries for PID {} (start {}). Native samples cover OS threads.",
-                self.pid, self.start
-            )
+            if self.bound_to_process {
+                format!(
+                    "BEAM image observed at both attach boundaries for PID {} (start {}). Native samples cover OS threads.",
+                    self.pid, self.start
+                )
+            } else {
+                format!(
+                    "BEAM image name and launch timestamp observed at both attach boundaries for PID {} (start {}); executable object could not be bound directly to the running process. Native samples cover OS threads.",
+                    self.pid, self.start
+                )
+            }
         } else {
             format!(
                 "BEAM PID {} exited, changed identity or became inaccessible during attach. VM attribution unavailable.",
@@ -246,6 +254,23 @@ pub fn is_beam_image(executable: &str) -> bool {
     )
 }
 
+fn open_regular_nonblock(path: &Path) -> Option<(std::fs::File, std::fs::Metadata)> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+    }
+    #[cfg(not(unix))]
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    meta.is_file().then_some((file, meta))
+}
+
 /// Verifies that `path` has a BEAM emulator image name, is a regular ELF or Mach-O binary,
 /// and contains core ERTS markers (`erts_internal` and `erl_init`) within a bounded scan.
 #[must_use]
@@ -256,13 +281,10 @@ pub fn is_verified_beam_executable(path: &Path) -> bool {
     if !is_beam_image(name) {
         return false;
     }
-    let Ok(file) = std::fs::File::open(path) else {
+    let Some((file, _)) = open_regular_nonblock(path) else {
         return false;
     };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
-    meta.is_file() && is_verified_beam_reader(file)
+    is_verified_beam_reader(file)
 }
 
 fn is_verified_beam_reader(file: std::fs::File) -> bool {
@@ -891,6 +913,7 @@ mod attach_scope {
             start: start.to_owned(),
             image: "/opt/erts/bin/beam.smp".into(),
             file_identity: Some((1, 2)),
+            bound_to_process: true,
         };
         let before = identity("111");
         assert!(
@@ -910,6 +933,17 @@ mod attach_scope {
         std::fs::write(&fake_beam, b"\x7fELFnot-an-otp-emulator").unwrap();
         assert!(is_beam_image(&fake_beam.to_string_lossy()));
         assert!(!is_verified_beam_executable(&fake_beam));
+
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("beam.asan.smp");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(!is_verified_beam_executable(&fifo));
+        }
 
         let marker_beam = dir.path().join("beam.debug.smp");
         std::fs::write(&marker_beam, b"\x7fELF\0erts_internal\0erl_init\0").unwrap();

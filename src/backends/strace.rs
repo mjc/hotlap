@@ -17,7 +17,7 @@ pub fn build_strace_command(
 ) -> CommandSpec {
     CommandSpec::new("strace")
         .recording()
-        .args(["-f", "-ttt", "-T", "-o"])
+        .args(["-f", "-ttt", "-T", "-e", "raw=execve,execveat", "-o"])
         .arg(output.display().to_string())
         .arg("--")
         .args(profiled_command)

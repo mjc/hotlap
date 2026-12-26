@@ -427,15 +427,24 @@ fn beam_replay_requires_verified_join_status_and_matching_provenance_for_diffs()
     )
     .unwrap();
     assert!(analyze(root, "beam_samples").is_err());
+    let padded_bad = format!(
+        "BEAM sidecar joined to native PID {}4242junk",
+        "0".repeat(230)
+    );
     for bad_status in [
         "BEAM sidecar joined to native PID ",
         "BEAM sidecar joined to native PID abc.\n",
         "BEAM sidecar joined to native PID 9999.\n",
+        padded_bad.as_str(),
     ] {
         std::fs::write(beam.join("join-status.txt"), bad_status).unwrap();
         assert!(
             analyze(root, "beam_samples").is_err(),
             "expected rejection for {bad_status:?}"
+        );
+        assert!(
+            analyze(&beam, "beam_samples").is_err(),
+            "expected direct beam/ rejection for {bad_status:?}"
         );
     }
     std::fs::write(
