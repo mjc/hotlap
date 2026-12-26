@@ -61,6 +61,8 @@ pub struct MeasurementSeries {
     pub raw_refs: Vec<RawRecordRef>,
     #[serde(default)]
     pub observations: Vec<SeriesObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beam: Option<crate::beam::capture::BeamSeriesMeta>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -74,6 +76,12 @@ pub enum MeasurementQuantity {
     AllocationBytes,
     AllocationCount,
     RetainedBytes,
+    Reductions,
+    MailboxDepth,
+    GcCount,
+    GcWords,
+    VmMemoryBytes,
+    RefcBinaryBytes,
     SyscallTime,
     SyscallCount,
     CpuCycles,
@@ -93,6 +101,12 @@ impl MeasurementQuantity {
             Self::AllocationBytes => "allocation_bytes",
             Self::AllocationCount => "allocation_count",
             Self::RetainedBytes => "retained_bytes",
+            Self::Reductions => "reductions",
+            Self::MailboxDepth => "mailbox_depth",
+            Self::GcCount => "gc_count",
+            Self::GcWords => "gc_words",
+            Self::VmMemoryBytes => "vm_memory_bytes",
+            Self::RefcBinaryBytes => "refc_binary_bytes",
             Self::SyscallTime => "syscall_time",
             Self::SyscallCount => "syscall_count",
             Self::CpuCycles => "cpu_cycles",
@@ -110,6 +124,8 @@ pub enum MeasurementUnit {
     Milliseconds,
     Seconds,
     Bytes,
+    Words,
+    Reductions,
     Count,
     Cycles,
     Samples,
@@ -125,6 +141,8 @@ impl MeasurementUnit {
             Self::Milliseconds => "milliseconds",
             Self::Seconds => "seconds",
             Self::Bytes => "bytes",
+            Self::Words => "words",
+            Self::Reductions => "reductions",
             Self::Count => "count",
             Self::Cycles => "cycles",
             Self::Samples => "samples",
@@ -354,6 +372,20 @@ pub enum ExecutionUnit {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    BeamProcess {
+        pid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        registered_name: Option<String>,
+    },
+    BeamScheduler {
+        scheduler_class: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scheduler_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
+    },
     Unknown,
 }
 
@@ -394,6 +426,26 @@ impl ExecutionUnit {
                         (Some(left), Some(right)) if left != right
                     )
             }
+            (
+                Self::BeamProcess {
+                    pid: a, node: n1, ..
+                },
+                Self::BeamProcess {
+                    pid: b, node: n2, ..
+                },
+            ) => n1 == n2 && a.trim() != b.trim() && !a.trim().is_empty() && !b.trim().is_empty(),
+            (
+                Self::BeamScheduler {
+                    scheduler_class: c1,
+                    scheduler_id: Some(i1),
+                    node: n1,
+                },
+                Self::BeamScheduler {
+                    scheduler_class: c2,
+                    scheduler_id: Some(i2),
+                    node: n2,
+                },
+            ) => n1 == n2 && (c1 != c2 || i1 != i2),
             _ => false,
         }
     }
@@ -1005,6 +1057,7 @@ impl CaptureRecord {
     ///
     /// # Errors
     /// Returns a [`SumRejection`] describing why the selected series cannot be summed safely.
+    #[allow(clippy::too_many_lines)]
     pub fn try_sum_series(&self, series_ids: &[&str]) -> Result<SeriesSum, SumRejection> {
         self.validate().map_err(SumRejection::InvalidCapture)?;
         if series_ids.is_empty() {
@@ -1032,7 +1085,10 @@ impl CaptureRecord {
             check_pair_compatible(first, right)?;
             for left in &selected[..idx] {
                 match left.quantity {
-                    MeasurementQuantity::RetainedBytes => {
+                    MeasurementQuantity::RetainedBytes
+                    | MeasurementQuantity::MailboxDepth
+                    | MeasurementQuantity::VmMemoryBytes
+                    | MeasurementQuantity::RefcBinaryBytes => {
                         let simultaneous_disjoint_processes =
                             left.process.is_disjoint_from(&right.process)
                                 && left.clock.is_comparable_monotonic()
@@ -1468,6 +1524,7 @@ fn validate_summable_series(series: &MeasurementSeries) -> Result<(), SumRejecti
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn check_pair_compatible(
     left: &MeasurementSeries,
     right: &MeasurementSeries,
@@ -1566,6 +1623,25 @@ fn check_pair_compatible(
             first_id: left.id.clone(),
             second_id: right.id.clone(),
         });
+    }
+    if let (Some(b1), Some(b2)) = (&left.beam, &right.beam)
+        && let Err(err) = crate::beam::capture::check_beam_pair_compatible(b1, b2)
+    {
+        return match err {
+            crate::beam::capture::BeamAggregationRejection::NonAdditiveGauge => {
+                Err(SumRejection::NonAdditiveQuantity {
+                    first_id: left.id.clone(),
+                    second_id: right.id.clone(),
+                    quantity: left.quantity,
+                })
+            }
+            other => Err(SumRejection::IncompatibleRuntime {
+                first_id: left.id.clone(),
+                second_id: right.id.clone(),
+                first: Some(other.to_string()),
+                second: None,
+            }),
+        };
     }
     Ok(())
 }
@@ -1802,6 +1878,7 @@ fn legacy_perf_series(
         },
         raw_refs,
         observations: Vec::new(),
+        beam: None,
     }
 }
 
@@ -1956,6 +2033,7 @@ fn legacy_xctrace_series(
         },
         raw_refs,
         observations: Vec::new(),
+        beam: None,
     }
 }
 
@@ -2037,6 +2115,7 @@ fn legacy_async_series(
         },
         raw_refs: raw_refs.clone(),
         observations: Vec::new(),
+        beam: None,
     }];
     if let Some(dual) = dual_completion {
         series.push(legacy_os_threads_companion(
@@ -2096,6 +2175,7 @@ fn legacy_os_threads_companion(
         },
         raw_refs,
         observations: Vec::new(),
+        beam: None,
     }
 }
 
@@ -2187,6 +2267,7 @@ fn legacy_fallback_series(
         },
         raw_refs,
         observations: Vec::new(),
+        beam: None,
     }
 }
 
@@ -2808,6 +2889,7 @@ impl CaptureRecord {
                 },
                 raw_refs: lane_raw_refs,
                 observations: Vec::new(),
+        beam: None,
             }
         };
         let sched_notes = if excluded_unreliable > 0 {

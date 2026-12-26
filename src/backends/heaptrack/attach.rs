@@ -32,14 +32,14 @@ pub(super) struct HeaptrackAssets {
     pub(super) inject_lib: PathBuf,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CompressorKind {
     Zstd,
     Gzip,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 impl CompressorKind {
     const fn extension(self) -> &'static str {
         match self {

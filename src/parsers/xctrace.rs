@@ -319,6 +319,7 @@ pub struct ThreadTimes {
     pub terminal_blocked_ns: u64,
     pub capture_end_blocked_ns: u64,
     pub wake_delay_runnable_ns: u64,
+    pub idle_ns: u64,
     pub unknown_ns: u64,
     pub terminated_ns: u64,
 }
@@ -351,6 +352,7 @@ pub struct BlockedBoundarySummary {
     pub unit: &'static str,
     pub raw_blocked: IntervalTotal,
     pub excluded_zero_origin_blocked: IntervalTotal,
+    pub excluded_idle: IntervalTotal,
     pub excluded_unknown: IntervalTotal,
     pub excluded_terminated: IntervalTotal,
     pub charged_blocked: IntervalTotal,
@@ -377,6 +379,7 @@ impl Default for BlockedBoundarySummary {
             unit: "nanoseconds",
             raw_blocked: IntervalTotal::new("all_target_blocked_intervals"),
             excluded_zero_origin_blocked: IntervalTotal::new("zero_origin_launch_suspension"),
+            excluded_idle: IntervalTotal::new("idle_thread_state"),
             excluded_unknown: IntervalTotal::new("unobserved_thread_state"),
             excluded_terminated: IntervalTotal::new("post_exit_terminated"),
             charged_blocked: IntervalTotal::new("post_origin_blocked_intervals"),
@@ -467,6 +470,7 @@ impl ThreadStates {
             "pid {} blocked: {} ns\n\
              raw blocked: {} ns ({} intervals)\n\
              excluded zero-origin launch suspension: {} ns ({} intervals; {})\n\
+             excluded idle: {} ns ({} intervals; {})\n\
              excluded unknown: {} ns ({} intervals; {})\n\
              excluded terminated: {} ns ({} intervals; {})\n\
              charged blocked (summed across threads): {} ns ({} intervals)\n\
@@ -481,6 +485,9 @@ impl ThreadStates {
             b.excluded_zero_origin_blocked.ns,
             b.excluded_zero_origin_blocked.intervals,
             b.excluded_zero_origin_blocked.reason,
+            b.excluded_idle.ns,
+            b.excluded_idle.intervals,
+            b.excluded_idle.reason,
             b.excluded_unknown.ns,
             b.excluded_unknown.intervals,
             b.excluded_unknown.reason,
@@ -532,7 +539,7 @@ impl ThreadStates {
         for t in &self.threads {
             let _ = writeln!(
                 text,
-                "tid {} blocked={} runnable={} preempted={} running={} interrupted={} raw_blocked={} zero_origin={} terminal={} capture_end={} wake_delay={} unknown={} terminated={} ns",
+                "tid {} blocked={} runnable={} preempted={} running={} interrupted={} raw_blocked={} zero_origin={} terminal={} capture_end={} wake_delay={} idle={} unknown={} terminated={} ns",
                 t.tid,
                 t.blocked_ns,
                 t.runnable_ns,
@@ -544,6 +551,7 @@ impl ThreadStates {
                 t.terminal_blocked_ns,
                 t.capture_end_blocked_ns,
                 t.wake_delay_runnable_ns,
+                t.idle_ns,
                 t.unknown_ns,
                 t.terminated_ns,
             );
@@ -559,6 +567,7 @@ enum ThreadIntervalState {
     Preempted,
     Running,
     Interrupted,
+    Idle,
     Unknown,
     Terminated,
 }
@@ -603,6 +612,7 @@ fn collect_thread_timelines(
             "Preempted" => ThreadIntervalState::Preempted,
             "Running" => ThreadIntervalState::Running,
             "Interrupted" => ThreadIntervalState::Interrupted,
+            "Idle" => ThreadIntervalState::Idle,
             "Unknown" => ThreadIntervalState::Unknown,
             "Terminated" => ThreadIntervalState::Terminated,
             _ => return Err(format!("unsupported xctrace thread state {state_text}")),
@@ -768,6 +778,12 @@ fn record_other_state(
                 "xctrace thread time overflow",
             )
         }
+        ThreadIntervalState::Idle => {
+            boundaries
+                .excluded_idle
+                .add(ns, "xctrace idle time overflow")?;
+            add_ns(&mut thread.idle_ns, ns, "xctrace thread time overflow")
+        }
         ThreadIntervalState::Unknown => {
             boundaries
                 .excluded_unknown
@@ -814,7 +830,9 @@ fn parse_thread_states_inner(
             // Trace padding before a thread starts or after it exits is not
             // part of the observed target lifetime.
             let active = match item.state {
-                ThreadIntervalState::Unknown | ThreadIntervalState::Terminated => false,
+                ThreadIntervalState::Idle
+                | ThreadIntervalState::Unknown
+                | ThreadIntervalState::Terminated => false,
                 ThreadIntervalState::Blocked => item.start_ns != 0,
                 _ => true,
             };

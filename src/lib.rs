@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod artifacts;
 pub mod backends;
+pub mod beam;
 pub mod benchmarks;
 pub mod capture;
 pub mod cargo_cli;

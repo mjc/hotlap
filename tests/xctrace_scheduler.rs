@@ -251,3 +251,26 @@ fn treats_mixed_blocked_and_sentinel_stack_collision_as_conflict() {
     assert_eq!(report.conflicting_state.ns, 300);
     assert_eq!(report.folded_total_ns, 700);
 }
+
+#[test]
+fn excludes_idle_thread_state_without_charging_blocked_or_unknown() {
+    let xml = r#"<table>
+        <row><start-time>0</start-time><thread id="t1"><tid>1</tid><process id="p"><pid>77</pid></process></thread><thread-state>Idle</thread-state><duration>500</duration><process ref="p"/></row>
+        <row><start-time>500</start-time><thread ref="t1"/><thread-state>Running</thread-state><duration>120</duration><process ref="p"/></row>
+        <row><start-time>620</start-time><thread ref="t1"/><thread-state>Blocked</thread-state><duration>300</duration><process ref="p"/></row>
+        <row><start-time>920</start-time><thread ref="t1"/><thread-state>Idle</thread-state><duration>200</duration><process ref="p"/></row>
+    </table>"#;
+
+    let states = parse_thread_states(xml, 77).unwrap();
+    assert_eq!(states.total_blocked_ns, 300);
+    assert_eq!(states.boundaries.excluded_idle.ns, 700);
+    assert_eq!(states.boundaries.excluded_idle.intervals, 2);
+    assert_eq!(states.boundaries.excluded_unknown.ns, 0);
+    assert_eq!(states.boundaries.active_span_ns, 420);
+    assert_eq!(states.threads[0].idle_ns, 700);
+    assert!(
+        states
+            .text()
+            .contains("excluded idle: 700 ns (2 intervals; idle_thread_state)")
+    );
+}
