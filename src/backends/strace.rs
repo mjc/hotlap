@@ -17,7 +17,7 @@ pub fn build_strace_command(
 ) -> CommandSpec {
     CommandSpec::new("strace")
         .recording()
-        .args(["-f", "-ttt", "-T", "-o"])
+        .args(["-f", "-ttt", "-T", "-e", "raw=execve,execveat", "-o"])
         .arg(output.display().to_string())
         .arg("--")
         .args(profiled_command)
@@ -33,16 +33,27 @@ struct SyscallProfileSummary<'a> {
     #[serde(flatten)]
     totals: &'a crate::parsers::strace::StraceSummary,
     syscalls: Vec<SyscallLatency>,
+    collector_clarity: &'a crate::beam::diagnostics::CollectorAvailabilitySummary,
 }
 
 pub(super) fn write_syscalls(
     layout: &ArtifactLayout,
     totals: &crate::parsers::strace::StraceSummary,
 ) -> BackendResult<()> {
+    let clarity = crate::beam::diagnostics::CollectorAvailabilitySummary::strace_syscalls();
+    write_syscalls_with_clarity(layout, totals, &clarity)
+}
+
+pub(super) fn write_syscalls_with_clarity(
+    layout: &ArtifactLayout,
+    totals: &crate::parsers::strace::StraceSummary,
+    collector_clarity: &crate::beam::diagnostics::CollectorAvailabilitySummary,
+) -> BackendResult<()> {
     std::fs::write(layout.summary_txt(), render_strace_summary_text(totals))?;
     let summary = SyscallProfileSummary {
         totals,
         syscalls: rank_syscalls(totals, 20).syscalls,
+        collector_clarity,
     };
     std::fs::write(
         layout.summary_json(),
@@ -63,6 +74,12 @@ where
 {
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
         validate_controls(request)?;
+        if crate::beam::detect::command_contains_cookie_argument(&request.command) {
+            return Err(
+                "refusing to launch cookie-bearing command via strace because execve arguments are recorded into the raw trace"
+                    .into(),
+            );
+        }
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
         let tool_versions = resolve_required_tools(self.runner, &[STRACE])?;
@@ -71,11 +88,14 @@ where
         let raw_strace = layout.raw_profile("strace");
         let command = build_strace_command(&raw_strace, request.command.clone()).capture_output();
         let output = self.runner.run(&command)?;
-        std::fs::write(layout.stdout_log(), &output.stdout)?;
-        std::fs::write(layout.stderr_log(), &output.stderr)?;
+        crate::beam::detect::write_log(layout.stdout_log(), &output.stdout)?;
+        crate::beam::detect::write_log(layout.stderr_log(), &output.stderr)?;
         std::fs::write(
             layout.command_txt(),
-            format!("{}\n", request.command.join(" ")),
+            format!(
+                "{}\n",
+                crate::beam::detect::safe_command_line(&request.command)
+            ),
         )?;
 
         let recorder_failed = !output.succeeded_or_interrupted();
@@ -85,7 +105,7 @@ where
                 output.status_code,
                 String::from_utf8_lossy(&output.stderr)
             );
-            std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
+            crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"))?;
             return Err(error.into());
         }
 
@@ -93,7 +113,7 @@ where
         let summary = parse_strace_summary(&raw_output);
         write_syscalls(&layout, &summary)?;
         if recorder_failed {
-            std::fs::write(
+            crate::beam::detect::write_log(
                 layout.tool_errors_log(),
                 format!(
                     "strace exited with {:?}: {}\n",
@@ -102,18 +122,12 @@ where
                 ),
             )?;
         } else if !output.stderr.is_empty() {
-            std::fs::write(layout.tool_errors_log(), &output.stderr)?;
+            crate::beam::detect::write_log(layout.tool_errors_log(), &output.stderr)?;
         } else {
-            std::fs::write(layout.tool_errors_log(), "")?;
+            crate::beam::detect::write_log(layout.tool_errors_log(), "")?;
         }
 
-        let mut diagnostics = vec!["strace executed".to_string()];
-        if recorder_failed {
-            diagnostics.push(format!(
-                "strace exited with {:?}; raw trace artifacts were preserved",
-                output.status_code
-            ));
-        }
+        let diagnostics = strace_diagnostics(recorder_failed, output.status_code);
 
         let mut manifest = RunManifest {
             name: request.name.clone(),
@@ -157,6 +171,19 @@ where
             completion,
         })
     }
+}
+
+fn strace_diagnostics(recorder_failed: bool, status_code: Option<i32>) -> Vec<String> {
+    let mut diagnostics = vec![
+        "strace executed".to_string(),
+        crate::beam::diagnostics::CollectorAvailabilitySummary::strace_syscalls().diagnostic_note,
+    ];
+    if recorder_failed {
+        diagnostics.push(format!(
+            "strace exited with {status_code:?}; raw trace artifacts were preserved"
+        ));
+    }
+    diagnostics
 }
 
 fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {

@@ -179,6 +179,7 @@ fn native_plus_jfr_capture() -> CaptureRecord {
                 uncertainty: None,
             },
         ],
+        beam: None,
     };
 
     let jfr_exec = MeasurementSeries {
@@ -268,6 +269,7 @@ fn native_plus_jfr_capture() -> CaptureRecord {
                 uncertainty: None,
             },
         ],
+        beam: None,
     };
 
     let denied_offcpu = MeasurementSeries {
@@ -309,6 +311,7 @@ fn native_plus_jfr_capture() -> CaptureRecord {
         },
         raw_refs: Vec::new(),
         observations: Vec::new(),
+        beam: None,
     };
 
     CaptureRecord {
@@ -395,6 +398,7 @@ fn disjoint_series_fixture() -> CaptureRecord {
         },
         raw_refs: Vec::new(),
         observations: Vec::new(),
+        beam: None,
     };
     let sampled = || CollectionMethod::Sampled {
         mechanism: "perf_event".to_owned(),

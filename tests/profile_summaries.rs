@@ -49,10 +49,12 @@ fn profile_summary_uses_real_threads_and_sparse_timestamp_buckets() {
 #[test]
 fn profile_summary_does_not_invent_timing_and_rejects_zero_bucket_width() {
     let input = PerfSummary {
+        beam_pids: std::collections::BTreeSet::from([42]),
         sample_stacks: vec![sample(11, None, 3)],
         ..PerfSummary::default()
     };
     let summary = summarize_perf_summary(&input, 1_000, 1).unwrap();
+    assert_eq!(summary.beam_pids, vec![42]);
     assert_eq!(summary.timeline.duration_ns, None);
     assert_eq!(
         summary.timeline.buckets,

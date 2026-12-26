@@ -117,6 +117,7 @@ impl ProfileAggregate {
         });
         threads.truncate(limit);
         PerfProfileSummary {
+            beam_pids: metadata.beam_pids.iter().copied().collect(),
             total_samples: self.total_samples,
             weighted_samples: self.weighted_samples,
             lost_records: metadata.lost_records,

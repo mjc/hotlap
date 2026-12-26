@@ -89,7 +89,7 @@ impl AsyncCollector for HstlBackend {
         let command_line = if request.command.is_empty() {
             "dual capture: OS worker-thread recorder owns the workload".to_owned()
         } else {
-            request.command.join(" ")
+            crate::beam::detect::safe_command_line(&request.command)
         };
         std::fs::write(layout.command_txt(), format!("{command_line}\n"))?;
         let manifest = dual_manifest(request, &layout, self.runtime())?;
@@ -130,13 +130,16 @@ impl HstlBackend {
             .env(RUNTIME_METRICS_LOG_ENV, metrics_path.display().to_string())
             .capture_output();
         let output = runner.run(&command)?;
-        std::fs::write(layout.stdout_log(), &output.stdout)?;
-        std::fs::write(layout.stderr_log(), &output.stderr)?;
+        crate::beam::detect::write_log(layout.stdout_log(), &output.stdout)?;
+        crate::beam::detect::write_log(layout.stderr_log(), &output.stderr)?;
         std::fs::write(
             layout.command_txt(),
-            format!("{}\n", request.command.join(" ")),
+            format!(
+                "{}\n",
+                crate::beam::detect::safe_command_line(&request.command)
+            ),
         )?;
-        std::fs::write(layout.tool_errors_log(), &output.stderr)?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), &output.stderr)?;
         let cancellation = runner.cancellation_signal();
         let completion = completion_for(output.status_code, cancellation);
         let manifest = hstl_manifest(

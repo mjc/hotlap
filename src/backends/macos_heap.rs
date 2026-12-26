@@ -8,6 +8,7 @@ use crate::backends::{
     BackendResult, ProfileCompletion, ProfileRequest, ProfileResult, ProfilerBackend,
     WorkloadOutcome,
 };
+use crate::beam::memory::{DIRECT_EMULATOR_HINT, HeapCookieRedaction};
 use crate::manifest::{BackendName, RunManifest};
 use crate::process::{CommandOutput, CommandRunner, CommandSpec};
 use crate::summary::heap::HeapProfileSummary;
@@ -30,24 +31,47 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
         }
         let tool_versions = resolve_required_tools(self.0, &[LEAKS, MALLOC_HISTORY])?;
         layout.prepare()?;
-        let graph = layout.raw_profile("memgraph");
+        let cookies = HeapCookieRedaction::new(&request.command);
+        let private = cookies
+            .sensitive()
+            .then(|| {
+                tempfile::Builder::new()
+                    .prefix("hotlap-memgraph-")
+                    .tempdir()
+            })
+            .transpose()?;
+        let graph = private.as_ref().map_or_else(
+            || layout.raw_profile("memgraph"),
+            |dir| dir.path().join("profile.raw.memgraph"),
+        );
         let events = layout.raw_profile("malloc_history");
-        let recorded = record_and_capture(self.0, request, &layout, &graph)?;
-        let heap_summary = summarize_graph(
+        let recorded = record_and_capture(self.0, request, &layout, &graph, &cookies)?;
+        let (heap_summary, unmatched) = summarize_graph(
             self.0,
             &layout,
             &graph,
             &events,
             &recorded.capture_output.stderr,
+            &cookies,
         )?;
         let final_cancellation = self
             .0
             .cancellation_signal()
             .or(recorded.cancellation_signal);
         let mut artifacts = layout.standard_manifest_artifacts();
-        artifacts.extend([graph, events, layout.raw_profile("leaks")]);
-        let diagnostics =
+        artifacts.extend([events, layout.raw_profile("leaks")]);
+        if private.is_none() {
+            artifacts.push(graph);
+        }
+        let mut diagnostics =
             completion_diagnostics(recorded.workload_output.status_code, final_cancellation);
+        if unmatched > 0 {
+            diagnostics.push(partial_history_note(unmatched));
+        }
+        if private.is_some() {
+            diagnostics
+                .push("Raw memgraph withheld because it can contain cookie arguments.".to_owned());
+        }
         let mut manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
@@ -78,8 +102,15 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
             workload: workload_outcome,
             cancellation_signal: final_cancellation,
         };
-        crate::capture::CaptureRecord::from_macos_heap(&manifest, &heap_summary, completion)
-            .publish_manifest_and_capture(&layout, &mut manifest)?;
+        let mut capture =
+            crate::capture::CaptureRecord::from_macos_heap(&manifest, &heap_summary, completion);
+        if unmatched > 0
+            && let Some(series) = capture.series.first_mut()
+        {
+            series.coverage.status = crate::capture::CoverageStatus::Partial;
+            series.coverage.notes.push(partial_history_note(unmatched));
+        }
+        capture.publish_manifest_and_capture(&layout, &mut manifest)?;
         Ok(ProfileResult {
             layout,
             manifest,
@@ -95,11 +126,13 @@ struct RecordedHeapRun {
     _stack_log_dir: tempfile::TempDir,
 }
 
+#[allow(clippy::too_many_lines)]
 fn record_and_capture(
     runner: &impl CommandRunner,
     request: &ProfileRequest,
     layout: &ArtifactLayout,
     graph: &std::path::Path,
+    cookies: &HeapCookieRedaction,
 ) -> BackendResult<RecordedHeapRun> {
     let stack_log_dir = tempfile::Builder::new().prefix("hotlap-msl-").tempdir()?;
     let (program, args) = request
@@ -118,16 +151,34 @@ fn record_and_capture(
         )
         .env("DYLD_INSERT_LIBRARIES", dyld_insert)
         .interactive();
-    let workload = if request.json {
+    let launcher = crate::beam::detect::classify_launch_hint(&request.command);
+    let strict_beam_launcher = matches!(
+        launcher,
+        Some(
+            crate::beam::detect::BeamLaunchHint::Erl
+                | crate::beam::detect::BeamLaunchHint::Elixir
+                | crate::beam::detect::BeamLaunchHint::Iex
+                | crate::beam::detect::BeamLaunchHint::Escript
+                | crate::beam::detect::BeamLaunchHint::MixTest
+                | crate::beam::detect::BeamLaunchHint::MixPhxServer
+                | crate::beam::detect::BeamLaunchHint::MixOther
+        )
+    );
+    let workload = if request.json || cookies.sensitive() {
         workload.capture_output()
     } else {
         workload
     };
     let mut capture_result: Option<std::io::Result<CommandOutput>> = None;
+    let mut skipped_launcher_stop = false;
     let mut on_stop = |pid: u32| {
         // Capture only on the first SIGSTOP so repeated stops cannot overwrite
         // the initial memgraph; process.rs still resumes the leader with SIGCONT.
         if capture_result.is_some() {
+            return Ok(());
+        }
+        if strict_beam_launcher && !stopped_beam_emulator(pid) {
+            skipped_launcher_stop = true;
             return Ok(());
         }
         let capture = CommandSpec::new("leaks")
@@ -138,14 +189,46 @@ fn record_and_capture(
         capture_result = Some(runner.run(&capture));
         Ok(())
     };
-    let workload_output = runner.run_with_stop_hook(&workload, &mut on_stop)?;
-    let cancellation_signal = runner.cancellation_signal();
     std::fs::write(
         layout.command_txt(),
-        format!("{}\n", request.command.join(" ")),
+        format!(
+            "{}\n",
+            crate::beam::detect::safe_command_line(&request.command)
+        ),
     )?;
-    std::fs::write(layout.stdout_log(), &workload_output.stdout)?;
-    std::fs::write(layout.stderr_log(), &workload_output.stderr)?;
+    let log_failure = |detail: &str,
+                       skipped_launcher_stop: bool|
+     -> BackendResult<RecordedHeapRun> {
+        let mut safe = cookies.text(detail);
+        if let Some(launcher) = launcher {
+            let lifecycle = if skipped_launcher_stop {
+                " A stop from an unverified launcher image was skipped."
+            } else {
+                ""
+            };
+            let _ = std::fmt::Write::write_fmt(
+                &mut safe,
+                format_args!(
+                    "\nBEAM launcher ({}). The launched process must reach the libLeaksAtExit stop in a verified beam.smp image; the DYLD hook can be lost at an exec boundary, and a child VM may stop outside the launched process.{lifecycle} {DIRECT_EMULATOR_HINT}",
+                    launcher.as_str()
+                ),
+            );
+        }
+        crate::beam::detect::write_log(layout.tool_errors_log(), format!("{safe}\n"))?;
+        Err(safe.into())
+    };
+    let workload_output = match runner.run_with_stop_hook(&workload, &mut on_stop) {
+        Ok(output) => output,
+        Err(error) => {
+            return log_failure(
+                &format!("macos heap workload launch failed: {error}"),
+                skipped_launcher_stop,
+            );
+        }
+    };
+    let cancellation_signal = runner.cancellation_signal();
+    cookies.write_log(layout.stdout_log(), &workload_output.stdout)?;
+    cookies.write_log(layout.stderr_log(), &workload_output.stderr)?;
 
     let capture_output = match capture_result {
         Some(Ok(capture)) => capture,
@@ -162,17 +245,23 @@ fn record_and_capture(
                     workload_output.status_code,
                 )
             };
-            std::fs::write(layout.tool_errors_log(), format!("{detail}\n"))?;
-            return Err(detail.into());
+            return log_failure(&detail, skipped_launcher_stop);
         }
         None => {
-            let detail = missing_capture_error(
+            let mut detail = missing_capture_error(
                 workload_output.status_code,
                 cancellation_signal,
                 &workload_output.stderr,
             );
-            std::fs::write(layout.tool_errors_log(), format!("{detail}\n"))?;
-            return Err(detail.into());
+            if launcher.is_some()
+                && String::from_utf8_lossy(&workload_output.stderr)
+                    .contains("erl_child_setup: failed with error 9")
+            {
+                detail.push_str(
+                    "\nOTP child setup reported a bad file descriptor under malloc stack logging. For a runtime-only capture, build the application outside the capture before profiling the emulator.",
+                );
+            }
+            return log_failure(&detail, skipped_launcher_stop);
         }
     };
     if capture_output.status_code != Some(0) || !graph.is_file() {
@@ -182,13 +271,12 @@ fn record_and_capture(
             workload_output.status_code,
             String::from_utf8_lossy(&capture_output.stderr).trim()
         );
-        std::fs::write(layout.tool_errors_log(), format!("{detail}\n"))?;
-        return Err(detail.into());
+        return log_failure(&detail, skipped_launcher_stop);
     }
     if let Err(error) = ensure_uncompacted_stderr(&String::from_utf8_lossy(&workload_output.stderr))
         .and_then(|()| ensure_uncompacted_stderr(&String::from_utf8_lossy(&capture_output.stderr)))
     {
-        std::fs::write(layout.tool_errors_log(), error.to_string())?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), error.to_string())?;
         return Err(error);
     }
     Ok(RecordedHeapRun {
@@ -197,6 +285,31 @@ fn record_and_capture(
         cancellation_signal,
         _stack_log_dir: stack_log_dir,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn stopped_beam_emulator(pid: u32) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    let mut path = [0_u8; 4096];
+    // SAFETY: the buffer is writable for its full length during proc_pidpath.
+    let length = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), 4096) };
+    if length <= 0 {
+        return false;
+    }
+    let Some(end) = path.iter().position(|byte| *byte == 0) else {
+        return false;
+    };
+    let executable = std::path::Path::new(OsStr::from_bytes(&path[..end]));
+    crate::beam::detect::is_verified_beam_executable(executable)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stopped_beam_emulator(_pid: u32) -> bool {
+    false
 }
 
 fn completion_diagnostics(
@@ -270,43 +383,54 @@ fn missing_capture_error(
     }
 }
 
+fn partial_history_note(unmatched: u64) -> String {
+    format!(
+        "Partial allocation history. {unmatched} unmatched FREE events. Peak live bytes are unavailable."
+    )
+}
+
 fn summarize_graph(
     runner: &impl CommandRunner,
     layout: &ArtifactLayout,
     graph: &std::path::Path,
     events: &std::path::Path,
     capture_stderr: &[u8],
-) -> BackendResult<HeapProfileSummary> {
+    cookies: &HeapCookieRedaction,
+) -> BackendResult<(HeapProfileSummary, u64)> {
     let history = runner.run(
         &CommandSpec::new("malloc_history")
             .finalization()
             .arg(graph.display().to_string())
             .args(["-allEvents", "-noContent"]),
     )?;
-    std::fs::write(events, &history.stdout)?;
+    cookies.write_log(events, &history.stdout)?;
     if history.status_code != Some(0) {
         let mut diagnostics = capture_stderr.to_vec();
         diagnostics.extend_from_slice(&history.stderr);
-        std::fs::write(layout.tool_errors_log(), diagnostics)?;
-        return Err(format!(
-            "malloc_history failed (status {:?}): {}",
-            history.status_code,
-            String::from_utf8_lossy(&history.stderr)
-        )
-        .into());
+        cookies.write_log(layout.tool_errors_log(), &diagnostics)?;
+        return Err(cookies
+            .text(&format!(
+                "malloc_history failed (status {:?}): {}",
+                history.status_code,
+                String::from_utf8_lossy(&history.stderr)
+            ))
+            .into());
     }
-    let mut summary = parse_history(&String::from_utf8_lossy(&history.stdout))?;
+    let (mut summary, unmatched) = parse_history(&String::from_utf8_lossy(&history.stdout))
+        .inspect_err(|error| {
+            let _ = cookies.write_log(layout.tool_errors_log(), error.to_string().as_bytes());
+        })?;
     let report = runner.run(
         &CommandSpec::new("leaks")
             .finalization()
             .args(["--noContent", "-q"])
             .arg(graph.display().to_string()),
     )?;
-    std::fs::write(layout.raw_profile("leaks"), &report.stdout)?;
+    cookies.write_log(layout.raw_profile("leaks"), &report.stdout)?;
     let mut diagnostics = capture_stderr.to_vec();
     diagnostics.extend_from_slice(&history.stderr);
     diagnostics.extend_from_slice(&report.stderr);
-    std::fs::write(layout.tool_errors_log(), diagnostics)?;
+    cookies.write_log(layout.tool_errors_log(), &diagnostics)?;
     // leaks returns 1 for a successful scan with leaks, 0 for a clean scan.
     let leaked = leaked_bytes(&String::from_utf8_lossy(&report.stdout), report.status_code)?;
     summary.leaked_bytes = Some(leaked);
@@ -323,13 +447,18 @@ fn summarize_graph(
     let temporary = summary
         .temporary_allocations
         .map_or_else(|| "unknown".to_string(), |value| value.to_string());
+    let note = if unmatched > 0 {
+        format!("{}\n", partial_history_note(unmatched))
+    } else {
+        String::new()
+    };
     std::fs::write(
         layout.summary_txt(),
         format!(
-            "{totals}temporary memory allocations: {temporary} (process-wide adjacent ALLOC/FREE pairs)\nleaks reported: {leaked} bytes\n"
+            "{note}{totals}temporary memory allocations: {temporary} (process-wide adjacent ALLOC/FREE pairs)\nleaks reported: {leaked} bytes\n"
         ),
     )?;
-    Ok(summary)
+    Ok((summary, unmatched))
 }
 
 fn leaked_bytes(report: &str, status: Option<i32>) -> BackendResult<u64> {
@@ -411,8 +540,10 @@ fn parse_alloc_line(entry: &str) -> BackendResult<(u64, u64)> {
     Ok((start, size))
 }
 
-fn parse_history(text: &str) -> BackendResult<HeapProfileSummary> {
+fn parse_history(text: &str) -> BackendResult<(HeapProfileSummary, u64)> {
     let mut live = HashMap::new();
+    let mut unmatched = 0;
+    let mut freed = std::collections::HashSet::new();
     let mut current = 0_u64;
     let mut peak = 0_u64;
     let mut count = 0_u64;
@@ -440,6 +571,7 @@ fn parse_history(text: &str) -> BackendResult<HeapProfileSummary> {
         }
         if let Some(entry) = line.strip_prefix("ALLOC ") {
             let (addr, size) = parse_alloc_line(entry)?;
+            freed.remove(&addr);
             if live.insert(addr, size).is_some() {
                 return Err("duplicate live malloc_history address".into());
             }
@@ -455,9 +587,19 @@ fn parse_history(text: &str) -> BackendResult<HeapProfileSummary> {
                 .split_once(':')
                 .ok_or("invalid malloc_history FREE")?;
             let addr = address(start)?;
-            let size = live
-                .remove(&addr)
-                .ok_or("malloc_history FREE without allocation")?;
+            if !freed.insert(addr) {
+                return Err("duplicate malloc_history FREE without intervening allocation".into());
+            }
+            let Some(size) = live.remove(&addr) else {
+                // A complete native export can contain a deallocation of an
+                // object created before logging began. Its size is unknowable.
+                if !has_header {
+                    return Err("malloc_history FREE without allocation".into());
+                }
+                unmatched += 1;
+                last_alloc = None;
+                continue;
+            };
             current = current
                 .checked_sub(size)
                 .ok_or("malloc_history size underflow")?;
@@ -488,14 +630,17 @@ fn parse_history(text: &str) -> BackendResult<HeapProfileSummary> {
     if count == 0 {
         return Err("no heap allocations in malloc_history export".into());
     }
-    Ok(HeapProfileSummary {
-        total_allocations: Some(count),
-        peak_heap_bytes: Some(peak),
-        temporary_allocations: Some(temporary),
-        leaked_bytes: None,
-        peak_rss_bytes: None,
-        runtime_seconds: None,
-    })
+    Ok((
+        HeapProfileSummary {
+            total_allocations: Some(count),
+            peak_heap_bytes: (unmatched == 0).then_some(peak),
+            temporary_allocations: Some(temporary),
+            leaked_bytes: None,
+            peak_rss_bytes: None,
+            runtime_seconds: None,
+        },
+        unmatched,
+    ))
 }
 
 #[cfg(test)]
@@ -562,7 +707,8 @@ mod tests {
     #[test]
     fn parses_real_report_framing_and_rejects_truncation() {
         let full = "malloc_history Report Version:  2.0\nProcess: test [1]\n----\nVM_ALLOC 0x500-0x5ff [size=256]: vm\nALLOC 0x10-0x1f [size=16]: a\nVM_DEALLOC  0x500: vm\nFREE  0x10: release\nBinary Images:\n0x1000 - 0x2000 test\n";
-        let summary = super::parse_history(full).unwrap();
+        let (summary, unmatched) = super::parse_history(full).unwrap();
+        assert_eq!(unmatched, 0);
         assert_eq!(summary.total_allocations, Some(1));
         assert_eq!(summary.peak_heap_bytes, Some(16));
         assert_eq!(summary.temporary_allocations, Some(1));

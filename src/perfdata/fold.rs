@@ -1,3 +1,4 @@
+pub(crate) mod jit;
 mod metadata;
 mod perf_collapse;
 mod threads;
@@ -218,6 +219,8 @@ pub struct PerfSummary {
     pub comms_by_pid: BTreeMap<u32, String>,
     pub comms_by_tid: BTreeMap<u32, String>,
     pub mmaps: Vec<String>,
+    /// PIDs with executable user mappings whose image name matches a BEAM emulator.
+    pub beam_pids: std::collections::BTreeSet<u32>,
     /// Native unsigned wrapping sum of `PERF_RECORD_LOST` payloads.
     /// May overlap other loss counters; not a unique physical-loss estimate.
     pub lost_records: u64,
@@ -250,6 +253,8 @@ pub struct PerfSampleStack {
 }
 
 struct SessionState {
+    jit: jit::JitReplay,
+    beam_map_groups: BTreeSet<u32>,
     process_comms: BTreeMap<u32, String>,
     exec_process_comms: BTreeMap<u32, String>,
     thread_comms: BTreeMap<u32, ThreadComm>,
@@ -838,6 +843,17 @@ fn summarize_perfdata_source(
     Ok(summary)
 }
 
+fn record_mmap_beam_and_path(
+    summary: &mut PerfSummary,
+    pid: u32,
+    path: &str,
+    misc: u16,
+    prot: Option<u32>,
+) {
+    metadata::observe_beam_image_pid(&mut summary.beam_pids, pid, path, misc, prot);
+    summary.mmaps.push(path.to_owned());
+}
+
 fn summarize_record(
     summary: &mut PerfSummary,
     parsed_record: ParsedRecord,
@@ -875,7 +891,7 @@ fn summarize_record(
             Ok(())
         }
         ParsedRecord::Mmap(record) => {
-            summary.mmaps.push(record.path.clone());
+            record_mmap_beam_and_path(summary, record.pid, &record.path, source_misc, None);
             let build_id = header_build_ids
                 .get(&record.path)
                 .map(|id| id.bytes.clone());
@@ -898,7 +914,13 @@ fn summarize_record(
             )
         }
         ParsedRecord::Mmap2(record) => {
-            summary.mmaps.push(record.path.clone());
+            record_mmap_beam_and_path(
+                summary,
+                record.pid,
+                &record.path,
+                source_misc,
+                Some(record.prot),
+            );
             let build_id = header_build_ids
                 .get(&record.path)
                 .map(|id| id.bytes.clone());
@@ -908,7 +930,7 @@ fn summarize_record(
             Ok(())
         }
         ParsedRecord::Mmap2BuildId { misc, record } => {
-            summary.mmaps.push(record.path.clone());
+            record_mmap_beam_and_path(summary, record.pid, &record.path, misc, Some(record.prot));
             summary
                 .mmap_table
                 .insert_mmap2_build_id_with_misc(record, misc);
@@ -996,7 +1018,13 @@ pub fn fold_perfdata_file_with_options(
 ) -> Result<String, String> {
     let file = File::open(path).map_err(|error| format!("failed to open perf.data: {error}"))?;
     let mut folded = Vec::new();
-    write_folded_perfdata_from_file::<NoopSymbolResolver, _>(&file, options, None, &mut folded)?;
+    write_folded_perfdata_from_file::<NoopSymbolResolver, _>(
+        Some(path),
+        &file,
+        options,
+        None,
+        &mut folded,
+    )?;
     String::from_utf8(folded).map_err(|error| format!("folded output is not utf-8: {error}"))
 }
 
@@ -1007,6 +1035,7 @@ pub(crate) fn fold_perfdata_file_with_options_and_origin(
     let file = File::open(path).map_err(|error| format!("failed to open perf.data: {error}"))?;
     let mut folded = Vec::new();
     let first_sample_time = write_folded_perfdata_from_file_with_origin::<NoopSymbolResolver, _>(
+        None,
         &file,
         options,
         None,
@@ -1059,7 +1088,13 @@ where
     let file = File::open(path).map_err(|error| format!("failed to open perf.data: {error}"))?;
     let mut symbol_cache = SymbolFrameCache::new(symbol_resolver);
     let mut folded = Vec::new();
-    write_folded_perfdata_from_file(&file, options, Some(&mut symbol_cache), &mut folded)?;
+    write_folded_perfdata_from_file(
+        Some(path),
+        &file,
+        options,
+        Some(&mut symbol_cache),
+        &mut folded,
+    )?;
     String::from_utf8(folded).map_err(|error| format!("folded output is not utf-8: {error}"))
 }
 
@@ -1075,6 +1110,7 @@ where
     let mut symbol_cache = SymbolFrameCache::new(symbol_resolver);
     let mut folded = Vec::new();
     let first_sample_time = write_folded_perfdata_from_file_with_origin(
+        Some(path),
         &file,
         options,
         Some(&mut symbol_cache),
@@ -1096,7 +1132,7 @@ where
     W: IoWrite + ?Sized,
 {
     let file = File::open(path).map_err(|error| format!("failed to open perf.data: {error}"))?;
-    write_folded_perfdata_from_file::<NoopSymbolResolver, _>(&file, options, None, writer)
+    write_folded_perfdata_from_file::<NoopSymbolResolver, _>(None, &file, options, None, writer)
 }
 
 pub(crate) fn write_folded_perfdata_file_with_symbols<R, W>(
@@ -1111,7 +1147,7 @@ where
 {
     let file = File::open(path).map_err(|error| format!("failed to open perf.data: {error}"))?;
     let mut symbol_cache = SymbolFrameCache::new(symbol_resolver);
-    write_folded_perfdata_from_file(&file, options, Some(&mut symbol_cache), writer)
+    write_folded_perfdata_from_file(Some(path), &file, options, Some(&mut symbol_cache), writer)
 }
 
 pub(crate) fn write_inferno_perf_script_file_with_options<W>(
@@ -1123,7 +1159,7 @@ where
     W: IoWrite + ?Sized,
 {
     let file = File::open(path).map_err(|error| format!("failed to open perf.data: {error}"))?;
-    write_inferno_perf_script_from_file::<NoopSymbolResolver, _>(&file, options, None, writer)
+    write_inferno_perf_script_from_file::<NoopSymbolResolver, _>(None, &file, options, None, writer)
 }
 
 pub(crate) fn write_inferno_perf_script_file_with_symbols<R, W>(
@@ -1138,7 +1174,7 @@ where
 {
     let file = File::open(path).map_err(|error| format!("failed to open perf.data: {error}"))?;
     let mut symbol_cache = SymbolFrameCache::new(symbol_resolver);
-    write_inferno_perf_script_from_file(&file, options, Some(&mut symbol_cache), writer)
+    write_inferno_perf_script_from_file(Some(path), &file, options, Some(&mut symbol_cache), writer)
 }
 
 fn parse_record_with_context(record: PerfRecord<'_>) -> Result<ParsedRecord, String> {
@@ -1275,7 +1311,7 @@ fn collect_fold_counts_from_source_inner<R: SymbolResolver>(
     symbol_cache: Option<&mut SymbolFrameCache<'_, R>>,
     collect_origin: bool,
 ) -> Result<(FoldCounts, Option<u64>), String> {
-    if layouts_require_stream_parser(layouts) {
+    if state.jit.enabled() || layouts_require_stream_parser(layouts) {
         return if collect_origin {
             collect_stream_fold_counts_and_origin(
                 source,
@@ -1563,7 +1599,19 @@ fn is_perf_temporary_vdso_path(path: &str) -> bool {
         })
 }
 
-fn file_replay_state(file: &File) -> Result<(PerfHeader, SampleLayouts, SessionState), String> {
+pub(crate) fn beam_jit_capture_candidates(
+    path: &Path,
+) -> Result<Vec<(u32, Option<std::path::PathBuf>)>, String> {
+    let file = File::open(path).map_err(|error| format!("failed to open perf.data: {error}"))?;
+    let (header, bytes) = perfdata_header_from_file(&file)?;
+    let layouts = sample_layouts_from_file(&file, header, &bytes)?;
+    jit::capture_candidates(&file, header, &layouts)
+}
+
+fn file_replay_state(
+    jit_path: Option<&Path>,
+    file: &File,
+) -> Result<(PerfHeader, SampleLayouts, SessionState), String> {
     let (header, bytes) = perfdata_header_from_file(file)?;
     let file_len = usize::try_from(
         file.metadata()
@@ -1575,14 +1623,15 @@ fn file_replay_state(file: &File) -> Result<(PerfHeader, SampleLayouts, SessionS
     let layouts = sample_layouts_from_file(file, header, &bytes)?;
     let ids = header_build_ids_by_filename_from_file(file)?;
     let arch = perf_arch_from_header(header_arch_from_file(file, header, &bytes)?.as_deref());
-    Ok((
-        header,
-        layouts,
-        SessionState::new(ids).with_arch(arch).with_header(&bytes)?,
-    ))
+    let mut state = SessionState::new(ids).with_arch(arch).with_header(&bytes)?;
+    if let Some(path) = jit_path {
+        state.jit = jit::JitReplay::from_file(path, file, header, &layouts);
+    }
+    Ok((header, layouts, state))
 }
 
 fn write_folded_perfdata_from_file<R, W>(
+    jit_path: Option<&Path>,
     file: &File,
     options: FoldOptions,
     symbol_cache: Option<&mut SymbolFrameCache<'_, R>>,
@@ -1592,7 +1641,7 @@ where
     R: SymbolResolver,
     W: IoWrite + ?Sized,
 {
-    let (header, layouts, state) = file_replay_state(file)?;
+    let (header, layouts, state) = file_replay_state(jit_path, file)?;
     let counts = collect_fold_counts_from_source(
         &mut FileSource::new(file)?,
         header,
@@ -1605,6 +1654,7 @@ where
 }
 
 fn write_folded_perfdata_from_file_with_origin<R, W>(
+    jit_path: Option<&Path>,
     file: &File,
     options: FoldOptions,
     symbol_cache: Option<&mut SymbolFrameCache<'_, R>>,
@@ -1614,7 +1664,7 @@ where
     R: SymbolResolver,
     W: IoWrite + ?Sized,
 {
-    let (header, layouts, state) = file_replay_state(file)?;
+    let (header, layouts, state) = file_replay_state(jit_path, file)?;
     let (counts, first_sample_time) = collect_fold_counts_and_origin_from_source(
         &mut FileSource::new(file)?,
         header,
@@ -1628,6 +1678,7 @@ where
 }
 
 fn write_inferno_perf_script_from_file<R, W>(
+    jit_path: Option<&Path>,
     file: &File,
     options: FoldOptions,
     symbol_cache: Option<&mut SymbolFrameCache<'_, R>>,
@@ -1637,7 +1688,7 @@ where
     R: SymbolResolver,
     W: IoWrite + ?Sized,
 {
-    let (header, layouts, state) = file_replay_state(file)?;
+    let (header, layouts, state) = file_replay_state(jit_path, file)?;
     ensure_perfdata_has_event_data(header)?;
     let mut sink = SampleSink::new(
         state,
@@ -2123,11 +2174,13 @@ where
         accumulator: &mut SessionState,
         sample: &PreparedFoldSample,
     ) -> Result<(), String> {
+        let jit_sample = accumulator.jit.sample(sample.pid, sample.time);
         if sample.has_callchain {
             self.write_sample_header(accumulator, sample)?;
             let mut frame_resolver =
                 FoldFrameResolver::new(&mut accumulator.mmap_table, self.inline);
             frame_resolver.cookie_to_suppress = sample.cookie_to_suppress;
+            frame_resolver.jit_sample = jit_sample;
             frame_resolver.write_script_frames_for_stack(
                 sample.map_group(),
                 sample.frames,
@@ -2139,6 +2192,7 @@ where
             let mut frame_resolver =
                 FoldFrameResolver::new(&mut accumulator.mmap_table, self.inline);
             frame_resolver.cookie_to_suppress = sample.cookie_to_suppress;
+            frame_resolver.jit_sample = jit_sample;
             frame_resolver.write_inline_sample_frame_for_stack(
                 sample.map_group(),
                 sample.frames,
@@ -2590,6 +2644,8 @@ fn read_file_range(
 impl SessionState {
     fn new(header_build_ids: BTreeMap<String, RecordedBuildId>) -> Self {
         Self {
+            jit: jit::JitReplay::default(),
+            beam_map_groups: BTreeSet::new(),
             process_comms: BTreeMap::new(),
             exec_process_comms: BTreeMap::new(),
             thread_comms: BTreeMap::new(),
@@ -2633,6 +2689,7 @@ impl SessionState {
     fn release_retired_map_groups(&mut self) {
         for group in self.thread_maps.take_retired() {
             self.mmap_table.remove_pid_mappings(group);
+            self.beam_map_groups.remove(&group);
             self.unwind_states.remove(&group);
             self.mapping_cache = MappingResolveCache::default();
         }
@@ -2860,7 +2917,10 @@ impl SessionState {
                 apply_recorded_build_id(&mut self.mmap_table, &mut self.header_build_ids, event);
             }
             FoldRecord::Comm(record) => {
-                self.maps_for_thread(record.pid, record.tid);
+                let group = self.maps_for_thread(record.pid, record.tid);
+                if record.is_exec {
+                    self.beam_map_groups.remove(&group);
+                }
                 update_comm_tables(
                     &mut self.process_comms,
                     &mut self.exec_process_comms,
@@ -2872,6 +2932,13 @@ impl SessionState {
                 if record.pid != u32::MAX {
                     record.pid = self.maps_for_thread(record.pid, record.tid);
                 }
+                metadata::observe_beam_image_pid(
+                    &mut self.beam_map_groups,
+                    record.pid,
+                    &record.path,
+                    misc,
+                    None,
+                );
                 self.clear_mapping_dependent_unwind_memo(record.pid);
                 // map.c:map__new reuses the DSO populated from HEADER_BUILD_ID
                 // even for MMAP records, which carry no build ID themselves.
@@ -2887,6 +2954,13 @@ impl SessionState {
                 if record.pid != u32::MAX {
                     record.pid = self.maps_for_thread(record.pid, record.tid);
                 }
+                metadata::observe_beam_image_pid(
+                    &mut self.beam_map_groups,
+                    record.pid,
+                    &record.path,
+                    misc,
+                    Some(record.prot),
+                );
                 self.clear_mapping_dependent_unwind_memo(record.pid);
                 let build_id = self
                     .header_build_ids
@@ -2907,6 +2981,13 @@ impl SessionState {
                 if record.pid != u32::MAX {
                     record.pid = self.maps_for_thread(record.pid, record.tid);
                 }
+                metadata::observe_beam_image_pid(
+                    &mut self.beam_map_groups,
+                    record.pid,
+                    &record.path,
+                    misc,
+                    Some(record.prot),
+                );
                 self.clear_mapping_dependent_unwind_memo(record.pid);
                 self.mmap_table
                     .insert_mmap2_build_id_with_misc(record, misc);
@@ -3170,6 +3251,7 @@ fn prefetch_sample_symbols<R: SymbolResolver>(
 }
 
 struct FoldFrameResolver<'a> {
+    jit_sample: Option<jit::JitSample<'a>>,
     mmap_table: &'a mut MmapTable,
     inline: bool,
     cookie_to_suppress: Option<u64>,
@@ -3515,7 +3597,31 @@ impl<'a> FoldFrameResolver<'a> {
             mmap_table,
             inline,
             cookie_to_suppress: None,
+            jit_sample: None,
         }
+    }
+
+    fn jit_symbol(
+        &self,
+        frame: FoldFrame,
+        decision: &FrameMappingDecision<'_>,
+    ) -> Option<(&str, &'static str)> {
+        match frame {
+            FoldFrame::UserCallchain(_)
+            | FoldFrame::UserUnwind(_)
+            | FoldFrame::InlineCurrentIp(_)
+            | FoldFrame::SampleIp {
+                cpumode: PERF_RECORD_MISC_CPUMODE_USER,
+                ..
+            } => {}
+            _ => return None,
+        }
+        let path = match decision {
+            FrameMappingDecision::Mapped(mapping) => Some(mapping.display_path()),
+            FrameMappingDecision::Unknown => None,
+            FrameMappingDecision::KernelAddress | FrameMappingDecision::Address => return None,
+        };
+        self.jit_sample?.resolve(frame.address(), path)
     }
 
     fn mapping_decision(
@@ -3733,6 +3839,9 @@ impl<'a> FoldFrameResolver<'a> {
                 || self.mapping_decision(pid, frame, &mut mapping_cache),
                 FrameMappingDecision::Mapped,
             );
+        if let Some((name, dso)) = self.jit_symbol(frame, &decision) {
+            return write_perf_script_mapped_symbol_frame_fragment(writer, "", address, name, dso);
+        }
         match decision {
             FrameMappingDecision::Mapped(mapping) => {
                 write_perf_script_inline_mapped_decision_frame(
@@ -3787,6 +3896,9 @@ impl<'a> FoldFrameResolver<'a> {
         } else {
             self.mapping_decision(pid, frame, mapping_cache)
         };
+        if !is_cookie && let Some((name, dso)) = self.jit_symbol(frame, &decision) {
+            return write_perf_script_mapped_symbol_frame(writer, address, name, dso);
+        }
         match decision {
             FrameMappingDecision::Mapped(mapping) => {
                 write_perf_script_mapped_decision_frame(
@@ -3852,6 +3964,14 @@ impl<'a> FoldFrameResolver<'a> {
         R: SymbolResolver,
         W: IoWrite + ?Sized,
     {
+        // Try JIT before loading inline symbols for an anonymous mapping.
+        let frame = FoldFrame::UserUnwind(address);
+        if self.jit_sample.is_some()
+            && let Some((name, dso)) =
+                self.jit_symbol(frame, &self.mapping_decision(pid, frame, mapping_cache))
+        {
+            return write_perf_script_mapped_symbol_frame(writer, address, name, dso);
+        }
         if symbol_cache.is_none() {
             self.write_regular_script_frame(
                 pid,
@@ -4845,6 +4965,16 @@ fn prepare_parsed_sample_for_fold<'layout, 'frames>(
         extend_sample_ip_frame_like_perf_machine_resolve(frames, misc, sample.frames.clone());
     }
     append_perf_user_unwind_frames(accumulator, misc, event, sample, map_group, frames);
+    if frames.is_empty()
+        && map_group.is_some_and(|group| accumulator.beam_map_groups.contains(&group))
+        && let Some(address) = sample.sample_ip
+        && address != 0
+    {
+        frames.push(FoldFrame::SampleIp {
+            address,
+            cpumode: misc & PERF_RECORD_MISC_CPUMODE_MASK,
+        });
+    }
     PreparedFoldSample {
         pid: sample.pid,
         map_group: map_group.unwrap_or_default(),
@@ -5104,6 +5234,7 @@ fn unwind_object_stack_like_perf(
         regs,
         stack_bytes,
         context,
+        accumulator.jit.sample(sample.pid, sample.time),
     );
     accumulator.unwind_states.insert(pid_value, state);
     frames
@@ -5126,14 +5257,20 @@ fn unwind_object_frame_addresses_like_perf(
     regs: &PerfUserRegs,
     stack_bytes: &[u8],
     mut context: UserUnwindContext,
+    jit_sample: Option<jit::JitSample<'_>>,
 ) -> Vec<u64> {
     let mmap_table = memory.table;
     let unwind_debug_dir = memory.debug_dir;
     // perf's unwind__get_entries reports the module for the initial IP up front
     // (tools/perf/util/unwind-libdw.c): a hard report failure (scenario B)
     // abandons the whole unwind with zero entries.
-    match report_unwind_module_for_ip_like_perf(state, mmap_table, pid, regs.ip(), unwind_debug_dir)
-    {
+    let jit_leaf = is_jit_unwind_ip(jit_sample, mmap_table, pid, regs.ip());
+    let initial_module = if jit_leaf {
+        ReportModuleResult::NoDso
+    } else {
+        report_unwind_module_for_ip_like_perf(state, mmap_table, pid, regs.ip(), unwind_debug_dir)
+    };
+    match initial_module {
         ReportModuleResult::Failed => return Vec::new(),
         ReportModuleResult::NewlyReported | ReportModuleResult::AlreadyReported => {
             context.initial_ip_mapping = InitialIpMappingState::RecordedMappingLoaded;
@@ -5146,10 +5283,10 @@ fn unwind_object_frame_addresses_like_perf(
     // dwfl_frame.c:136-195 attaches architecture once, while getthread uses
     // these callbacks per sample. Without a module, attachment may be retried.
     if !state.architecture_attached {
-        if state.object_unwinder.module_count() == 0 {
+        if state.object_unwinder.module_count() == 0 && !jit_leaf {
             return Vec::new();
         }
-        state.architecture_attached = true;
+        state.architecture_attached = state.object_unwinder.module_count() != 0;
     }
 
     // unwind-libdw.c:84-85 succeeds with no user DSO. Once attachment is
@@ -5160,8 +5297,14 @@ fn unwind_object_frame_addresses_like_perf(
         return perf_accepted_object_unwind_frames(regs, true, Vec::new());
     }
 
-    let raw_frames =
-        unwind_reported_frame_addresses_like_perf(state, pid, memory, regs, stack_bytes);
+    let raw_frames = unwind_reported_frame_addresses_like_perf(
+        state,
+        pid,
+        memory,
+        regs,
+        stack_bytes,
+        jit_sample,
+    );
     // The iterator chooses CFI or EBL per frame. A seed-only vector may be a
     // decoded CFI stop, so it must not trigger a second architecture walk.
     let raw_frames = truncate_syscall_return_unwind_after_first_executable_frame(
@@ -5179,6 +5322,7 @@ fn unwind_reported_frame_addresses_like_perf(
     memory: &mut MappedMemory<'_>,
     regs: &PerfUserRegs,
     stack: &[u8],
+    jit_sample: Option<jit::JitSample<'_>>,
 ) -> Vec<u64> {
     let table = memory.table;
     let debug_dir = memory.debug_dir;
@@ -5191,14 +5335,17 @@ fn unwind_reported_frame_addresses_like_perf(
         // unwind-libdw.c:326 reports raw PC before activation lookup, ignoring
         // report failure. Activation lookup caches the next step only for
         // non-initial, non-signal frames (dwfl_frame_pc.c:43-59).
-        report_unwind_module_for_ip_like_perf(state, table, pid, cursor.raw_pc(), debug_dir);
+        if !is_jit_unwind_ip(jit_sample, table, pid, cursor.raw_pc()) {
+            report_unwind_module_for_ip_like_perf(state, table, pid, cursor.raw_pc(), debug_dir);
+        }
         let lookahead = cursor.requires_lookahead();
         if lookahead {
             state.object_unwinder.prepare_cursor(&mut cursor, &mut read);
         }
         let ip = cursor.entry_pc();
-        if report_unwind_module_for_ip_like_perf(state, table, pid, ip, debug_dir)
-            == ReportModuleResult::Failed
+        if !is_jit_unwind_ip(jit_sample, table, pid, ip)
+            && report_unwind_module_for_ip_like_perf(state, table, pid, ip, debug_dir)
+                == ReportModuleResult::Failed
         {
             break;
         }
@@ -5211,6 +5358,20 @@ fn unwind_reported_frame_addresses_like_perf(
         }
     }
     frames
+}
+
+fn is_jit_unwind_ip(
+    sample: Option<jit::JitSample<'_>>,
+    mmap_table: &MmapTable,
+    group: u32,
+    ip: u64,
+) -> bool {
+    sample.is_some_and(|sample| {
+        let mapping = mmap_table.user_mapping_for_pid_ip(group, ip);
+        sample
+            .resolve(ip, mapping.map(|mapping| mapping.path))
+            .is_some()
+    })
 }
 
 /// Whether perf/libdw would fire the initial-frame callback exactly once and
@@ -12683,6 +12844,7 @@ mod tests {
                     &regs,
                     &[0; 24],
                     context,
+                    None,
                 ),
                 [0x20000, 0x2ffff],
                 "sample from thread {tid} was dropped"
@@ -13172,6 +13334,7 @@ mod tests {
                         &PerfUserRegs::X86_64(regs),
                         &[0; 24],
                         context,
+                        None,
                     ),
                     [ip],
                     "sample from thread {tid} was dropped"

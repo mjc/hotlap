@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::artifacts::ArtifactLayout;
@@ -153,22 +153,17 @@ where
         layout.prepare()?;
 
         let perf_data = layout.raw_profile("perf.data");
-        let call_graph = request.call_graph.to_string();
-        let command = build_perf_record_command(
-            request.event,
-            request.frequency,
-            &call_graph,
-            &perf_data,
-            target.clone(),
-            request.duration_secs,
-        )
-        .capture_output();
+        let (command, jpperf) = build_capture_command(request, &perf_data, target.clone());
+        let capture_started = SystemTime::now();
         let output = self.runner.run(&command)?;
         let recorder_failed = !output.succeeded_or_interrupted();
         if recorder_failed && !is_non_empty_file(&perf_data) {
             return Err(record_perf_failure(&output, &layout));
         }
         let _finalization = FinalizationScope::enter();
+        let jit = jpperf.map_or_else(CapturedJitArtifacts::default, |launch| {
+            launch.capture(&perf_data, capture_started)
+        });
         let (folded_stacks, profile_summary) = fold_with_logs(
             &perf_data,
             request,
@@ -186,15 +181,15 @@ where
         }) {
             Ok(output) => output,
             Err(error) => {
-                std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
+                crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"))?;
                 return Err(error);
             }
         };
 
-        std::fs::write(layout.stdout_log(), &output.stdout)?;
+        crate::beam::detect::write_log(layout.stdout_log(), &output.stdout)?;
         let mut stderr = output.stderr;
         stderr.extend(flamegraph_output.stderr);
-        std::fs::write(layout.stderr_log(), &stderr)?;
+        crate::beam::detect::write_log(layout.stderr_log(), &stderr)?;
         std::fs::write(layout.command_txt(), command_text(request, &target))?;
         write_profile_summary(&layout, &profile_summary, &folded_summary)?;
         write_tool_errors(&layout, output.status_code, &stderr, recorder_failed)?;
@@ -208,6 +203,14 @@ where
             tool_versions,
             recorder_failed,
         )?;
+        manifest.artifacts.extend(jit.paths);
+        manifest.diagnostics.extend(jit.diagnostics);
+        if !profile_summary.beam_pids.is_empty() {
+            manifest.diagnostics.push(format!(
+                "BEAM image mapped in perf for PIDs {:?}. Native CPU sample weights retained.",
+                profile_summary.beam_pids
+            ));
+        }
         let completion = super::ProfileCompletion::from_recorder(
             output.status_code,
             self.runner.cancellation_signal(),
@@ -227,6 +230,263 @@ where
             completion,
         })
     }
+}
+
+fn build_capture_command(
+    request: &ProfileRequest,
+    perf_data: &Path,
+    target: PerfRecordTarget,
+) -> (CommandSpec, Option<JpPerfLaunch>) {
+    let jpperf = match &target {
+        PerfRecordTarget::Command(argv) => Some(JpPerfLaunch::new(argv)),
+        PerfRecordTarget::Process(_) | PerfRecordTarget::Threads(_) => None,
+    };
+    let mut command = build_perf_record_command(
+        request.event,
+        request.frequency,
+        &request.call_graph.to_string(),
+        perf_data,
+        target,
+        request.duration_secs,
+    )
+    .capture_output();
+    if jpperf.as_ref().is_some_and(JpPerfLaunch::authorized) {
+        // jitdump timestamps use CLOCK_MONOTONIC.
+        command
+            .args
+            .splice(1..1, ["--clockid".into(), "mono".into()]);
+    }
+    (command, jpperf)
+}
+
+struct JpPerfLaunch {
+    gate: crate::beam::jit::JpPerfGateReport,
+    directory: Option<PathBuf>,
+}
+
+const BEAM_ENV_VARS: &[&str] = &[
+    "ERL_FLAGS",
+    "ERL_AFLAGS",
+    "ERL_ZFLAGS",
+    "ELIXIR_ERL_OPTIONS",
+];
+
+fn is_beam_env_var(name: &str) -> bool {
+    BEAM_ENV_VARS.contains(&name)
+}
+
+fn is_env_wrapper(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some("env")
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn unwrap_env_command<'a>(
+    command: &'a [String],
+    inherited: &[(&str, String)],
+) -> (&'a [String], Vec<(String, String)>) {
+    let mut env_map = std::collections::BTreeMap::new();
+    for (name, value) in inherited {
+        if is_beam_env_var(name) {
+            env_map.insert((*name).to_owned(), value.clone());
+        }
+    }
+    let mut rest = command;
+    while let Some(program) = rest.first() {
+        if !is_env_wrapper(program) {
+            break;
+        }
+        let mut idx = 1_usize;
+        while let Some(tok) = rest.get(idx) {
+            if tok == "--" {
+                idx += 1;
+                break;
+            }
+            if tok == "-i" || tok == "--ignore-environment" {
+                env_map.clear();
+                idx += 1;
+            } else if tok == "-u" || tok == "--unset" {
+                let Some(name) = rest.get(idx + 1) else {
+                    return (
+                        command,
+                        inherited
+                            .iter()
+                            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                            .collect(),
+                    );
+                };
+                env_map.remove(name.as_str());
+                idx += 2;
+            } else if let Some(name) = tok.strip_prefix("--unset=") {
+                env_map.remove(name);
+                idx += 1;
+            } else if tok.starts_with('-') && tok.len() > 1 {
+                // Unknown env flag (such as -S or -C); avoid guessing operand boundaries.
+                return (
+                    command,
+                    inherited
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), v.clone()))
+                        .collect(),
+                );
+            } else {
+                break;
+            }
+        }
+        while let Some(tok) = rest.get(idx) {
+            let Some((name, value)) = tok.split_once('=') else {
+                break;
+            };
+            if !is_valid_env_name(name) {
+                break;
+            }
+            if is_beam_env_var(name) {
+                env_map.insert(name.to_owned(), value.to_owned());
+            }
+            idx += 1;
+        }
+        rest = &rest[idx..];
+    }
+    (rest, env_map.into_iter().collect())
+}
+
+impl JpPerfLaunch {
+    fn new(command: &[String]) -> Self {
+        let inherited: Vec<(&str, String)> = BEAM_ENV_VARS
+            .iter()
+            .filter_map(|name| std::env::var(name).ok().map(|value| (*name, value)))
+            .collect();
+        let (effective_argv, env_owned) = unwrap_env_command(command, &inherited);
+        let env: Vec<_> = env_owned
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        Self {
+            gate: crate::beam::jit::evaluate_jpperf_gate(effective_argv, &env),
+            directory: crate::beam::jit::jpperf_directory(effective_argv, &env),
+        }
+    }
+
+    fn authorized(&self) -> bool {
+        self.gate.mode == crate::beam::jit::JpPerfMode::EnabledWithWxRisk
+    }
+
+    fn capture(self, perf_data: &Path, started: SystemTime) -> CapturedJitArtifacts {
+        let mut captured = if self.authorized() {
+            collect_beam_jit_artifacts(perf_data, started, self.directory.as_deref())
+        } else {
+            CapturedJitArtifacts::default()
+        };
+        captured.diagnostics.extend(self.gate.warnings);
+        captured
+    }
+}
+
+#[derive(Default)]
+struct CapturedJitArtifacts {
+    paths: Vec<PathBuf>,
+    diagnostics: Vec<String>,
+}
+
+fn collect_beam_jit_artifacts(
+    perf_data: &Path,
+    started: SystemTime,
+    directory: Option<&Path>,
+) -> CapturedJitArtifacts {
+    let mut captured = CapturedJitArtifacts::default();
+    let Ok(candidates) = crate::perfdata::fold::beam_jit_capture_candidates(perf_data) else {
+        captured
+            .diagnostics
+            .push("Could not verify BEAM JIT artifact ownership from perf metadata.".into());
+        return captured;
+    };
+    for (pid, marker) in candidates {
+        let map_name = format!("perf-{pid}.map");
+        let dump_name = format!("jit-{pid}.dump");
+        let dump = marker.filter(|path| path.is_absolute());
+        let map = dump
+            .as_deref()
+            .and_then(Path::parent)
+            .or(directory)
+            .map(|directory| directory.join(&map_name));
+        let artifacts = [
+            (
+                map.as_deref(),
+                &map_name,
+                crate::beam::jit::MAX_PERF_MAP_BYTES,
+            ),
+            (
+                dump.as_deref(),
+                &dump_name,
+                crate::perfdata::jit::MAX_JITDUMP_BYTES,
+            ),
+        ];
+        for (source, name, max_bytes) in artifacts {
+            let Some(source) = source else {
+                continue;
+            };
+            let destination = crate::perfdata::fold::jit::sidecar_path(perf_data, name);
+            match copy_fresh_jit_artifact(source, &destination, started, max_bytes, pid) {
+                Ok(true) => captured.paths.push(destination),
+                Ok(false) => {}
+                Err(_) => captured
+                    .diagnostics
+                    .push(format!("Could not preserve BEAM JIT artifact {name}.")),
+            }
+        }
+    }
+    captured
+}
+
+fn copy_fresh_jit_artifact(
+    source: &Path,
+    destination: &Path,
+    started: SystemTime,
+    max_bytes: u64,
+    pid: u32,
+) -> std::io::Result<bool> {
+    use std::io::{Read as _, Seek as _};
+
+    let Some(mut file) = crate::perfdata::fold::jit::open_regular(source, max_bytes) else {
+        return Ok(false);
+    };
+    let metadata = file.metadata()?;
+    if metadata.modified()? < started || metadata.created().is_ok_and(|created| created < started) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = rustix::process::geteuid().as_raw();
+        if metadata.uid() != uid || metadata.nlink() != 1 {
+            return Ok(false);
+        }
+    }
+    if source.extension().is_some_and(|ext| ext == "dump") {
+        let header = crate::perfdata::jit::JitDumpHeader::read(&mut file);
+        if !header.is_ok_and(|header| header.pid == pid && header.flags == 0) {
+            return Ok(false);
+        }
+        file.rewind()?;
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(destination.parent().unwrap_or(Path::new(".")))?;
+    let copied = std::io::copy(&mut file.by_ref().take(max_bytes + 1), &mut temp)?;
+    let after = file.metadata()?;
+    if copied != metadata.len()
+        || after.modified()? != metadata.modified()?
+        || after.len() != metadata.len()
+    {
+        return Ok(false);
+    }
+    temp.persist_noclobber(destination)?;
+    Ok(true)
 }
 
 fn build_perf_manifest(
@@ -312,8 +572,8 @@ fn fold_with_logs<R: CommandRunner>(
     ) {
         Ok(result) => Ok(result),
         Err(error) => {
-            std::fs::write(layout.stdout_log(), &output.stdout)?;
-            std::fs::write(layout.stderr_log(), &output.stderr)?;
+            crate::beam::detect::write_log(layout.stdout_log(), &output.stdout)?;
+            crate::beam::detect::write_log(layout.stderr_log(), &output.stderr)?;
             let message = if recorder_failed {
                 format!(
                     "perf record exited with {:?}: {}; failed to fold perf.data: {error}\n",
@@ -323,7 +583,7 @@ fn fold_with_logs<R: CommandRunner>(
             } else {
                 format!("{error}\n")
             };
-            std::fs::write(layout.tool_errors_log(), message)?;
+            crate::beam::detect::write_log(layout.tool_errors_log(), message)?;
             Err(error)
         }
     }
@@ -336,7 +596,7 @@ fn write_tool_errors(
     recorder_failed: bool,
 ) -> std::io::Result<()> {
     if recorder_failed {
-        std::fs::write(
+        crate::beam::detect::write_log(
             layout.tool_errors_log(),
             format!(
                 "perf record exited with {status_code:?}: {}\n",
@@ -344,9 +604,9 @@ fn write_tool_errors(
             ),
         )
     } else if !stderr.is_empty() {
-        std::fs::write(layout.tool_errors_log(), stderr)
+        crate::beam::detect::write_log(layout.tool_errors_log(), stderr)
     } else {
-        std::fs::write(layout.tool_errors_log(), "")
+        crate::beam::detect::write_log(layout.tool_errors_log(), "")
     }
 }
 
@@ -368,14 +628,14 @@ fn record_perf_failure(
     output: &CommandOutput,
     layout: &ArtifactLayout,
 ) -> Box<dyn std::error::Error + Send + Sync> {
-    let _ = std::fs::write(layout.stdout_log(), &output.stdout);
-    let _ = std::fs::write(layout.stderr_log(), &output.stderr);
+    let _ = crate::beam::detect::write_log(layout.stdout_log(), &output.stdout);
+    let _ = crate::beam::detect::write_log(layout.stderr_log(), &output.stderr);
     let error = format!(
         "perf record exited with {:?}: {}",
         output.status_code,
         String::from_utf8_lossy(&output.stderr)
     );
-    let _ = std::fs::write(layout.tool_errors_log(), format!("{error}\n"));
+    let _ = crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"));
     error.into()
 }
 
@@ -494,7 +754,10 @@ fn command_text(request: &ProfileRequest, target: &PerfRecordTarget) -> String {
                 .join(",")
         )
     } else if request.tids.is_empty() {
-        format!("{}\n", request.command.join(" "))
+        format!(
+            "{}\n",
+            crate::beam::detect::safe_command_line(&request.command)
+        )
     } else {
         format!(
             "tids:{}\n",
@@ -1272,5 +1535,72 @@ mod tests {
         record.extend(u16::try_from(payload.len() + 8).unwrap().to_le_bytes());
         record.extend(payload);
         record
+    }
+
+    #[test]
+    fn unwrap_env_command_handles_beam_flags_without_leaking_other_vars() {
+        let inherited = vec![("ERL_FLAGS", "+S 2:2 +JPperf true".to_owned())];
+        let cmd: Vec<String> = [
+            "env",
+            "ERL_COOKIE=secret",
+            "ERL_FLAGS=+S 2:2 +JPperf true",
+            "mix",
+            "run",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (argv, env) = unwrap_env_command(&cmd, &[]);
+        assert_eq!(argv, &["mix", "run"]);
+        assert_eq!(
+            env,
+            vec![("ERL_FLAGS".to_owned(), "+S 2:2 +JPperf true".to_owned())]
+        );
+
+        let cleared: Vec<String> = ["/usr/bin/env", "-i", "mix", "run"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (argv, env) = unwrap_env_command(&cleared, &inherited);
+        assert_eq!(argv, &["mix", "run"]);
+        assert_eq!(env, Vec::new());
+
+        let unset: Vec<String> = ["env", "-u", "ERL_FLAGS", "erl"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (argv, env) = unwrap_env_command(&unset, &inherited);
+        assert_eq!(argv, &["erl"]);
+        assert_eq!(env, Vec::new());
+
+        let after_ddash: Vec<String> = ["env", "--", "erl", "+JPperf", "true"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (argv, env) = unwrap_env_command(&after_ddash, &[]);
+        assert_eq!(argv, &["erl", "+JPperf", "true"]);
+        assert_eq!(env, Vec::new());
+
+        let assign_after_ddash: Vec<String> = ["env", "--", "ERL_FLAGS=+JPperf true", "erl"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (argv, env) = unwrap_env_command(&assign_after_ddash, &[]);
+        assert_eq!(argv, &["erl"]);
+        assert_eq!(
+            env,
+            vec![("ERL_FLAGS".to_owned(), "+JPperf true".to_owned())]
+        );
+
+        let unknown_opt: Vec<String> = ["env", "-S", "ERL_FLAGS=+JPperf true mix"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let (argv, env) = unwrap_env_command(&unknown_opt, &inherited);
+        assert_eq!(argv, unknown_opt.as_slice());
+        assert_eq!(
+            env,
+            vec![("ERL_FLAGS".to_owned(), "+S 2:2 +JPperf true".to_owned())]
+        );
     }
 }

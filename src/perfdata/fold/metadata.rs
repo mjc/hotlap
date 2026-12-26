@@ -8,7 +8,9 @@ use super::{
     validate_perfdata_sections, visit_ordered_records,
 };
 use crate::perfdata::records::{
-    PERF_RECORD_MISC_LOST_SAMPLES_BPF, PERF_RECORD_SAMPLE, has_misc_flag, parse_record,
+    PERF_RECORD_MISC_CPUMODE_MASK, PERF_RECORD_MISC_CPUMODE_USER,
+    PERF_RECORD_MISC_LOST_SAMPLES_BPF, PERF_RECORD_MISC_MMAP_DATA, PERF_RECORD_SAMPLE,
+    has_misc_flag, parse_record,
 };
 
 #[derive(Clone, Copy)]
@@ -22,6 +24,7 @@ pub(crate) struct PerfSampleMetadata {
 
 #[derive(Default)]
 pub(crate) struct PerfMetadata {
+    pub beam_pids: std::collections::BTreeSet<u32>,
     pub comms_by_tid: BTreeMap<u32, String>,
     pub lost_records: u64,
     pub lost_samples: u64,
@@ -87,9 +90,39 @@ fn visit_sample(
     Ok(())
 }
 
+pub(super) fn observe_beam_image_pid(
+    beam_pids: &mut std::collections::BTreeSet<u32>,
+    pid: u32,
+    path: &str,
+    misc: u16,
+    prot: Option<u32>,
+) {
+    const PROT_EXEC: u32 = 0x4;
+    let is_user = (misc & PERF_RECORD_MISC_CPUMODE_MASK) == PERF_RECORD_MISC_CPUMODE_USER;
+    let is_exec = match prot {
+        Some(flags) => flags & PROT_EXEC != 0,
+        None => (misc & PERF_RECORD_MISC_MMAP_DATA) == 0,
+    };
+    if is_user && is_exec && pid > 0 && pid != u32::MAX && crate::beam::detect::is_beam_image(path)
+    {
+        beam_pids.insert(pid);
+    }
+}
+
 impl PerfMetadata {
+    fn observe_image(&mut self, pid: u32, path: &str, misc: u16, prot: Option<u32>) {
+        observe_beam_image_pid(&mut self.beam_pids, pid, path, misc, prot);
+    }
+
     fn record(&mut self, record: ParsedRecord, misc: u16) {
         match record {
+            ParsedRecord::Mmap(row) => self.observe_image(row.pid, &row.path, misc, None),
+            ParsedRecord::Mmap2(row) => {
+                self.observe_image(row.pid, &row.path, misc, Some(row.prot));
+            }
+            ParsedRecord::Mmap2BuildId { record, .. } => {
+                self.observe_image(record.pid, &record.path, misc, Some(record.prot));
+            }
             ParsedRecord::Comm(record) => {
                 self.comms_by_tid
                     .insert(record.tid, record.comm.to_string());
@@ -124,4 +157,31 @@ pub(crate) fn perfdata_file_arch(path: &Path) -> Result<super::PerfArch, String>
     Ok(super::perf_arch_from_header(
         header_arch_from_file(&file, header, &bytes)?.as_deref(),
     ))
+}
+
+#[cfg(test)]
+mod beam_mmap_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_mmap_data_flag_excludes_non_executable_beam_mappings() {
+        let mut pids = std::collections::BTreeSet::new();
+        observe_beam_image_pid(
+            &mut pids,
+            100,
+            "/opt/erts/bin/beam.smp",
+            PERF_RECORD_MISC_CPUMODE_USER | PERF_RECORD_MISC_MMAP_DATA,
+            None,
+        );
+        assert_eq!(pids, std::collections::BTreeSet::new());
+
+        observe_beam_image_pid(
+            &mut pids,
+            101,
+            "/opt/erts/bin/beam.smp",
+            PERF_RECORD_MISC_CPUMODE_USER,
+            None,
+        );
+        assert_eq!(pids.into_iter().collect::<Vec<_>>(), vec![101]);
+    }
 }

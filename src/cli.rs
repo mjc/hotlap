@@ -47,7 +47,7 @@ pub enum CliCommand {
     Profile(ProfileArgs),
     /// Report hotspots and category coverage from runs, folded stacks, or legacy SVGs.
     ///
-    /// Modes: full report (default when omitted), top, search, syscalls, summary, diff.
+    /// Modes: full report (default when omitted), top, search, callers, syscalls, summary, diff.
     Analyze(FlamegraphReportArgs),
     /// Low-level offline folding, rendering, parsing, and summarization commands.
     Plumbing {
@@ -91,6 +91,45 @@ pub enum ParseCommand {
         #[command(subcommand)]
         command: ParseHstlCommand,
     },
+    /// Import sanitized, normalized OTP laboratory diagnostic exports.
+    Beam {
+        #[command(subcommand)]
+        command: ParseBeamCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ParseBeamCommand {
+    /// Import normalized `tprof` MFA/count/value rows.
+    Tprof(ParseBeamTprofArgs),
+    /// Import normalized isolated `lcnt` lock/tries/collisions/wait-us rows.
+    Lcnt(ParseBeamLcntArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ParseBeamTprofArgs {
+    /// Acknowledge that this import contains operator-approved lab-only profiling data.
+    #[arg(long, required = true, action = ArgAction::SetTrue)]
+    pub lab_only: bool,
+    /// tprof mode determines the measurement unit (call-time, call-count, call-memory).
+    #[arg(long, value_enum)]
+    pub mode: crate::beam::diagnostics::TprofMode,
+    /// Optional application module prefixes to classify as application code.
+    #[arg(long = "app-prefix")]
+    pub app_prefixes: Vec<String>,
+    #[arg(long)]
+    pub json: bool,
+    pub input: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ParseBeamLcntArgs {
+    /// Acknowledge that this import contains isolated lab-only ERTS lock-counter data.
+    #[arg(long, required = true, action = ArgAction::SetTrue)]
+    pub lab_only: bool,
+    #[arg(long)]
+    pub json: bool,
+    pub input: PathBuf,
 }
 
 #[derive(Debug, Subcommand)]
@@ -332,6 +371,10 @@ impl CliCommand {
                     ParseCommand::Hstl {
                         command: ParseHstlCommand::Summary(args),
                     } => args.json,
+                    ParseCommand::Beam { command } => match command {
+                        ParseBeamCommand::Tprof(args) => args.json,
+                        ParseBeamCommand::Lcnt(args) => args.json,
+                    },
                     ParseCommand::Flamegraph { command } => match command {
                         ParseFlamegraphCommand::Top(args) => args.json,
                         ParseFlamegraphCommand::Search(args) => args.json,
@@ -582,6 +625,12 @@ pub enum FlamegraphReportCommand {
         #[arg(long = "self")]
         self_samples: bool,
     },
+    /// Show callers and call paths matching a case-insensitive substring.
+    Callers {
+        pattern: String,
+        #[arg(long = "self")]
+        self_samples: bool,
+    },
     /// Show syscall frame coverage.
     Syscalls,
     /// Show exclusive categories.
@@ -601,6 +650,10 @@ impl FlamegraphReportCommand {
             self,
             Self::Top { self_samples: true }
                 | Self::Search {
+                    self_samples: true,
+                    ..
+                }
+                | Self::Callers {
                     self_samples: true,
                     ..
                 }

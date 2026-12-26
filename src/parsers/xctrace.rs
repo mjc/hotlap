@@ -113,6 +113,7 @@ pub(crate) fn visit_cpu_profile(
         }
         weight_unit = Some(row_unit);
         let weight = weight_value;
+        let mut location = sample_location(row, &ids)?;
         let mut frames = Vec::new();
         if let Some(symbol) = row.children().find(|node| node.has_tag_name("symbol")) {
             frames.extend(
@@ -125,9 +126,9 @@ pub(crate) fn visit_cpu_profile(
             .children()
             .find(|node| node.has_tag_name("backtrace") || node.has_tag_name("tagged-backtrace"))
         {
-            collect_frames(stack, &ids, 0, &mut frames)?;
+            location.beam_image = collect_frames(stack, &ids, 0, &mut frames)?;
         }
-        sample(&frames, raw, sample_location(row, &ids)?)?;
+        sample(&frames, raw, location)?;
         if let Some(&symbol) = frames.first() {
             rows.push(XctraceCpuRow {
                 symbol: symbol.to_owned(),
@@ -198,7 +199,8 @@ fn collect_frames<'a, 'input>(
     ids: &CellIds<'a, 'input>,
     depth: usize,
     frames: &mut Vec<&'a str>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut beam_image = false;
     if depth >= 32 {
         return Err("cyclic or deeply nested xctrace backtrace".to_string());
     }
@@ -206,6 +208,14 @@ fn collect_frames<'a, 'input>(
     for child in stack.children().filter(roxmltree::Node::is_element) {
         let child = resolve_cell(child, ids)?;
         if child.has_tag_name("frame") {
+            if !beam_image {
+                beam_image = child
+                    .children()
+                    .filter(|n| n.has_tag_name("binary"))
+                    .filter_map(|n| resolve_cell(n, ids).ok())
+                    .filter_map(|n| n.attribute("path").or_else(|| n.attribute("name")))
+                    .any(crate::beam::detect::is_beam_image);
+            }
             frames.extend(
                 child
                     .attribute("name")
@@ -215,10 +225,10 @@ fn collect_frames<'a, 'input>(
                     .filter(|name| !name.is_empty()),
             );
         } else if child.has_tag_name("backtrace") {
-            collect_frames(child, ids, depth + 1, frames)?;
+            beam_image |= collect_frames(child, ids, depth + 1, frames)?;
         }
     }
-    Ok(())
+    Ok(beam_image)
 }
 
 #[must_use]
@@ -319,6 +329,7 @@ pub struct ThreadTimes {
     pub terminal_blocked_ns: u64,
     pub capture_end_blocked_ns: u64,
     pub wake_delay_runnable_ns: u64,
+    pub idle_ns: u64,
     pub unknown_ns: u64,
     pub terminated_ns: u64,
 }
@@ -351,6 +362,7 @@ pub struct BlockedBoundarySummary {
     pub unit: &'static str,
     pub raw_blocked: IntervalTotal,
     pub excluded_zero_origin_blocked: IntervalTotal,
+    pub excluded_idle: IntervalTotal,
     pub excluded_unknown: IntervalTotal,
     pub excluded_terminated: IntervalTotal,
     pub charged_blocked: IntervalTotal,
@@ -377,6 +389,7 @@ impl Default for BlockedBoundarySummary {
             unit: "nanoseconds",
             raw_blocked: IntervalTotal::new("all_target_blocked_intervals"),
             excluded_zero_origin_blocked: IntervalTotal::new("zero_origin_launch_suspension"),
+            excluded_idle: IntervalTotal::new("idle_thread_state"),
             excluded_unknown: IntervalTotal::new("unobserved_thread_state"),
             excluded_terminated: IntervalTotal::new("post_exit_terminated"),
             charged_blocked: IntervalTotal::new("post_origin_blocked_intervals"),
@@ -467,6 +480,7 @@ impl ThreadStates {
             "pid {} blocked: {} ns\n\
              raw blocked: {} ns ({} intervals)\n\
              excluded zero-origin launch suspension: {} ns ({} intervals; {})\n\
+             excluded idle: {} ns ({} intervals; {})\n\
              excluded unknown: {} ns ({} intervals; {})\n\
              excluded terminated: {} ns ({} intervals; {})\n\
              charged blocked (summed across threads): {} ns ({} intervals)\n\
@@ -481,6 +495,9 @@ impl ThreadStates {
             b.excluded_zero_origin_blocked.ns,
             b.excluded_zero_origin_blocked.intervals,
             b.excluded_zero_origin_blocked.reason,
+            b.excluded_idle.ns,
+            b.excluded_idle.intervals,
+            b.excluded_idle.reason,
             b.excluded_unknown.ns,
             b.excluded_unknown.intervals,
             b.excluded_unknown.reason,
@@ -532,7 +549,7 @@ impl ThreadStates {
         for t in &self.threads {
             let _ = writeln!(
                 text,
-                "tid {} blocked={} runnable={} preempted={} running={} interrupted={} raw_blocked={} zero_origin={} terminal={} capture_end={} wake_delay={} unknown={} terminated={} ns",
+                "tid {} blocked={} runnable={} preempted={} running={} interrupted={} raw_blocked={} zero_origin={} terminal={} capture_end={} wake_delay={} idle={} unknown={} terminated={} ns",
                 t.tid,
                 t.blocked_ns,
                 t.runnable_ns,
@@ -544,6 +561,7 @@ impl ThreadStates {
                 t.terminal_blocked_ns,
                 t.capture_end_blocked_ns,
                 t.wake_delay_runnable_ns,
+                t.idle_ns,
                 t.unknown_ns,
                 t.terminated_ns,
             );
@@ -559,6 +577,7 @@ enum ThreadIntervalState {
     Preempted,
     Running,
     Interrupted,
+    Idle,
     Unknown,
     Terminated,
 }
@@ -603,6 +622,7 @@ fn collect_thread_timelines(
             "Preempted" => ThreadIntervalState::Preempted,
             "Running" => ThreadIntervalState::Running,
             "Interrupted" => ThreadIntervalState::Interrupted,
+            "Idle" => ThreadIntervalState::Idle,
             "Unknown" => ThreadIntervalState::Unknown,
             "Terminated" => ThreadIntervalState::Terminated,
             _ => return Err(format!("unsupported xctrace thread state {state_text}")),
@@ -768,6 +788,12 @@ fn record_other_state(
                 "xctrace thread time overflow",
             )
         }
+        ThreadIntervalState::Idle => {
+            boundaries
+                .excluded_idle
+                .add(ns, "xctrace idle time overflow")?;
+            add_ns(&mut thread.idle_ns, ns, "xctrace thread time overflow")
+        }
         ThreadIntervalState::Unknown => {
             boundaries
                 .excluded_unknown
@@ -814,7 +840,9 @@ fn parse_thread_states_inner(
             // Trace padding before a thread starts or after it exits is not
             // part of the observed target lifetime.
             let active = match item.state {
-                ThreadIntervalState::Unknown | ThreadIntervalState::Terminated => false,
+                ThreadIntervalState::Idle
+                | ThreadIntervalState::Unknown
+                | ThreadIntervalState::Terminated => false,
                 ThreadIntervalState::Blocked => item.start_ns != 0,
                 _ => true,
             };
@@ -1125,6 +1153,7 @@ pub(crate) fn visit_blocked_stacks(
 
 #[derive(Default)]
 pub(crate) struct SampleLocation {
+    pub(crate) beam_image: bool,
     pub(crate) tid: Option<u64>,
     pub(crate) name: Option<String>,
     pub(crate) core: Option<u64>,
@@ -1150,10 +1179,33 @@ fn sample_location<'a, 'input>(
         None
     };
     Ok(SampleLocation {
+        beam_image: false,
         tid,
         name: thread.and_then(|t| t.attribute("fmt")).map(str::to_owned),
         core: optional(row, "core")?.and_then(integer),
         time: optional(row, "sample-time")?.and_then(integer),
         weight: 0,
     })
+}
+
+#[cfg(test)]
+mod beam_image_tests {
+    use super::visit_cpu_profile;
+    #[test]
+    fn only_target_frames_can_supply_emulator_evidence() {
+        let xml = r#"<trace>
+        <row><process><pid>42</pid></process><weight>1</weight><backtrace><frame name="vm"><binary id="123" name="beam.smp"/></frame></backtrace></row>
+        <row><process><pid>43</pid></process><weight>2</weight><backtrace><frame name="beam.smp"/></backtrace></row>
+        <row><process><pid>44</pid></process><weight>3</weight><backtrace><frame name="gc"><binary ref="123"/></frame></backtrace></row>
+        </trace>"#;
+        for (pid, expected) in [(42, true), (43, false), (44, true)] {
+            let mut observed = None;
+            visit_cpu_profile(xml, Some(pid), |_, _, location| {
+                observed = Some(location.beam_image);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(observed, Some(expected));
+        }
+    }
 }

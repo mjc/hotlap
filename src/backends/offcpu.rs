@@ -40,6 +40,7 @@ struct FoldedOffcpuSummary {
     weight_unit: &'static str,
     scope: &'static str,
     total_offcpu_ns: u64,
+    collector_clarity: crate::beam::diagnostics::CollectorAvailabilitySummary,
     #[serde(flatten)]
     folded: FoldedStackSummary,
 }
@@ -52,6 +53,7 @@ struct PerfSchedSummary {
     total_wait_ms: f64,
     total_sched_delay_ms: f64,
     total_run_ms: f64,
+    collector_clarity: crate::beam::diagnostics::CollectorAvailabilitySummary,
     threads: Vec<PerfSchedThread>,
     timehist_raw: String,
 }
@@ -190,6 +192,14 @@ where
 {
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
         let method = validate_controls(request)?;
+        if method == OffcpuMethod::Bpftrace
+            && crate::beam::detect::command_contains_cookie_argument(&request.command)
+        {
+            return Err(
+                "refusing to launch cookie-bearing command via bpftrace temporary launch script; use --offcpu-method perf-sched instead"
+                    .into(),
+            );
+        }
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
         let tool_versions = resolve_required_tools(self.runner, &offcpu_tool_specs(method))?;
@@ -197,7 +207,10 @@ where
 
         std::fs::write(
             layout.command_txt(),
-            format!("{}\n", request.command.join(" ")),
+            format!(
+                "{}\n",
+                crate::beam::detect::safe_command_line(&request.command)
+            ),
         )?;
 
         let mut run = match method {
@@ -216,8 +229,8 @@ where
             );
         }
 
-        std::fs::write(layout.stdout_log(), &run.stdout)?;
-        std::fs::write(layout.stderr_log(), &run.stderr)?;
+        crate::beam::detect::write_log(layout.stdout_log(), &run.stdout)?;
+        crate::beam::detect::write_log(layout.stderr_log(), &run.stderr)?;
         std::fs::write(layout.summary_txt(), &run.summary_text)?;
         std::fs::write(
             layout.summary_json(),
@@ -233,7 +246,7 @@ where
                 })?;
             }
         }
-        std::fs::write(layout.tool_errors_log(), "")?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), "")?;
 
         let mut manifest = RunManifest {
             name: request.name.clone(),
@@ -263,7 +276,12 @@ where
                 }
                 artifacts
             },
-            diagnostics: offcpu_diagnostics(method, request.kind, run.completion.workload),
+            diagnostics: offcpu_diagnostics(
+                method,
+                request.kind,
+                run.completion.workload,
+                &request.command,
+            ),
         };
         crate::capture::CaptureRecord::from_offcpu(
             &manifest,
@@ -281,10 +299,31 @@ where
     }
 }
 
+fn offcpu_collector_clarity(
+    method: OffcpuMethod,
+) -> crate::beam::diagnostics::CollectorAvailabilitySummary {
+    match method {
+        OffcpuMethod::PerfSched => {
+            crate::beam::diagnostics::CollectorAvailabilitySummary::perf_sched()
+        }
+        OffcpuMethod::Bpftrace | OffcpuMethod::PerfCpuClock => {
+            crate::beam::diagnostics::CollectorAvailabilitySummary::bpftrace_offcpu()
+        }
+    }
+}
+
+fn is_beam_command(command: &[String]) -> bool {
+    crate::beam::detect::classify_launch_hint(command).is_some()
+        || command
+            .first()
+            .is_some_and(|cmd| crate::beam::detect::is_beam_image(cmd))
+}
+
 fn offcpu_diagnostics(
     method: OffcpuMethod,
     kind: ProfileKind,
     workload: super::WorkloadOutcome,
+    command: &[String],
 ) -> Vec<String> {
     let mut diagnostics = vec![format!("offcpu method: {}", method.summary_label())];
     if kind == ProfileKind::Async {
@@ -293,6 +332,9 @@ fn offcpu_diagnostics(
             super::ASYNC_OS_THREADS_SCOPE,
             super::ASYNC_OS_THREADS_SCOPE_NOTE
         ));
+    }
+    if kind == ProfileKind::Async || is_beam_command(command) {
+        diagnostics.push(offcpu_collector_clarity(method).diagnostic_note);
     }
     if workload != super::WorkloadOutcome::Unobserved {
         diagnostics.push(format!("workload outcome: {}", workload.as_str()));
@@ -374,6 +416,12 @@ where
         use super::WorkloadOutcome;
         use std::io::Write;
 
+        if crate::beam::detect::command_contains_cookie_argument(&request.command) {
+            return Err(
+                "refusing to launch cookie-bearing command via bpftrace temporary launch script; use --offcpu-method perf-sched instead"
+                    .into(),
+            );
+        }
         // bpftrace's status describes the recorder, not its -c child. A private
         // supervisor waits once for the workload, independently of recorder I/O.
         let private = tempfile::Builder::new()
@@ -402,8 +450,8 @@ where
         if !output.succeeded_or_interrupted() && cancellation_signal.is_none() {
             return offcpu_command_error("bpftrace", &output, layout);
         }
-        std::fs::write(layout.stdout_log(), &output.stdout)?;
-        std::fs::write(layout.stderr_log(), &output.stderr)?;
+        crate::beam::detect::write_log(layout.stdout_log(), &output.stdout)?;
+        crate::beam::detect::write_log(layout.stderr_log(), &output.stderr)?;
 
         // -o redirects bpftrace's Output stream, not the child's file descriptors.
         // Never collapse stdout: it belongs to the workload, even if it looks
@@ -523,6 +571,7 @@ fn folded_offcpu_run(
             weight_unit: "nanoseconds",
             scope: "workload_process_and_threads",
             total_offcpu_ns: folded_summary.total_count,
+            collector_clarity: offcpu_collector_clarity(method),
             folded: folded_summary,
         })?,
         folded_stacks: Some(folded_stacks),
@@ -660,6 +709,7 @@ fn summarize_perf_sched_timehist(
         total_wait_ms: threads.iter().map(|thread| thread.wait_ms).sum(),
         total_sched_delay_ms: threads.iter().map(|thread| thread.sched_delay_ms).sum(),
         total_run_ms: threads.iter().map(|thread| thread.run_ms).sum(),
+        collector_clarity: offcpu_collector_clarity(OffcpuMethod::PerfSched),
         threads,
         timehist_raw: input,
     })
@@ -675,9 +725,9 @@ fn offcpu_command_error<T>(
         output.status_code,
         String::from_utf8_lossy(&output.stderr)
     );
-    std::fs::write(layout.stdout_log(), &output.stdout)?;
-    std::fs::write(layout.stderr_log(), &output.stderr)?;
-    std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
+    crate::beam::detect::write_log(layout.stdout_log(), &output.stdout)?;
+    crate::beam::detect::write_log(layout.stderr_log(), &output.stderr)?;
+    crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"))?;
     Err(error.into())
 }
 

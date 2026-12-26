@@ -324,7 +324,7 @@ pub fn format_cli_error(error: &(dyn std::error::Error + 'static)) -> String {
     let mut text = format!(
         "error: {}: {}\n",
         stage.as_str(),
-        crate::folded::printable_field(&error.to_string())
+        crate::folded::printable_field(&crate::beam::detect::redact_diagnostic(&error.to_string()))
     );
     let _ = writeln!(text, "hint: {}", reason.remedy());
     text

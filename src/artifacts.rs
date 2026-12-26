@@ -14,6 +14,45 @@ pub const SUMMARY_TXT: &str = "summary.txt";
 pub const SUMMARY_JSON: &str = "summary.json";
 pub const TOOL_ERRORS_LOG: &str = "tool-errors.log";
 
+fn write_atomic_beam_invalidation_marker(beam: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    const PAYLOAD: &[u8] = b"BEAM sidecar join invalidated; replacement run has not completed.\n";
+
+    let pid = std::process::id();
+    let marker = beam.join("join-status.txt");
+    for _ in 0..64 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = beam.join(format!(".join-status.tmp.{pid}.{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(PAYLOAD).and_then(|()| file.flush()) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                drop(file);
+                if let Err(err) = std::fs::rename(&tmp, &marker) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate temporary BEAM join-status marker file",
+    ))
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ArtifactLayout {
     root: PathBuf,
@@ -38,6 +77,15 @@ impl ArtifactLayout {
     /// cannot be removed. Unrelated files in the directory are preserved.
     pub fn prepare(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.root)?;
+        // Only the join marker belongs to the parent run. Never traverse a
+        // user-supplied symlink or recursively delete an existing subdirectory.
+        let beam = self.root.join("beam");
+        if beam.is_dir() && !beam.is_symlink() {
+            // Publish the invalidation marker via a fresh inode and atomic rename
+            // so a pre-existing symlink, FIFO, or hard-linked file at join-status.txt
+            // is never opened, blocked on, or truncated in place.
+            write_atomic_beam_invalidation_marker(&beam)?;
+        }
         for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -53,6 +101,8 @@ impl ArtifactLayout {
                         | STDERR_LOG
                         | COMMAND_TXT
                         | STACKS_FOLDED
+                        | "stacks.beam.samples.folded"
+                        | "stacks.beam.reductions.folded"
                         | STACKS_STITCHED_FOLDED
                         | STACKS_TASKS_BUSY_FOLDED
                         | STACKS_TASKS_SCHEDULED_FOLDED

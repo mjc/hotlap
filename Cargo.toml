@@ -47,6 +47,11 @@ path = "src/bin/cargo_hotlap.rs"
 name = "measure-workflows"
 test = true
 
+[[example]]
+name = "beam-control-matrix"
+path = "examples/beam_control_matrix.rs"
+test = true
+
 [features]
 default = []
 tokio-console = [

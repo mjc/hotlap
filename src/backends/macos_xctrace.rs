@@ -194,7 +194,7 @@ where
             target_pid,
             &layout,
         )?;
-        std::fs::write(layout.tool_errors_log(), "")?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), "")?;
 
         let mut manifest = RunManifest {
             name: request.name.clone(),
@@ -252,6 +252,10 @@ fn write_xctrace_manifest_and_capture(
     capture_stats: &crate::capture::XctraceCaptureStats,
     completion: super::ProfileCompletion,
 ) -> BackendResult<()> {
+    if capture_stats.beam_image {
+        let target_pid = capture_stats.pid;
+        manifest.diagnostics.push(format!("BEAM emulator image observed in xctrace samples for PID {target_pid}. Anonymous JIT frames retain their native weights."));
+    }
     crate::capture::CaptureRecord::from_xctrace(manifest, capture_stats, completion)
         .publish_manifest_and_capture(layout, manifest)?;
     Ok(())
@@ -265,6 +269,22 @@ fn xctrace_diagnostics(kind: ProfileKind) -> Vec<String> {
             super::ASYNC_OS_THREADS_SCOPE,
             super::ASYNC_OS_THREADS_SCOPE_NOTE
         ));
+    }
+    match kind {
+        ProfileKind::Offcpu | ProfileKind::Async => {
+            diagnostics.push(
+                crate::beam::diagnostics::CollectorAvailabilitySummary::macos_xctrace_thread_state(
+                )
+                .diagnostic_note,
+            );
+        }
+        ProfileKind::Latency => {
+            diagnostics.push(
+                crate::beam::diagnostics::CollectorAvailabilitySummary::macos_xctrace_syscalls()
+                    .diagnostic_note,
+            );
+        }
+        ProfileKind::Cpu | ProfileKind::Memory => {}
     }
     diagnostics
 }
@@ -321,7 +341,7 @@ fn export_switch_samples(
             switch_output.status_code,
             String::from_utf8_lossy(&switch_output.stderr)
         );
-        std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"))?;
         return Err(error.into());
     }
     Ok(Some(path))
@@ -335,12 +355,17 @@ fn record_and_export(
     export: &CommandSpec,
 ) -> BackendResult<crate::process::CommandOutput> {
     let record_output = runner.run(record_command)?;
-    std::fs::write(layout.stdout_log(), &record_output.stdout)?;
-    std::fs::write(layout.stderr_log(), &record_output.stderr)?;
+    crate::beam::detect::write_log(layout.stdout_log(), &record_output.stdout)?;
+    crate::beam::detect::write_log(layout.stderr_log(), &record_output.stderr)?;
     std::fs::write(
         layout.command_txt(),
         request.pid.map_or_else(
-            || format!("{}\n", request.command.join(" ")),
+            || {
+                format!(
+                    "{}\n",
+                    crate::beam::detect::safe_command_line(&request.command)
+                )
+            },
             |pid| format!("pid:{pid}\n"),
         ),
     )?;
@@ -352,12 +377,12 @@ fn record_and_export(
             export_output.status_code,
             String::from_utf8_lossy(&export_output.stderr)
         );
-        std::fs::write(layout.tool_errors_log(), format!("{error}\n"))?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), format!("{error}\n"))?;
         return Err(error.into());
     }
 
     if record_output.status_code != Some(0) && !record_output.stderr.is_empty() {
-        std::fs::write(layout.tool_errors_log(), &record_output.stderr)?;
+        crate::beam::detect::write_log(layout.tool_errors_log(), &record_output.stderr)?;
     }
     Ok(record_output)
 }
@@ -410,7 +435,9 @@ fn summarize(
             let (syscalls, total_duration_ns) = parse_syscalls(xml, pid)?;
             let total_calls = syscalls.total_calls;
             let total_seconds = syscalls.total_seconds;
-            super::strace::write_syscalls(layout, &syscalls)?;
+            let clarity =
+                crate::beam::diagnostics::CollectorAvailabilitySummary::macos_xctrace_syscalls();
+            super::strace::write_syscalls_with_clarity(layout, &syscalls, &clarity)?;
             let stats = crate::capture::XctraceCaptureStats {
                 pid,
                 observed_records: Some(total_calls),
@@ -462,6 +489,10 @@ fn summarize(
             }
             let mut summary_text = profile.text();
             let mut summary_json = serde_json::to_value(&profile)?;
+            summary_json["collector_clarity"] = serde_json::to_value(
+                crate::beam::diagnostics::CollectorAvailabilitySummary::macos_xctrace_thread_state(
+                ),
+            )?;
             if kind == ProfileKind::Async {
                 summary_text = format!(
                     "scope: {} ({})\n{}",
@@ -526,6 +557,7 @@ fn summarize_cpu(
     )?;
     let stats = crate::capture::XctraceCaptureStats {
         pid,
+        beam_image: cpu.locations.iter().any(|loc| loc.beam_image),
         observed_records: Some(u64::try_from(cpu.locations.len()).unwrap_or(u64::MAX)),
         total_value: summary_json
             .get("total_count")
