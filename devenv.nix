@@ -77,12 +77,16 @@ in
   packages =
     with pkgs;
     [
+      beam29Packages.erlang
+      beam29Packages.elixir_1_20
       cargo-nextest
+      gnumake
       hyperfine
       inferno
       jq
       libxslt
       nixfmt
+      python3
       shellcheck
       time
       tokio-console
