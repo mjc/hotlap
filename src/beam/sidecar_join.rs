@@ -75,6 +75,45 @@ pub fn preflight_destination(
     }
 }
 
+const INVALIDATED_JOIN_MARKER: &[u8] =
+    b"BEAM sidecar join invalidated; replacement run has not completed.\n";
+
+fn is_invalidated_join_marker(path: &Path) -> bool {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(file) = options.open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    file.take(128).read_to_end(&mut buf).is_ok() && buf == INVALIDATED_JOIN_MARKER
+}
+
+fn dir_has_only_invalidated_marker(dir: &Path) -> std::io::Result<bool> {
+    let mut count = 0_usize;
+    let mut only_marker = false;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        count += 1;
+        if count > 1 {
+            return Ok(false);
+        }
+        only_marker =
+            entry.file_name() == "join-status.txt" && is_invalidated_join_marker(&entry.path());
+    }
+    Ok(count == 1 && only_marker)
+}
+
 /// Read only the file explicitly requested by the user. Keep native evidence
 /// usable even when the exporter was absent or produced incomplete records.
 pub(crate) fn join_after_recording(
@@ -83,10 +122,12 @@ pub(crate) fn join_after_recording(
     attach: Option<u32>,
 ) -> BackendResult<String> {
     let dir = result.layout.root().join("beam");
+    let has_capture = dir.join("capture.json").is_file();
     if dir.is_symlink()
         || (dir.exists()
-            && !dir.join("capture.json").is_file()
-            && std::fs::read_dir(&dir)?.next().is_some())
+            && !has_capture
+            && std::fs::read_dir(&dir)?.next().is_some()
+            && !dir_has_only_invalidated_marker(&dir)?)
     {
         return Err("BEAM output directory is already occupied".into());
     }
@@ -102,10 +143,14 @@ pub(crate) fn join_after_recording(
         Err(error) => format!("BEAM sidecar evidence unavailable. {error}"),
     };
     std::fs::create_dir_all(&dir)?;
+    let marker = dir.join("join-status.txt");
+    if is_invalidated_join_marker(&marker) {
+        std::fs::remove_file(&marker)?;
+    }
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(dir.join("join-status.txt"))
+        .open(&marker)
         .and_then(|mut file| std::io::Write::write_all(&mut file, status.as_bytes()))?;
     Ok(status)
 }
@@ -376,6 +421,43 @@ mod tests {
         assert!(status.contains("did not create its file"));
         assert_eq!(result.completion.workload, WorkloadOutcome::Completed(7));
         assert!(result.layout.root().join("beam/join-status.txt").is_file());
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn replaces_parent_invalidation_marker_with_and_without_capture() {
+        let out = private_dir();
+        let sidecar = out.join("sidecar.jsonl");
+        let result = result(out.join("run"));
+        let beam = result.layout.root().join("beam");
+        std::fs::create_dir_all(&beam).unwrap();
+
+        // Empty beam/ dir invalidated by parent ArtifactLayout::prepare() (no capture.json).
+        result.layout.prepare().unwrap();
+        let status = join_after_recording(&sidecar, &result, None).unwrap();
+        assert!(status.contains("did not create its file"));
+        assert!(
+            std::fs::read_to_string(beam.join("join-status.txt"))
+                .unwrap()
+                .contains("did not create its file")
+        );
+
+        // Unrelated non-invalidation join-status.txt without capture.json stays rejected.
+        let err = join_after_recording(&sidecar, &result, None).unwrap_err();
+        assert!(err.to_string().contains("already occupied"));
+
+        // Prior beam_sidecar capture invalidated by parent prepare() can be replaced.
+        let mut capture = crate::capture::CaptureRecord::from_legacy_manifest(&result.manifest);
+        capture.record_target = "beam_sidecar".into();
+        capture.write_to_path(&beam.join("capture.json")).unwrap();
+        result.layout.prepare().unwrap();
+        let status = join_after_recording(&sidecar, &result, None).unwrap();
+        assert!(status.contains("did not create its file"));
+        assert!(
+            std::fs::read_to_string(beam.join("join-status.txt"))
+                .unwrap()
+                .contains("did not create its file")
+        );
         std::fs::remove_dir_all(out).unwrap();
     }
 }

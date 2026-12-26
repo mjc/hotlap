@@ -1159,10 +1159,12 @@ fn collect_declared_folded(
     let Some(entries) = header.and_then(|h| h.artifacts.as_deref()) else {
         return Ok((Vec::new(), Vec::new()));
     };
+    let beam_join_ok = beam_lane_join_ok(dir, true);
     let mut missing = Vec::new();
     let mut unrecognized = Vec::new();
     for raw in entries {
-        let Some(file_name) = Path::new(raw).file_name().and_then(|n| n.to_str()) else {
+        let rel = Path::new(raw);
+        let Some(file_name) = rel.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         let is_folded = Path::new(file_name)
@@ -1172,7 +1174,16 @@ fn collect_declared_folded(
         if !is_folded {
             continue;
         }
-        let candidate = dir.join(file_name);
+        let is_nested_beam = rel
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "beam")
+            && file_name.starts_with("stacks.beam.");
+        let candidate = if is_nested_beam && beam_join_ok && !dir.join("beam").is_symlink() {
+            dir.join("beam").join(file_name)
+        } else {
+            dir.join(file_name)
+        };
         match inspect_source_path(&candidate)? {
             PathKind::Missing => missing.push(file_name.to_owned()),
             PathKind::File => {

@@ -530,6 +530,22 @@ fn beam_join_status_rejects_fifo_and_symlink_without_blocking() {
     std::os::unix::fs::symlink(&target, &status_path).unwrap();
     assert!(hotlap::analysis::analyze_input(root, Some("beam_samples")).is_err());
     assert!(hotlap::analysis::analyze_input(&beam, Some("beam_samples")).is_err());
+
+    // Parent prepare() must leave an invalidation marker that survives removal of run.json.
+    std::fs::remove_file(&status_path).unwrap();
+    std::fs::write(&status_path, "BEAM sidecar joined to native PID 4242.\n").unwrap();
+    std::fs::write(
+        root.join("run.json"),
+        "{\"schema_version\":1,\"artifacts\":[\"beam/stacks.beam.samples.folded\"]}",
+    )
+    .unwrap();
+    assert!(hotlap::analysis::analyze_input(root, None).is_ok());
+    hotlap::artifacts::ArtifactLayout::new(root.to_path_buf())
+        .prepare()
+        .unwrap();
+    assert!(!root.join("run.json").exists());
+    assert!(hotlap::analysis::analyze_input(root, Some("beam_samples")).is_err());
+    assert!(hotlap::analysis::analyze_input(&beam, Some("beam_samples")).is_err());
 }
 
 #[test]

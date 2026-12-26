@@ -42,11 +42,16 @@ impl ArtifactLayout {
         // user-supplied symlink or recursively delete an existing subdirectory.
         let beam = self.root.join("beam");
         if beam.is_dir() && !beam.is_symlink() {
-            match std::fs::remove_file(beam.join("join-status.txt")) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+            let marker = beam.join("join-status.txt");
+            // Never follow a symlink inside beam/; replace any stale join status
+            // with an explicit invalidation marker that survives removal of run.json.
+            if std::fs::symlink_metadata(&marker).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                std::fs::remove_file(&marker)?;
             }
+            std::fs::write(
+                &marker,
+                "BEAM sidecar join invalidated; replacement run has not completed.\n",
+            )?;
         }
         for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;

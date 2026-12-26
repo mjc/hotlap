@@ -149,17 +149,30 @@ impl BeamPerfMapIndex {
     #[must_use]
     pub fn resolve(&self, addr: u64) -> Option<(&BeamPerfMapEntry, u64)> {
         let idx = self.entries.partition_point(|e| e.start_addr <= addr);
-        let entry = self.entries.get(idx.checked_sub(1)?)?;
-        let offset = addr.checked_sub(entry.start_addr)?;
-        if offset >= entry.size {
+        if idx == 0 || self.prefix_max_end[idx - 1] <= addr {
             return None;
         }
-        // perf maps have no timestamps or generation IDs. If ranges overlap,
-        // choosing the last sorted row would fabricate an identity.
-        if idx > 1 && self.prefix_max_end[idx - 2] > addr {
-            return None;
+        // perf maps have no timestamps or generation IDs. Return the sole
+        // containing range and reject addresses covered by multiple ranges.
+        let mut matched: Option<&BeamPerfMapEntry> = None;
+        let mut i = idx;
+        while i > 0 {
+            i -= 1;
+            if self.prefix_max_end[i] <= addr {
+                break;
+            }
+            let entry = &self.entries[i];
+            if addr
+                .checked_sub(entry.start_addr)
+                .is_some_and(|off| off < entry.size)
+            {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(entry);
+            }
         }
-        Some((entry, offset))
+        matched.map(|entry| (entry, addr - entry.start_addr))
     }
 
     #[must_use]
@@ -188,6 +201,17 @@ mod map_ambiguity_tests {
             map.resolve(0x1010)
                 .map(|(entry, _)| entry.symbol.display.as_str()),
             Some("first/1")
+        );
+
+        let nested =
+            read_beam_perf_map_reader(b"1000 100 first/1\n1080 10 second/1\n".as_slice(), &[], 8)
+                .expect("valid map");
+        assert!(nested.resolve(0x1085).is_none());
+        assert_eq!(
+            nested
+                .resolve(0x10a0)
+                .map(|(entry, off)| (entry.symbol.display.as_str(), off)),
+            Some(("first/1", 0xa0))
         );
     }
 
