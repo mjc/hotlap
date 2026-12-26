@@ -67,7 +67,7 @@ impl AttachIdentity {
         let exe_link = format!("/proc/{pid}/exe");
         let exe_path = std::fs::read_link(&exe_link).ok()?;
         let image = exe_path.to_str()?.to_owned();
-        if !is_beam_image(&image) {
+        if !is_beam_proc_exe_link(&image) {
             return None;
         }
         let (file, meta) = open_regular_nonblock(Path::new(&exe_link))?;
@@ -905,6 +905,11 @@ mod persistence_tests {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_beam_proc_exe_link(link: &str) -> bool {
+    is_beam_image(link.strip_suffix(" (deleted)").unwrap_or(link))
+}
+
 #[cfg(test)]
 mod attach_scope {
     use super::*;
@@ -998,5 +1003,13 @@ mod attach_scope {
         assert_eq!(report.launcher_pids, vec![10]);
         assert!(report.vms.iter().find(|v| v.pid == 11).unwrap().verified);
         assert!(!report.vms.iter().find(|v| v.pid == 21).unwrap().verified);
+        assert!(is_beam_proc_exe_link(
+            "/nix/store/abc-reencodarr/erts-17.1.3/bin/beam.smp (deleted)"
+        ));
+        assert!(!is_beam_image(
+            "/nix/store/abc-reencodarr/erts-17.1.3/bin/beam.smp (deleted)"
+        ));
+        assert!(!is_beam_proc_exe_link("/tmp/sleep (deleted)"));
+        assert!(!is_beam_proc_exe_link("/tmp/beam.smp (deleted) (deleted)"));
     }
 }
