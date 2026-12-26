@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::artifacts::ArtifactLayout;
@@ -153,22 +153,17 @@ where
         layout.prepare()?;
 
         let perf_data = layout.raw_profile("perf.data");
-        let call_graph = request.call_graph.to_string();
-        let command = build_perf_record_command(
-            request.event,
-            request.frequency,
-            &call_graph,
-            &perf_data,
-            target.clone(),
-            request.duration_secs,
-        )
-        .capture_output();
+        let (command, jpperf) = build_capture_command(request, &perf_data, target.clone());
+        let capture_started = SystemTime::now();
         let output = self.runner.run(&command)?;
         let recorder_failed = !output.succeeded_or_interrupted();
         if recorder_failed && !is_non_empty_file(&perf_data) {
             return Err(record_perf_failure(&output, &layout));
         }
         let _finalization = FinalizationScope::enter();
+        let jit = jpperf.map_or_else(CapturedJitArtifacts::default, |launch| {
+            launch.capture(&perf_data, capture_started)
+        });
         let (folded_stacks, profile_summary) = fold_with_logs(
             &perf_data,
             request,
@@ -208,14 +203,13 @@ where
             tool_versions,
             recorder_failed,
         )?;
+        manifest.artifacts.extend(jit.paths);
+        manifest.diagnostics.extend(jit.diagnostics);
         if !profile_summary.beam_pids.is_empty() {
             manifest.diagnostics.push(format!(
                 "BEAM image mapped in perf for PIDs {:?}. Native CPU sample weights retained.",
                 profile_summary.beam_pids
             ));
-            manifest
-                .diagnostics
-                .extend(jpperf_gate_warnings(&request.command));
         }
         let completion = super::ProfileCompletion::from_recorder(
             output.status_code,
@@ -238,24 +232,172 @@ where
     }
 }
 
-fn jpperf_gate_warnings(command: &[String]) -> Vec<String> {
-    if command.is_empty() {
-        return Vec::new();
+fn build_capture_command(
+    request: &ProfileRequest,
+    perf_data: &Path,
+    target: PerfRecordTarget,
+) -> (CommandSpec, Option<JpPerfLaunch>) {
+    let jpperf = match &target {
+        PerfRecordTarget::Command(argv) => Some(JpPerfLaunch::new(argv)),
+        PerfRecordTarget::Process(_) | PerfRecordTarget::Threads(_) => None,
+    };
+    let mut command = build_perf_record_command(
+        request.event,
+        request.frequency,
+        &request.call_graph.to_string(),
+        perf_data,
+        target,
+        request.duration_secs,
+    )
+    .capture_output();
+    if jpperf.as_ref().is_some_and(JpPerfLaunch::authorized) {
+        // jitdump timestamps use CLOCK_MONOTONIC.
+        command
+            .args
+            .splice(1..1, ["--clockid".into(), "mono".into()]);
     }
-    let env_owned: Vec<(&str, String)> = [
-        "ERL_FLAGS",
-        "ERL_AFLAGS",
-        "ERL_ZFLAGS",
-        "ELIXIR_ERL_OPTIONS",
-    ]
-    .into_iter()
-    .filter_map(|name| std::env::var(name).ok().map(|value| (name, value)))
-    .collect();
-    let env_refs: Vec<(&str, &str)> = env_owned
-        .iter()
-        .map(|(name, value)| (*name, value.as_str()))
+    (command, jpperf)
+}
+
+struct JpPerfLaunch {
+    gate: crate::beam::jit::JpPerfGateReport,
+    directory: Option<PathBuf>,
+}
+
+impl JpPerfLaunch {
+    fn new(command: &[String]) -> Self {
+        let env_owned: Vec<(&str, String)> = [
+            "ERL_FLAGS",
+            "ERL_AFLAGS",
+            "ERL_ZFLAGS",
+            "ELIXIR_ERL_OPTIONS",
+        ]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok().map(|value| (name, value)))
         .collect();
-    crate::beam::jit::evaluate_jpperf_gate(command, &env_refs).warnings
+        let env: Vec<_> = env_owned
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        Self {
+            gate: crate::beam::jit::evaluate_jpperf_gate(command, &env),
+            directory: crate::beam::jit::jpperf_directory(command, &env),
+        }
+    }
+
+    fn authorized(&self) -> bool {
+        self.gate.mode == crate::beam::jit::JpPerfMode::EnabledWithWxRisk
+    }
+
+    fn capture(self, perf_data: &Path, started: SystemTime) -> CapturedJitArtifacts {
+        let mut captured = if self.authorized() {
+            collect_beam_jit_artifacts(perf_data, started, self.directory.as_deref())
+        } else {
+            CapturedJitArtifacts::default()
+        };
+        captured.diagnostics.extend(self.gate.warnings);
+        captured
+    }
+}
+
+#[derive(Default)]
+struct CapturedJitArtifacts {
+    paths: Vec<PathBuf>,
+    diagnostics: Vec<String>,
+}
+
+fn collect_beam_jit_artifacts(
+    perf_data: &Path,
+    started: SystemTime,
+    directory: Option<&Path>,
+) -> CapturedJitArtifacts {
+    let mut captured = CapturedJitArtifacts::default();
+    let Ok(candidates) = crate::perfdata::fold::beam_jit_capture_candidates(perf_data) else {
+        captured
+            .diagnostics
+            .push("Could not verify BEAM JIT artifact ownership from perf metadata.".into());
+        return captured;
+    };
+    for (pid, marker) in candidates {
+        let map_name = format!("perf-{pid}.map");
+        let dump_name = format!("jit-{pid}.dump");
+        let dump = marker.filter(|path| path.is_absolute());
+        let map = dump
+            .as_deref()
+            .and_then(Path::parent)
+            .or(directory)
+            .map(|directory| directory.join(&map_name));
+        let artifacts = [
+            (
+                map.as_deref(),
+                &map_name,
+                crate::beam::jit::MAX_PERF_MAP_BYTES,
+            ),
+            (
+                dump.as_deref(),
+                &dump_name,
+                crate::perfdata::jit::MAX_JITDUMP_BYTES,
+            ),
+        ];
+        for (source, name, max_bytes) in artifacts {
+            let Some(source) = source else {
+                continue;
+            };
+            let destination = crate::perfdata::fold::jit::sidecar_path(perf_data, name);
+            match copy_fresh_jit_artifact(source, &destination, started, max_bytes, pid) {
+                Ok(true) => captured.paths.push(destination),
+                Ok(false) => {}
+                Err(_) => captured
+                    .diagnostics
+                    .push(format!("Could not preserve BEAM JIT artifact {name}.")),
+            }
+        }
+    }
+    captured
+}
+
+fn copy_fresh_jit_artifact(
+    source: &Path,
+    destination: &Path,
+    started: SystemTime,
+    max_bytes: u64,
+    pid: u32,
+) -> std::io::Result<bool> {
+    use std::io::{Read as _, Seek as _};
+
+    let Some(mut file) = crate::perfdata::fold::jit::open_regular(source, max_bytes) else {
+        return Ok(false);
+    };
+    let metadata = file.metadata()?;
+    if metadata.modified()? < started || metadata.created().is_ok_and(|created| created < started) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let uid = rustix::process::geteuid().as_raw();
+        if metadata.uid() != uid || metadata.nlink() != 1 {
+            return Ok(false);
+        }
+    }
+    if source.extension().is_some_and(|ext| ext == "dump") {
+        let header = crate::perfdata::jit::JitDumpHeader::read(&mut file);
+        if !header.is_ok_and(|header| header.pid == pid && header.flags == 0) {
+            return Ok(false);
+        }
+        file.rewind()?;
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(destination.parent().unwrap_or(Path::new(".")))?;
+    let copied = std::io::copy(&mut file.by_ref().take(max_bytes + 1), &mut temp)?;
+    let after = file.metadata()?;
+    if copied != metadata.len()
+        || after.modified()? != metadata.modified()?
+        || after.len() != metadata.len()
+    {
+        return Ok(false);
+    }
+    temp.persist_noclobber(destination)?;
+    Ok(true)
 }
 
 fn build_perf_manifest(

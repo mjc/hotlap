@@ -40,6 +40,7 @@ struct FoldedOffcpuSummary {
     weight_unit: &'static str,
     scope: &'static str,
     total_offcpu_ns: u64,
+    collector_clarity: crate::beam::diagnostics::CollectorAvailabilitySummary,
     #[serde(flatten)]
     folded: FoldedStackSummary,
 }
@@ -52,6 +53,7 @@ struct PerfSchedSummary {
     total_wait_ms: f64,
     total_sched_delay_ms: f64,
     total_run_ms: f64,
+    collector_clarity: crate::beam::diagnostics::CollectorAvailabilitySummary,
     threads: Vec<PerfSchedThread>,
     timehist_raw: String,
 }
@@ -266,7 +268,12 @@ where
                 }
                 artifacts
             },
-            diagnostics: offcpu_diagnostics(method, request.kind, run.completion.workload),
+            diagnostics: offcpu_diagnostics(
+                method,
+                request.kind,
+                run.completion.workload,
+                &request.command,
+            ),
         };
         crate::capture::CaptureRecord::from_offcpu(
             &manifest,
@@ -284,10 +291,31 @@ where
     }
 }
 
+fn offcpu_collector_clarity(
+    method: OffcpuMethod,
+) -> crate::beam::diagnostics::CollectorAvailabilitySummary {
+    match method {
+        OffcpuMethod::PerfSched => {
+            crate::beam::diagnostics::CollectorAvailabilitySummary::perf_sched()
+        }
+        OffcpuMethod::Bpftrace | OffcpuMethod::PerfCpuClock => {
+            crate::beam::diagnostics::CollectorAvailabilitySummary::bpftrace_offcpu()
+        }
+    }
+}
+
+fn is_beam_command(command: &[String]) -> bool {
+    crate::beam::detect::classify_launch_hint(command).is_some()
+        || command
+            .first()
+            .is_some_and(|cmd| crate::beam::detect::is_beam_image(cmd))
+}
+
 fn offcpu_diagnostics(
     method: OffcpuMethod,
     kind: ProfileKind,
     workload: super::WorkloadOutcome,
+    command: &[String],
 ) -> Vec<String> {
     let mut diagnostics = vec![format!("offcpu method: {}", method.summary_label())];
     if kind == ProfileKind::Async {
@@ -296,6 +324,9 @@ fn offcpu_diagnostics(
             super::ASYNC_OS_THREADS_SCOPE,
             super::ASYNC_OS_THREADS_SCOPE_NOTE
         ));
+    }
+    if kind == ProfileKind::Async || is_beam_command(command) {
+        diagnostics.push(offcpu_collector_clarity(method).diagnostic_note);
     }
     if workload != super::WorkloadOutcome::Unobserved {
         diagnostics.push(format!("workload outcome: {}", workload.as_str()));
@@ -532,6 +563,7 @@ fn folded_offcpu_run(
             weight_unit: "nanoseconds",
             scope: "workload_process_and_threads",
             total_offcpu_ns: folded_summary.total_count,
+            collector_clarity: offcpu_collector_clarity(method),
             folded: folded_summary,
         })?,
         folded_stacks: Some(folded_stacks),
@@ -669,6 +701,7 @@ fn summarize_perf_sched_timehist(
         total_wait_ms: threads.iter().map(|thread| thread.wait_ms).sum(),
         total_sched_delay_ms: threads.iter().map(|thread| thread.sched_delay_ms).sum(),
         total_run_ms: threads.iter().map(|thread| thread.run_ms).sum(),
+        collector_clarity: offcpu_collector_clarity(OffcpuMethod::PerfSched),
         threads,
         timehist_raw: input,
     })

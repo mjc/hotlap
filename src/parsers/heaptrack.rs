@@ -31,6 +31,15 @@ pub fn parse_heaptrack_summary(text: &str) -> HeaptrackSummary {
     summary
 }
 
+/// The interpreter's format carries a debuggee command line without a PID.
+/// A second debuggee record makes the stream ambiguous even if the printer
+/// manages to produce totals.
+pub(crate) fn has_multiple_debuggee_records(printer_stderr: &str) -> bool {
+    printer_stderr
+        .lines()
+        .any(|line| line.trim() == "Duplicated debuggee entry - corrupt data file?")
+}
+
 pub(crate) fn parse_size(text: &str) -> Option<u64> {
     let text = text.trim();
     let end = text

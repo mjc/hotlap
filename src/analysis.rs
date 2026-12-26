@@ -17,6 +17,7 @@ use crate::folded::{deannotate, printable_field, task_frame_text};
 
 pub const PROFILE_REPORT_SCHEMA_VERSION: u32 = 1;
 pub const UNKNOWN_VALUE: &str = "unknown";
+pub const MAX_CALLERS_REPORT_ROWS: usize = 10_000;
 
 const FOLDED_LANE_FILES: &[(&str, &str)] = &[
     ("beam_samples", "stacks.beam.samples.folded"),
@@ -182,6 +183,47 @@ pub struct ProfileRecursionSummary {
     pub recursive_symbols: usize,
     /// Maximum call-stack depth observed.
     pub max_depth: usize,
+}
+
+/// Direct caller aggregated across stacks containing a matched target symbol.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CallerEntry {
+    pub name: String,
+    pub samples: u64,
+    pub percent: f64,
+    pub percent_of_matched: f64,
+}
+
+/// Full root-to-target call path aggregated across matched stacks.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CallPathEntry {
+    pub path: String,
+    pub samples: u64,
+    pub percent: f64,
+    pub percent_of_matched: f64,
+}
+
+/// Structured callers and call-path attribution report built from folded stacks
+/// or reconstructed visible intervals of a legacy SVG.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct CallersAnalysis {
+    pub schema_version: u32,
+    pub source: AnalysisSource,
+    pub capabilities: AnalysisCapabilities,
+    pub warnings: Vec<String>,
+    pub pattern: String,
+    pub self_only: bool,
+    /// Full profile denominator in `source.unit`.
+    pub total_samples: u64,
+    /// Total matched weight in `source.unit` (each matching stack counted once).
+    pub matched_samples: u64,
+    pub matched_percent: f64,
+    pub matched_symbols: Vec<FlamegraphEntry>,
+    pub direct_callers: Vec<CallerEntry>,
+    pub call_paths: Vec<CallPathEntry>,
+    pub total_direct_callers: usize,
+    pub total_call_paths: usize,
+    pub truncated: bool,
 }
 
 /// Structured, source-agnostic analysis profile built directly from recorded
@@ -520,6 +562,690 @@ fn analyze_folded_stacks_inner(
     };
     analysis.recategorize(&[], 0, 0.0);
     Ok(analysis)
+}
+
+struct CallersAccumulator {
+    pattern_lower: String,
+    is_beam: bool,
+    self_only: bool,
+    total_samples: u64,
+    matched_samples: u64,
+    matched_symbols: BTreeMap<String, u64>,
+    direct_callers: BTreeMap<String, u64>,
+    call_paths: BTreeMap<String, u64>,
+    seen_symbols: FxHashSet<String>,
+    seen_callers: FxHashSet<String>,
+    seen_paths: FxHashSet<String>,
+}
+
+impl CallersAccumulator {
+    fn new(pattern: &str, is_beam: bool, self_only: bool) -> Self {
+        Self {
+            pattern_lower: pattern.to_lowercase(),
+            is_beam,
+            self_only,
+            total_samples: 0,
+            matched_samples: 0,
+            matched_symbols: BTreeMap::new(),
+            direct_callers: BTreeMap::new(),
+            call_paths: BTreeMap::new(),
+            seen_symbols: FxHashSet::default(),
+            seen_callers: FxHashSet::default(),
+            seen_paths: FxHashSet::default(),
+        }
+    }
+
+    fn frame_matches(&self, frame: &str) -> bool {
+        if frame.to_lowercase().contains(&self.pattern_lower) {
+            return true;
+        }
+        if self.is_beam {
+            let parsed = crate::beam::symbols::parse_beam_symbol(frame, &[]);
+            if parsed.display.to_lowercase().contains(&self.pattern_lower) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_frames(&mut self, frames: &[Cow<'_, str>], weight: u64) -> io::Result<()> {
+        self.total_samples = self
+            .total_samples
+            .checked_add(weight)
+            .ok_or_else(|| invalid_data("total sample weight overflow"))?;
+        if frames.is_empty() {
+            return Ok(());
+        }
+
+        self.seen_symbols.clear();
+        self.seen_callers.clear();
+        self.seen_paths.clear();
+
+        let range = if self.self_only {
+            (frames.len() - 1)..frames.len()
+        } else {
+            0..frames.len()
+        };
+
+        let mut stack_matched = false;
+        for index in range {
+            let frame = frames[index].as_ref();
+            if !self.frame_matches(frame) {
+                continue;
+            }
+            stack_matched = true;
+            if self.seen_symbols.insert(frame.to_owned()) {
+                let entry = self.matched_symbols.entry(frame.to_owned()).or_insert(0);
+                *entry = entry
+                    .checked_add(weight)
+                    .ok_or_else(|| invalid_data("matched symbol weight overflow"))?;
+            }
+            let caller = if index == 0 {
+                "[root]"
+            } else {
+                frames[index - 1].as_ref()
+            };
+            if self.seen_callers.insert(caller.to_owned()) {
+                let entry = self.direct_callers.entry(caller.to_owned()).or_insert(0);
+                *entry = entry
+                    .checked_add(weight)
+                    .ok_or_else(|| invalid_data("direct caller weight overflow"))?;
+            }
+            let mut path = String::new();
+            for (pos, segment) in frames[..=index].iter().enumerate() {
+                if pos > 0 {
+                    path.push(';');
+                }
+                path.push_str(segment.as_ref());
+            }
+            if self.seen_paths.insert(path.clone()) {
+                let entry = self.call_paths.entry(path).or_insert(0);
+                *entry = entry
+                    .checked_add(weight)
+                    .ok_or_else(|| invalid_data("call path weight overflow"))?;
+            }
+        }
+
+        if stack_matched {
+            self.matched_samples = self
+                .matched_samples
+                .checked_add(weight)
+                .ok_or_else(|| invalid_data("matched sample weight overflow"))?;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        source: AnalysisSource,
+        capabilities: AnalysisCapabilities,
+        mut warnings: Vec<String>,
+        pattern: &str,
+        limit: usize,
+        min_percent: f64,
+    ) -> io::Result<CallersAnalysis> {
+        if self.total_samples == 0 {
+            return Err(invalid_data("folded stacks contain no non-zero weights"));
+        }
+        if source.unit == UNKNOWN_VALUE && warnings.is_empty() {
+            warnings.push(
+                "unit is unspecified; folded stacks do not declare a measurement unit".to_owned(),
+            );
+        }
+        let capped_limit = limit.min(MAX_CALLERS_REPORT_ROWS);
+        let total = self.total_samples;
+        let matched = self.matched_samples;
+        let pct_total = |samples: u64| count_as_f64(samples) / count_as_f64(total) * 100.0;
+        let pct_matched = |samples: u64| {
+            if matched == 0 {
+                0.0
+            } else {
+                count_as_f64(samples) / count_as_f64(matched) * 100.0
+            }
+        };
+
+        let mut matched_symbols = count_entries(
+            self.matched_symbols
+                .iter()
+                .map(|(k, &v)| (k.as_str(), v))
+                .collect(),
+            total,
+        );
+        matched_symbols.retain(|entry| entry.percent >= min_percent);
+        let symbols_truncated = matched_symbols.len() > capped_limit;
+        matched_symbols.truncate(capped_limit);
+
+        let mut direct_callers = self
+            .direct_callers
+            .into_iter()
+            .filter(|(_, samples)| *samples > 0)
+            .map(|(name, samples)| CallerEntry {
+                name,
+                samples,
+                percent: pct_total(samples),
+                percent_of_matched: pct_matched(samples),
+            })
+            .filter(|entry| entry.percent >= min_percent)
+            .collect::<Vec<_>>();
+        direct_callers.sort_by(|left, right| {
+            right
+                .samples
+                .cmp(&left.samples)
+                .then_with(|| left.name.cmp(&right.name))
+        });
+        let total_direct_callers = direct_callers.len();
+        let callers_truncated = total_direct_callers > capped_limit;
+        direct_callers.truncate(capped_limit);
+
+        let mut call_paths = self
+            .call_paths
+            .into_iter()
+            .filter(|(_, samples)| *samples > 0)
+            .map(|(path, samples)| CallPathEntry {
+                path,
+                samples,
+                percent: pct_total(samples),
+                percent_of_matched: pct_matched(samples),
+            })
+            .filter(|entry| entry.percent >= min_percent)
+            .collect::<Vec<_>>();
+        call_paths.sort_by(|left, right| {
+            right
+                .samples
+                .cmp(&left.samples)
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        let total_call_paths = call_paths.len();
+        let paths_truncated = total_call_paths > capped_limit;
+        call_paths.truncate(capped_limit);
+
+        Ok(CallersAnalysis {
+            schema_version: PROFILE_REPORT_SCHEMA_VERSION,
+            source,
+            capabilities,
+            warnings,
+            pattern: pattern.to_owned(),
+            self_only: self.self_only,
+            total_samples: total,
+            matched_samples: matched,
+            matched_percent: pct_total(matched),
+            matched_symbols,
+            direct_callers,
+            call_paths,
+            total_direct_callers,
+            total_call_paths,
+            truncated: symbols_truncated || callers_truncated || paths_truncated,
+        })
+    }
+}
+
+/// Aggregates direct callers and full call-path weights for symbols matching
+/// `pattern` from folded stack text while preserving units and total denominator.
+///
+/// # Errors
+///
+/// Rejects malformed lines, empty frame segments, non-integer or overflowing
+/// weights, empty input, and zero total weight.
+pub fn analyze_callers_folded(
+    folded: &str,
+    source: AnalysisSource,
+    capabilities: AnalysisCapabilities,
+    pattern: &str,
+    self_only: bool,
+    limit: usize,
+    min_percent: f64,
+) -> io::Result<CallersAnalysis> {
+    let normalization = FrameNormalization::from_source(&source);
+    analyze_callers_folded_inner(
+        folded,
+        source,
+        capabilities,
+        normalization,
+        Vec::new(),
+        pattern,
+        self_only,
+        limit,
+        min_percent,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_callers_folded_inner(
+    folded: &str,
+    source: AnalysisSource,
+    capabilities: AnalysisCapabilities,
+    normalization: FrameNormalization,
+    warnings: Vec<String>,
+    pattern: &str,
+    self_only: bool,
+    limit: usize,
+    min_percent: f64,
+) -> io::Result<CallersAnalysis> {
+    let is_beam = source.scope.as_deref() == Some("beam");
+    let mut acc = CallersAccumulator::new(pattern, is_beam, self_only);
+    let mut normalized_frames = Vec::new();
+    for (line_number, raw_line) in folded.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("# ") {
+            continue;
+        }
+        let (stack, weight) = parse_folded_line_exact(line, line_number + 1)?;
+        if weight == 0 {
+            continue;
+        }
+        normalized_frames.clear();
+        for raw_frame in stack.split(';') {
+            if raw_frame.is_empty() {
+                return Err(invalid_data(format!(
+                    "line {}: empty frame in stack",
+                    line_number + 1
+                )));
+            }
+            let frame = normalization.normalize(raw_frame);
+            if frame.is_empty() {
+                return Err(invalid_data(format!(
+                    "line {}: empty frame in stack after normalization",
+                    line_number + 1
+                )));
+            }
+            normalized_frames.push(frame);
+        }
+        acc.record_frames(&normalized_frames, weight)?;
+    }
+    acc.finish(source, capabilities, warnings, pattern, limit, min_percent)
+}
+
+/// Resolves an input path (run directory, folded file, BEAM lane, or legacy SVG)
+/// and aggregates direct callers and full call paths for symbols matching `pattern`.
+///
+/// # Errors
+///
+/// Returns an error when resolution, provenance verification, reading, or parsing fails.
+pub fn analyze_callers_input(
+    input: &Path,
+    lane: Option<&str>,
+    pattern: &str,
+    self_only: bool,
+    limit: usize,
+    min_percent: f64,
+) -> io::Result<CallersAnalysis> {
+    match resolve_analysis_input(input, lane)? {
+        ResolvedAnalysisInput::FoldedStacks {
+            path,
+            source,
+            capabilities,
+            warnings,
+        } => {
+            let folded = std::fs::read_to_string(&path)?;
+            let normalization = FrameNormalization::from_source(&source);
+            analyze_callers_folded_inner(
+                &folded,
+                source,
+                capabilities,
+                normalization,
+                warnings,
+                pattern,
+                self_only,
+                limit,
+                min_percent,
+            )
+        }
+        ResolvedAnalysisInput::LegacySvg { path, lane } => {
+            let svg = std::fs::read_to_string(&path)?;
+            let parsed = parse_report_lane_with_metadata(&svg, lane.as_deref())?;
+            let lane_id = parsed.lane.clone();
+            let base = ProfileAnalysis::from_legacy_svg(parsed, &path);
+            let fragment = extract_svg_lane_fragment(&svg, lane_id.as_deref())?;
+            analyze_callers_svg_fragment(
+                fragment,
+                base.source,
+                base.capabilities,
+                base.warnings,
+                pattern,
+                self_only,
+                limit,
+                min_percent,
+            )
+        }
+    }
+}
+
+struct SvgFrameSpan {
+    name: String,
+    start: u64,
+    end: u64,
+    y: f64,
+}
+
+#[derive(Default)]
+struct SvgContainer {
+    frame: bool,
+    title: Option<String>,
+}
+
+fn svg_attribute(
+    element: &quick_xml::events::BytesStart<'_>,
+    name: &str,
+) -> io::Result<Option<String>> {
+    element
+        .try_get_attribute(name)
+        .map_err(invalid_data)?
+        .map(|attr| {
+            attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .map(Cow::into_owned)
+                .map_err(invalid_data)
+        })
+        .transpose()
+}
+
+fn extract_svg_lane_fragment<'a>(svg: &'a str, lane_id: Option<&str>) -> io::Result<&'a str> {
+    let Some(requested) = lane_id else {
+        return Ok(svg);
+    };
+    let mut reader = quick_xml::Reader::from_str(svg);
+    loop {
+        let start = reader.buffer_position();
+        match reader.read_event().map_err(invalid_data)? {
+            quick_xml::events::Event::Start(element) if element.name().as_ref() == "svg" => {
+                let Some(id) = svg_attribute(&element, "data-lane-id")? else {
+                    continue;
+                };
+                reader.read_to_end(element.name()).map_err(invalid_data)?;
+                if id == requested {
+                    let range = usize::try_from(start).map_err(invalid_data)?
+                        ..usize::try_from(reader.buffer_position()).map_err(invalid_data)?;
+                    return Ok(&svg[range]);
+                }
+            }
+            quick_xml::events::Event::Eof => break,
+            _ => {}
+        }
+    }
+    Err(invalid_data(format!(
+        "lane '{}' was not found in SVG",
+        printable_field(requested)
+    )))
+}
+
+fn read_svg_frame_spans(svg: &str) -> io::Result<(Vec<SvgFrameSpan>, Option<u64>)> {
+    use quick_xml::events::Event;
+
+    let mut reader = quick_xml::Reader::from_str(svg);
+    let mut containers = Vec::<SvgContainer>::new();
+    let mut frames = Vec::new();
+    let mut total = None;
+    loop {
+        match reader.read_event().map_err(invalid_data)? {
+            Event::Start(element) if element.name().as_ref() == "title" => {
+                let text = reader.read_text(element.name()).map_err(invalid_data)?;
+                let text = quick_xml::escape::unescape(text.as_ref()).map_err(invalid_data)?;
+                if let Some(container) = containers.last_mut().filter(|c| c.frame)
+                    && let Some((name, metadata)) = text.rsplit_once(" (")
+                    && !name.is_empty()
+                    && metadata.ends_with(')')
+                    && metadata.contains('%')
+                {
+                    container.title = Some(name.to_owned());
+                }
+            }
+            event @ (Event::Start(_) | Event::Empty(_)) => {
+                let empty = matches!(event, Event::Empty(_));
+                let (Event::Start(element) | Event::Empty(element)) = event else {
+                    unreachable!()
+                };
+                if element.name().as_ref() == "svg"
+                    && let Some(value) = svg_attribute(&element, "total_samples")?
+                {
+                    let value = value.parse().map_err(invalid_data)?;
+                    total = Some(value);
+                }
+                if element.name().as_ref() == "rect"
+                    && let Some(name) = containers.last_mut().and_then(|c| c.title.take())
+                {
+                    let start = svg_attribute(&element, "fg:x")?
+                        .ok_or_else(|| invalid_data("missing fg:x in SVG"))?
+                        .parse::<u64>()
+                        .map_err(invalid_data)?;
+                    let width = svg_attribute(&element, "fg:w")?
+                        .ok_or_else(|| invalid_data("missing fg:w in SVG"))?
+                        .parse::<u64>()
+                        .map_err(invalid_data)?;
+                    let y = svg_attribute(&element, "y")?
+                        .ok_or_else(|| invalid_data("missing y in SVG"))?
+                        .parse::<f64>()
+                        .map_err(invalid_data)?;
+                    if !y.is_finite() {
+                        return Err(invalid_data("invalid frame y coordinate"));
+                    }
+                    let end = start
+                        .checked_add(width)
+                        .ok_or_else(|| invalid_data("sample range overflow"))?;
+                    frames.push(SvgFrameSpan {
+                        name,
+                        start,
+                        end,
+                        y,
+                    });
+                }
+                if !empty {
+                    containers.push(SvgContainer {
+                        frame: matches!(element.name().as_ref(), "g" | "a"),
+                        title: None,
+                    });
+                }
+            }
+            Event::End(_) => {
+                containers.pop();
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok((frames, total))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_callers_svg_fragment(
+    svg: &str,
+    source: AnalysisSource,
+    capabilities: AnalysisCapabilities,
+    warnings: Vec<String>,
+    pattern: &str,
+    self_only: bool,
+    limit: usize,
+    min_percent: f64,
+) -> io::Result<CallersAnalysis> {
+    let (mut frames, declared_total) = read_svg_frame_spans(svg)?;
+    let root_index = frames
+        .iter()
+        .position(|frame| {
+            frame.name == "all"
+                && frame.start == 0
+                && declared_total.is_none_or(|total| frame.end == total)
+        })
+        .ok_or_else(|| invalid_data("missing Inferno aggregate frame and sample ranges"))?;
+    let root = frames.remove(root_index);
+    let total_samples = declared_total.unwrap_or(root.end);
+    if total_samples == 0 {
+        return Err(invalid_data("empty flamegraph"));
+    }
+    let inverted = frames.iter().any(|frame| frame.y > root.y);
+
+    let mut order = (0..frames.len()).collect::<Vec<_>>();
+    order.sort_by(|&left, &right| {
+        let ord = frames[left].y.total_cmp(&frames[right].y);
+        if inverted { ord } else { ord.reverse() }
+    });
+    let mut events = Vec::with_capacity(frames.len() * 2);
+    for (depth, &index) in order.iter().enumerate() {
+        let frame = &frames[index];
+        if frame.start < frame.end {
+            events.push((frame.start, true, depth));
+            events.push((frame.end, false, depth));
+        }
+    }
+    events.sort_unstable();
+
+    let is_beam = source.scope.as_deref() == Some("beam");
+    let mut acc = CallersAccumulator::new(pattern, is_beam, self_only);
+    let mut active = BTreeSet::<usize>::new();
+    let mut stack_buf = Vec::<Cow<'_, str>>::new();
+    let mut previous = 0_u64;
+
+    for (position, is_start, depth) in events {
+        if position > previous {
+            let weight = position - previous;
+            stack_buf.clear();
+            if active.is_empty() {
+                stack_buf.push(Cow::Borrowed("[unattributed]"));
+            } else {
+                for &active_depth in &active {
+                    stack_buf.push(Cow::Borrowed(frames[order[active_depth]].name.as_str()));
+                }
+            }
+            acc.record_frames(&stack_buf, weight)?;
+            previous = position;
+        }
+        if is_start {
+            active.insert(depth);
+        } else {
+            active.remove(&depth);
+        }
+    }
+    if previous < total_samples {
+        stack_buf.clear();
+        stack_buf.push(Cow::Borrowed("[unattributed]"));
+        acc.record_frames(&stack_buf, total_samples - previous)?;
+    }
+
+    acc.finish(source, capabilities, warnings, pattern, limit, min_percent)
+}
+
+/// Renders a [`CallersAnalysis`] report as bounded JSON or sanitized text.
+///
+/// # Errors
+///
+/// Returns an error if JSON serialization fails.
+pub fn render_callers_report(
+    report: &CallersAnalysis,
+    json: bool,
+) -> Result<String, serde_json::Error> {
+    if json {
+        return serde_json::to_string_pretty(report).map(|mut text| {
+            text.push('\n');
+            text
+        });
+    }
+    let unit_label = if report.source.unit == UNKNOWN_VALUE {
+        if report.capabilities.is_legacy_svg_import {
+            "sample units".to_owned()
+        } else {
+            "units (unit: unknown)".to_owned()
+        }
+    } else {
+        printable_field(&report.source.unit)
+    };
+    let mode_label = if report.self_only {
+        "self/leaf"
+    } else {
+        "inclusive"
+    };
+    let mut output = format!(
+        "{} / {} {unit_label} ({:.2}%) matching '{}' [{mode_label}]\n",
+        report.matched_samples,
+        report.total_samples,
+        report.matched_percent,
+        printable_field(&report.pattern),
+    );
+    write_source_line(&mut output, &report.source);
+    if report.matched_samples == 0 {
+        let _ = writeln!(
+            output,
+            "No symbols match '{}'.",
+            printable_field(&report.pattern)
+        );
+        return Ok(output);
+    }
+    if !report.matched_symbols.is_empty() {
+        output.push_str("\nMatched symbols\n");
+        render_entries_text(&mut output, &report.matched_symbols);
+    }
+    render_callers_sections(&mut output, report);
+    Ok(output)
+}
+
+fn write_source_line(output: &mut String, source: &AnalysisSource) {
+    let _ = write!(
+        output,
+        "Source: {} ({}) [quantity={}, unit={}, basis={}, event={}",
+        source.kind.as_str(),
+        printable_field(&source.path),
+        printable_field(&source.quantity),
+        printable_field(&source.unit),
+        printable_field(&source.count_basis),
+        printable_field(&source.event_kind),
+    );
+    if let Some(lane) = &source.lane {
+        let _ = write!(output, ", lane={}", printable_field(lane));
+    }
+    if let Some(scope) = &source.scope {
+        let _ = write!(output, ", scope={}", printable_field(scope));
+    }
+    output.push_str("]\n");
+}
+
+fn render_callers_sections(output: &mut String, report: &CallersAnalysis) {
+    let caller_heading = if report.self_only {
+        "Direct callers (exact leaf parent)"
+    } else {
+        "Direct callers (rows may overlap)"
+    };
+    let _ = writeln!(output, "\n{caller_heading}");
+    if report.direct_callers.is_empty() {
+        output.push_str("  (none after display filter)\n");
+    } else {
+        for caller in &report.direct_callers {
+            let _ = writeln!(
+                output,
+                "{:>6.2}% ({:>6.2}% of match) {:>10}  {}",
+                caller.percent,
+                caller.percent_of_matched,
+                caller.samples,
+                printable_field(&caller.name)
+            );
+        }
+        if report.total_direct_callers > report.direct_callers.len() {
+            let _ = writeln!(
+                output,
+                "  ... showing {} of {} direct callers",
+                report.direct_callers.len(),
+                report.total_direct_callers
+            );
+        }
+    }
+    output.push_str("\nCall paths (root -> target)\n");
+    if report.call_paths.is_empty() {
+        output.push_str("  (none after display filter)\n");
+    } else {
+        for path in &report.call_paths {
+            let _ = writeln!(
+                output,
+                "{:>6.2}% ({:>6.2}% of match) {:>10}  {}",
+                path.percent,
+                path.percent_of_matched,
+                path.samples,
+                printable_field(&path.path)
+            );
+        }
+        if report.total_call_paths > report.call_paths.len() {
+            let _ = writeln!(
+                output,
+                "  ... showing {} of {} call paths",
+                report.call_paths.len(),
+                report.total_call_paths
+            );
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1418,7 +2144,55 @@ fn build_dir_metadata(
 
     let (quantity, unit, count_basis, event_kind) =
         extract_backend_metadata(eff_run, eff_summary, &mut warnings);
-    let scope = eff_summary
+    push_collector_clarity_warning(eff_summary, &mut warnings);
+    let scope = resolve_dir_scope(
+        eff_summary,
+        is_dual,
+        lane_id,
+        profile_kind,
+        backend,
+        reported_lane,
+    );
+    Ok((
+        AnalysisSource {
+            kind: AnalysisSourceKind::FoldedStacks,
+            path: path.display().to_string(),
+            lane: reported_lane.map(str::to_owned),
+            scope,
+            quantity: quantity.to_owned(),
+            unit: unit.to_owned(),
+            count_basis: count_basis.to_owned(),
+            event_kind: event_kind.to_owned(),
+        },
+        capabilities,
+        warnings,
+    ))
+}
+
+fn push_collector_clarity_warning(
+    eff_summary: Option<&serde_json::Value>,
+    warnings: &mut Vec<String>,
+) {
+    if let Some(clarity_note) = eff_summary
+        .and_then(|v| v.get("collector_clarity"))
+        .and_then(|v| v.get("diagnostic_note"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|note| !note.is_empty())
+    {
+        warnings.push(clarity_note.to_owned());
+    }
+}
+
+fn resolve_dir_scope(
+    eff_summary: Option<&serde_json::Value>,
+    is_dual: bool,
+    lane_id: &str,
+    profile_kind: Option<&str>,
+    backend: Option<&str>,
+    reported_lane: Option<&str>,
+) -> Option<String> {
+    eff_summary
         .and_then(|v| v.get("scope"))
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.trim().is_empty())
@@ -1435,21 +2209,7 @@ fn build_dir_metadata(
             } else {
                 reported_lane.map(str::to_owned)
             }
-        });
-    Ok((
-        AnalysisSource {
-            kind: AnalysisSourceKind::FoldedStacks,
-            path: path.display().to_string(),
-            lane: reported_lane.map(str::to_owned),
-            scope,
-            quantity: quantity.to_owned(),
-            unit: unit.to_owned(),
-            count_basis: count_basis.to_owned(),
-            event_kind: event_kind.to_owned(),
-        },
-        capabilities,
-        warnings,
-    ))
+        })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1738,11 +2498,17 @@ fn validate_beam_diff(before: &AnalysisSource, after: &AnalysisSource) -> io::Re
             meta.code_epoch,
             meta.stratum,
             meta.scheduler_class,
+            meta.shared_owner_group,
+            meta.node.jit_mode,
             otp_release,
             erts_version,
         ))
     };
-    if before.scope != after.scope || before.lane != after.lane || load(before)? != load(after)? {
+    if before.scope != after.scope
+        || before.lane != after.lane
+        || before.event_kind != after.event_kind
+        || load(before)? != load(after)?
+    {
         return Err(invalid_data(
             "cannot diff BEAM runs with different scope, cohort, event, method, clock or runtime",
         ));

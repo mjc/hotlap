@@ -270,6 +270,22 @@ fn xctrace_diagnostics(kind: ProfileKind) -> Vec<String> {
             super::ASYNC_OS_THREADS_SCOPE_NOTE
         ));
     }
+    match kind {
+        ProfileKind::Offcpu | ProfileKind::Async => {
+            diagnostics.push(
+                crate::beam::diagnostics::CollectorAvailabilitySummary::macos_xctrace_thread_state(
+                )
+                .diagnostic_note,
+            );
+        }
+        ProfileKind::Latency => {
+            diagnostics.push(
+                crate::beam::diagnostics::CollectorAvailabilitySummary::macos_xctrace_syscalls()
+                    .diagnostic_note,
+            );
+        }
+        ProfileKind::Cpu | ProfileKind::Memory => {}
+    }
     diagnostics
 }
 
@@ -419,7 +435,9 @@ fn summarize(
             let (syscalls, total_duration_ns) = parse_syscalls(xml, pid)?;
             let total_calls = syscalls.total_calls;
             let total_seconds = syscalls.total_seconds;
-            super::strace::write_syscalls(layout, &syscalls)?;
+            let clarity =
+                crate::beam::diagnostics::CollectorAvailabilitySummary::macos_xctrace_syscalls();
+            super::strace::write_syscalls_with_clarity(layout, &syscalls, &clarity)?;
             let stats = crate::capture::XctraceCaptureStats {
                 pid,
                 observed_records: Some(total_calls),
@@ -471,6 +489,10 @@ fn summarize(
             }
             let mut summary_text = profile.text();
             let mut summary_json = serde_json::to_value(&profile)?;
+            summary_json["collector_clarity"] = serde_json::to_value(
+                crate::beam::diagnostics::CollectorAvailabilitySummary::macos_xctrace_thread_state(
+                ),
+            )?;
             if kind == ProfileKind::Async {
                 summary_text = format!(
                     "scope: {} ({})\n{}",
