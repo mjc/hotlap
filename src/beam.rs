@@ -1,3 +1,6 @@
 pub mod capture;
 pub mod detect;
+pub mod diagnostics;
+pub mod jit;
+pub mod memory;
 pub mod symbols;

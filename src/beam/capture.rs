@@ -575,7 +575,7 @@ pub fn read_sidecar_reader<R: Read>(
     })
 }
 
-fn read_bounded_line<R: BufRead>(
+pub(crate) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     out: &mut Vec<u8>,
     max_line_bytes: usize,

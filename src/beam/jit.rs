@@ -1,0 +1,357 @@
+//! `BeamAsm` JIT map parsing, `+JPperf` safety gating, frame-pointer coverage checks,
+//! and code-generation epoch verification for source locations.
+
+use std::fmt;
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::beam::capture::{BeamCodeEpoch, SidecarReadError, read_bounded_line};
+use crate::beam::symbols::{ParsedBeamSymbol, parse_beam_symbol};
+
+pub const MAX_PERF_MAP_LINE_BYTES: usize = 64 * 1024;
+pub const MAX_PERF_MAP_ENTRIES: usize = 500_000;
+
+/// Observed `+JPperf` / `+JMsingle` state from argv or BEAM flag environment variables.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JpPerfMode {
+    /// Not enabled; `BeamAsm` uses default W^X mappings and writes no `perf-<pid>.map`.
+    Disabled,
+    /// Explicitly enabled by the user; enables single-mapped writable+executable JIT memory (`+JMsingle`).
+    EnabledWithWxRisk,
+    /// Conflicting or unverified flags (for example `+JPperf` without an explicit value).
+    Unknown,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct JpPerfGateReport {
+    pub mode: JpPerfMode,
+    pub single_mapped_wx: bool,
+    pub silent_enable_allowed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<String>,
+}
+
+/// Evaluates explicit `+JPperf` / `+JMsingle` launch settings without ever enabling them.
+#[must_use]
+pub fn evaluate_jpperf_gate(argv: &[String], env_flags: &[(&str, &str)]) -> JpPerfGateReport {
+    let mut enabled = false;
+    let mut disabled = false;
+    let mut single_mapped = false;
+    let mut unknown = false;
+
+    let mut inspect_tokens = |tokens: &[String]| {
+        let mut iter = tokens.iter().map(String::as_str);
+        while let Some(tok) = iter.next() {
+            match tok {
+                "+JPperf" => match iter.next() {
+                    Some("true") => enabled = true,
+                    Some("false") => disabled = true,
+                    _ => unknown = true,
+                },
+                "+JMsingle" => match iter.next() {
+                    Some("true") => single_mapped = true,
+                    Some("false") => {}
+                    _ => unknown = true,
+                },
+                _ => {
+                    if let Some(rest) = tok.strip_prefix("+JPperf=") {
+                        match rest {
+                            "true" => enabled = true,
+                            "false" => disabled = true,
+                            _ => unknown = true,
+                        }
+                    } else if tok == "+JPperfbranch" {
+                        unknown = true;
+                    }
+                }
+            }
+        }
+    };
+
+    inspect_tokens(argv);
+    for (name, value) in env_flags {
+        if matches!(
+            *name,
+            "ERL_FLAGS" | "ERL_AFLAGS" | "ERL_ZFLAGS" | "ELIXIR_ERL_OPTIONS"
+        ) {
+            let split: Vec<String> = value.split_whitespace().map(ToOwned::to_owned).collect();
+            inspect_tokens(&split);
+        }
+    }
+
+    let (mode, warnings, remediation) = if unknown || (enabled && disabled) {
+        (
+            JpPerfMode::Unknown,
+            vec!["ambiguous or unverified +JPperf / +JMsingle flags detected".to_owned()],
+            Some(
+                "pass an explicit '+JPperf true' or '+JPperf false' only in controlled runs"
+                    .to_owned(),
+            ),
+        )
+    } else if enabled {
+        let mut w = vec![
+            "+JPperf true enables single-mapped writable+executable JIT memory (+JMsingle); Hot Lap never enables it automatically".to_owned(),
+        ];
+        if !single_mapped {
+            w.push("OTP implies +JMsingle true when +JPperf true is active".to_owned());
+        }
+        (JpPerfMode::EnabledWithWxRisk, w, None)
+    } else {
+        (
+            JpPerfMode::Disabled,
+            Vec::new(),
+            Some(
+                "default OTP JIT emits no perf-<pid>.map; use hotlap_beam for portable symbols or explicitly opt into '+JPperf true' in an isolated environment".to_owned(),
+            ),
+        )
+    };
+
+    JpPerfGateReport {
+        mode,
+        single_mapped_wx: enabled || single_mapped,
+        silent_enable_allowed: false,
+        warnings,
+        remediation,
+    }
+}
+
+/// One symbol entry parsed from a Linux `perf-<pid>.map` file written by `BeamAsm`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BeamPerfMapEntry {
+    pub start_addr: u64,
+    pub size: u64,
+    pub symbol: ParsedBeamSymbol,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BeamPerfMapIndex {
+    entries: Vec<BeamPerfMapEntry>,
+    pub skipped_lines: usize,
+    pub truncated_tail_dropped: bool,
+}
+
+impl BeamPerfMapIndex {
+    /// Resolves an instruction pointer strictly within `[start_addr, start_addr + size)`.
+    #[must_use]
+    pub fn resolve(&self, addr: u64) -> Option<(&BeamPerfMapEntry, u64)> {
+        let idx = self.entries.partition_point(|e| e.start_addr <= addr);
+        let entry = self.entries.get(idx.checked_sub(1)?)?;
+        let offset = addr.checked_sub(entry.start_addr)?;
+        (offset < entry.size).then_some((entry, offset))
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Streams a Linux `perf-<pid>.map` file without `mmap` and normalizes `BeamAsm` symbols.
+///
+/// # Errors
+/// Returns [`SidecarReadError`] on I/O, line-length, or entry-count limits.
+pub fn read_beam_perf_map_path(
+    path: &Path,
+    app_prefixes: &[&str],
+) -> Result<BeamPerfMapIndex, SidecarReadError> {
+    let file = File::open(path).map_err(|err| SidecarReadError::Io(err.to_string()))?;
+    read_beam_perf_map_reader(file, app_prefixes, MAX_PERF_MAP_ENTRIES)
+}
+
+/// Streams a `perf-<pid>.map` from any [`Read`] source with explicit line and entry bounds.
+///
+/// # Errors
+/// Returns [`SidecarReadError`] on I/O, line-length, or entry-count limits.
+pub fn read_beam_perf_map_reader<R: Read>(
+    reader: R,
+    app_prefixes: &[&str],
+    max_entries: usize,
+) -> Result<BeamPerfMapIndex, SidecarReadError> {
+    let mut buf = BufReader::new(reader);
+    let mut line_buf = Vec::new();
+    let mut entries = Vec::new();
+    let mut skipped_lines = 0_usize;
+    let mut line_no = 0_usize;
+    let mut truncated_tail_dropped = false;
+
+    loop {
+        line_buf.clear();
+        let read_len = read_bounded_line(
+            &mut buf,
+            &mut line_buf,
+            MAX_PERF_MAP_LINE_BYTES,
+            line_no + 1,
+        )?;
+        if read_len == 0 {
+            break;
+        }
+        line_no += 1;
+        let has_nl = line_buf.ends_with(b"\n");
+        while line_buf.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+            line_buf.pop();
+        }
+        if line_buf.is_empty() {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            skipped_lines += 1;
+            continue;
+        };
+        if let Some(entry) = parse_perf_map_line(line, app_prefixes) {
+            if entries.len() >= max_entries {
+                return Err(SidecarReadError::TooManyRecords { limit: max_entries });
+            }
+            entries.push(entry);
+        } else if !has_nl {
+            truncated_tail_dropped = true;
+        } else {
+            skipped_lines += 1;
+        }
+    }
+    entries.sort_by_key(|e| (e.start_addr, e.size));
+    Ok(BeamPerfMapIndex {
+        entries,
+        skipped_lines,
+        truncated_tail_dropped,
+    })
+}
+
+fn parse_perf_map_line(line: &str, app_prefixes: &[&str]) -> Option<BeamPerfMapEntry> {
+    let mut parts = line.splitn(3, char::is_whitespace);
+    let addr_hex = parts.next()?.trim_start_matches("0x");
+    let size_hex = parts.next()?.trim_start_matches("0x");
+    let raw_sym = parts.next()?.trim();
+    if raw_sym.is_empty() {
+        return None;
+    }
+    let start_addr = u64::from_str_radix(addr_hex, 16).ok()?;
+    let size = u64::from_str_radix(size_hex, 16).ok()?;
+    if size == 0 {
+        return None;
+    }
+    // Strip optional `BeamAsm` `$` prefix emitted by OTP `+JPperf true` only after preserving raw.
+    let normalized = raw_sym.strip_prefix('$').unwrap_or(raw_sym);
+    Some(BeamPerfMapEntry {
+        start_addr,
+        size,
+        symbol: parse_beam_symbol(normalized, app_prefixes),
+    })
+}
+
+/// Coverage summary for frame-pointer unwinding across observed native samples.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FramePointerCoverage {
+    pub total_samples: u64,
+    pub unwound_to_root: u64,
+    pub truncated_at_jit: u64,
+    pub unknown_samples: u64,
+    pub ratio_unwound: f64,
+    pub sufficient_for_call_chains: bool,
+}
+
+#[must_use]
+pub fn evaluate_frame_pointer_coverage(
+    total_samples: u64,
+    unwound_to_root: u64,
+    truncated_at_jit: u64,
+    unknown_samples: u64,
+) -> FramePointerCoverage {
+    let ratio = if total_samples == 0 {
+        0.0
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let r = unwound_to_root.min(total_samples) as f64 / total_samples as f64;
+        r
+    };
+    FramePointerCoverage {
+        total_samples,
+        unwound_to_root,
+        truncated_at_jit,
+        unknown_samples,
+        ratio_unwound: ratio,
+        sufficient_for_call_chains: total_samples > 0 && ratio >= 0.85,
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SourceEpochError {
+    ModuleMismatch {
+        expected: String,
+        found: String,
+    },
+    VersionMismatch {
+        expected: Option<String>,
+        found: Option<String>,
+    },
+    DigestMismatch {
+        expected: Option<String>,
+        found: Option<String>,
+    },
+}
+
+impl fmt::Display for SourceEpochError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ModuleMismatch { expected, found } => {
+                write!(
+                    f,
+                    "source module mismatch: expected '{expected}', found '{found}'"
+                )
+            }
+            Self::VersionMismatch { expected, found } => {
+                write!(
+                    f,
+                    "hot-reload code version mismatch: expected {expected:?}, found {found:?}"
+                )
+            }
+            Self::DigestMismatch { expected, found } => {
+                write!(
+                    f,
+                    "code MD5 digest mismatch: expected {expected:?}, found {found:?}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for SourceEpochError {}
+
+/// Ensures a source-location lookup matches the exact loaded BEAM module generation.
+///
+/// # Errors
+/// Returns [`SourceEpochError`] when module name, version, or MD5 digest disagrees.
+pub fn verify_code_epoch(
+    expected: &BeamCodeEpoch,
+    actual: &BeamCodeEpoch,
+) -> Result<(), SourceEpochError> {
+    if expected.module != actual.module {
+        return Err(SourceEpochError::ModuleMismatch {
+            expected: expected.module.clone(),
+            found: actual.module.clone(),
+        });
+    }
+    if expected.version != actual.version {
+        return Err(SourceEpochError::VersionMismatch {
+            expected: expected.version.clone(),
+            found: actual.version.clone(),
+        });
+    }
+    if expected.md5_hex != actual.md5_hex {
+        return Err(SourceEpochError::DigestMismatch {
+            expected: expected.md5_hex.clone(),
+            found: actual.md5_hex.clone(),
+        });
+    }
+    Ok(())
+}

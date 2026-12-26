@@ -166,11 +166,16 @@ fn record_and_capture(
             return Err(detail.into());
         }
         None => {
-            let detail = missing_capture_error(
+            let mut detail = missing_capture_error(
                 workload_output.status_code,
                 cancellation_signal,
                 &workload_output.stderr,
             );
+            if crate::beam::detect::classify_launch_hint(&request.command).is_some() {
+                detail.push_str(
+                    " Detected a BEAM launcher command; wrapper exec into beam.smp can drop DYLD_INSERT_LIBRARIES/libLeaksAtExit hooks. Target beam.smp directly or collect ERTS memory categories via hotlap_beam.",
+                );
+            }
             std::fs::write(layout.tool_errors_log(), format!("{detail}\n"))?;
             return Err(detail.into());
         }
