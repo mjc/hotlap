@@ -33,7 +33,7 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
         let graph = layout.raw_profile("memgraph");
         let events = layout.raw_profile("malloc_history");
         let recorded = record_and_capture(self.0, request, &layout, &graph)?;
-        let heap_summary = summarize_graph(
+        let (heap_summary, unmatched) = summarize_graph(
             self.0,
             &layout,
             &graph,
@@ -46,8 +46,11 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
             .or(recorded.cancellation_signal);
         let mut artifacts = layout.standard_manifest_artifacts();
         artifacts.extend([graph, events, layout.raw_profile("leaks")]);
-        let diagnostics =
+        let mut diagnostics =
             completion_diagnostics(recorded.workload_output.status_code, final_cancellation);
+        if unmatched > 0 {
+            diagnostics.push(partial_history_note(unmatched));
+        }
         let mut manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
@@ -78,8 +81,15 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
             workload: workload_outcome,
             cancellation_signal: final_cancellation,
         };
-        crate::capture::CaptureRecord::from_macos_heap(&manifest, &heap_summary, completion)
-            .publish_manifest_and_capture(&layout, &mut manifest)?;
+        let mut capture =
+            crate::capture::CaptureRecord::from_macos_heap(&manifest, &heap_summary, completion);
+        if unmatched > 0
+            && let Some(series) = capture.series.first_mut()
+        {
+            series.coverage.status = crate::capture::CoverageStatus::Partial;
+            series.coverage.notes.push(partial_history_note(unmatched));
+        }
+        capture.publish_manifest_and_capture(&layout, &mut manifest)?;
         Ok(ProfileResult {
             layout,
             manifest,
@@ -279,13 +289,19 @@ fn missing_capture_error(
     }
 }
 
+fn partial_history_note(unmatched: u64) -> String {
+    format!(
+        "Partial allocation history. {unmatched} unmatched FREE events. Peak live bytes are unavailable."
+    )
+}
+
 fn summarize_graph(
     runner: &impl CommandRunner,
     layout: &ArtifactLayout,
     graph: &std::path::Path,
     events: &std::path::Path,
     capture_stderr: &[u8],
-) -> BackendResult<HeapProfileSummary> {
+) -> BackendResult<(HeapProfileSummary, u64)> {
     let history = runner.run(
         &CommandSpec::new("malloc_history")
             .finalization()
@@ -304,7 +320,7 @@ fn summarize_graph(
         )
         .into());
     }
-    let mut summary = parse_history(&String::from_utf8_lossy(&history.stdout))?;
+    let (mut summary, unmatched) = parse_history(&String::from_utf8_lossy(&history.stdout))?;
     let report = runner.run(
         &CommandSpec::new("leaks")
             .finalization()
@@ -332,13 +348,18 @@ fn summarize_graph(
     let temporary = summary
         .temporary_allocations
         .map_or_else(|| "unknown".to_string(), |value| value.to_string());
+    let note = if unmatched > 0 {
+        format!("{}\n", partial_history_note(unmatched))
+    } else {
+        String::new()
+    };
     std::fs::write(
         layout.summary_txt(),
         format!(
-            "{totals}temporary memory allocations: {temporary} (process-wide adjacent ALLOC/FREE pairs)\nleaks reported: {leaked} bytes\n"
+            "{note}{totals}temporary memory allocations: {temporary} (process-wide adjacent ALLOC/FREE pairs)\nleaks reported: {leaked} bytes\n"
         ),
     )?;
-    Ok(summary)
+    Ok((summary, unmatched))
 }
 
 fn leaked_bytes(report: &str, status: Option<i32>) -> BackendResult<u64> {
@@ -420,8 +441,10 @@ fn parse_alloc_line(entry: &str) -> BackendResult<(u64, u64)> {
     Ok((start, size))
 }
 
-fn parse_history(text: &str) -> BackendResult<HeapProfileSummary> {
+fn parse_history(text: &str) -> BackendResult<(HeapProfileSummary, u64)> {
     let mut live = HashMap::new();
+    let mut unmatched = 0;
+    let mut freed = std::collections::HashSet::new();
     let mut current = 0_u64;
     let mut peak = 0_u64;
     let mut count = 0_u64;
@@ -449,6 +472,7 @@ fn parse_history(text: &str) -> BackendResult<HeapProfileSummary> {
         }
         if let Some(entry) = line.strip_prefix("ALLOC ") {
             let (addr, size) = parse_alloc_line(entry)?;
+            freed.remove(&addr);
             if live.insert(addr, size).is_some() {
                 return Err("duplicate live malloc_history address".into());
             }
@@ -464,9 +488,19 @@ fn parse_history(text: &str) -> BackendResult<HeapProfileSummary> {
                 .split_once(':')
                 .ok_or("invalid malloc_history FREE")?;
             let addr = address(start)?;
-            let size = live
-                .remove(&addr)
-                .ok_or("malloc_history FREE without allocation")?;
+            if !freed.insert(addr) {
+                return Err("duplicate malloc_history FREE without intervening allocation".into());
+            }
+            let Some(size) = live.remove(&addr) else {
+                // A complete native export can contain a deallocation of an
+                // object created before logging began. Its size is unknowable.
+                if !has_header {
+                    return Err("malloc_history FREE without allocation".into());
+                }
+                unmatched += 1;
+                last_alloc = None;
+                continue;
+            };
             current = current
                 .checked_sub(size)
                 .ok_or("malloc_history size underflow")?;
@@ -497,14 +531,17 @@ fn parse_history(text: &str) -> BackendResult<HeapProfileSummary> {
     if count == 0 {
         return Err("no heap allocations in malloc_history export".into());
     }
-    Ok(HeapProfileSummary {
-        total_allocations: Some(count),
-        peak_heap_bytes: Some(peak),
-        temporary_allocations: Some(temporary),
-        leaked_bytes: None,
-        peak_rss_bytes: None,
-        runtime_seconds: None,
-    })
+    Ok((
+        HeapProfileSummary {
+            total_allocations: Some(count),
+            peak_heap_bytes: (unmatched == 0).then_some(peak),
+            temporary_allocations: Some(temporary),
+            leaked_bytes: None,
+            peak_rss_bytes: None,
+            runtime_seconds: None,
+        },
+        unmatched,
+    ))
 }
 
 #[cfg(test)]
@@ -571,7 +608,8 @@ mod tests {
     #[test]
     fn parses_real_report_framing_and_rejects_truncation() {
         let full = "malloc_history Report Version:  2.0\nProcess: test [1]\n----\nVM_ALLOC 0x500-0x5ff [size=256]: vm\nALLOC 0x10-0x1f [size=16]: a\nVM_DEALLOC  0x500: vm\nFREE  0x10: release\nBinary Images:\n0x1000 - 0x2000 test\n";
-        let summary = super::parse_history(full).unwrap();
+        let (summary, unmatched) = super::parse_history(full).unwrap();
+        assert_eq!(unmatched, 0);
         assert_eq!(summary.total_allocations, Some(1));
         assert_eq!(summary.peak_heap_bytes, Some(16));
         assert_eq!(summary.temporary_allocations, Some(1));

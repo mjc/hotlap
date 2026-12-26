@@ -877,3 +877,23 @@ int main(int argc, char **argv) {
         assert!(tool_err.contains("cancelled"), "{tool_err}");
     }
 }
+
+#[test]
+fn unmatched_initial_free_keeps_measured_events_and_withholds_peak() {
+    let (summary, text, manifest) = profile_with_stderr(
+        "malloc_history Report Version:  2.0\nProcess: beam.smp [7]\n----\n\
+         FREE  0x10: dyld\nALLOC 0x10-0x1f [size=16]: later reuse\nFREE  0x10: release\nBinary Images:\n",
+        "",
+    ).unwrap();
+    assert_eq!(summary["total_allocations"], 1);
+    assert_eq!(summary["temporary_allocations"], 1);
+    assert_eq!(summary["leaked_bytes"], 16);
+    assert!(summary["peak_heap_bytes"].is_null());
+    assert!(text.contains("1 unmatched FREE"));
+    assert!(
+        manifest["diagnostics"]
+            .to_string()
+            .contains("1 unmatched FREE")
+    );
+    assert!(profile("malloc_history Report Version:  2.0\n----\nALLOC 0x20 [size=16]: a\nFREE  0x20: b\nFREE  0x20: duplicate\nBinary Images:\n").is_err());
+}

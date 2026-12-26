@@ -1644,7 +1644,14 @@ fn check_pair_compatible(
             second_id: right.id.clone(),
         });
     }
-    if left.beam.is_some() != right.beam.is_some() {
+    let requires_vm = |series: &MeasurementSeries| {
+        series.beam.is_some()
+            || matches!(
+                series.execution_unit,
+                ExecutionUnit::BeamProcess { .. } | ExecutionUnit::BeamScheduler { .. }
+            )
+    };
+    if (requires_vm(left) || requires_vm(right)) && (left.beam.is_none() || right.beam.is_none()) {
         return Err(SumRejection::IncompatibleRuntime {
             first_id: left.id.clone(),
             second_id: right.id.clone(),

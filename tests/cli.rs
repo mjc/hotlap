@@ -33,12 +33,19 @@ fn plumbing_imports_scoped_beam_diagnostic_rows() {
     let dir = tempfile::tempdir().unwrap();
     let tprof = dir.path().join("tprof.txt");
     std::fs::write(&tprof, "lists:reverse/1 4 24\n").unwrap();
+    let missing_scope = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"))
+        .args(["plumbing", "parse", "beam", "tprof", "--mode", "call-count"])
+        .arg(&tprof)
+        .output()
+        .unwrap();
+    assert!(!missing_scope.status.success());
     let tprof_out = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"))
         .args([
             "plumbing",
             "parse",
             "beam",
             "tprof",
+            "--lab-only",
             "--mode",
             "call-count",
             "--json",
@@ -58,7 +65,7 @@ fn plumbing_imports_scoped_beam_diagnostic_rows() {
     let lcnt = dir.path().join("lcnt.txt");
     std::fs::write(&lcnt, "run_queue 100 5 700\n").unwrap();
     let lcnt_out = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"))
-        .args(["plumbing", "parse", "beam", "lcnt", "--json"])
+        .args(["plumbing", "parse", "beam", "lcnt", "--lab-only", "--json"])
         .arg(&lcnt)
         .output()
         .unwrap();

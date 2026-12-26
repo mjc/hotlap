@@ -108,6 +108,9 @@ pub enum ParseBeamCommand {
 
 #[derive(Debug, Args)]
 pub struct ParseBeamTprofArgs {
+    /// Acknowledge that this import contains operator-approved lab-only profiling data.
+    #[arg(long, required = true, action = ArgAction::SetTrue)]
+    pub lab_only: bool,
     /// tprof mode determines the measurement unit (call-time, call-count, call-memory).
     #[arg(long, value_enum)]
     pub mode: crate::beam::diagnostics::TprofMode,
@@ -121,6 +124,9 @@ pub struct ParseBeamTprofArgs {
 
 #[derive(Debug, Args)]
 pub struct ParseBeamLcntArgs {
+    /// Acknowledge that this import contains isolated lab-only ERTS lock-counter data.
+    #[arg(long, required = true, action = ArgAction::SetTrue)]
+    pub lab_only: bool,
     #[arg(long)]
     pub json: bool,
     pub input: PathBuf,

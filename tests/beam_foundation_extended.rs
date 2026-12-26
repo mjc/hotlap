@@ -139,23 +139,37 @@ fn diagnostics_parsers_and_span_correlation_stay_bounded_and_non_causal() {
 
     let spans = vec![RequestSpan {
         span_id: "req-1".to_owned(),
+        node: "n@host".to_owned(),
+        vm_incarnation: "run-1".to_owned(),
+        clock_domain: "vm-mono-1".to_owned(),
         pid: "<0.9.0>".to_owned(),
         start_ns: 100,
         end_ns: 300,
     }];
-    let obs = vec![
+    let mut obs = vec![
         ProcessObservation {
+            node: "n@host".to_owned(),
+            vm_incarnation: "run-1".to_owned(),
+            clock_domain: "vm-mono-1".to_owned(),
             pid: "<0.9.0>".to_owned(),
             monotonic_ns: 150,
             mailbox_depth: 12,
         },
         ProcessObservation {
-            pid: "<0.10.0>".to_owned(),
+            node: "other@host".to_owned(),
+            vm_incarnation: "run-2".to_owned(),
+            clock_domain: "vm-mono-2".to_owned(),
+            pid: "<0.9.0>".to_owned(),
             monotonic_ns: 150,
             mailbox_depth: 99,
         },
     ];
-    let corr = correlate_request_spans(&spans, &obs);
+    obs.push(ProcessObservation {
+        monotonic_ns: spans[0].end_ns,
+        mailbox_depth: 98,
+        ..obs[0].clone()
+    });
+    let corr = correlate_request_spans(&spans, &obs).unwrap();
     assert_eq!(corr[0].overlapping_observations, 1);
     assert_eq!(corr[0].peak_mailbox_depth, Some(12));
     assert_eq!(corr[0].causal_claim, "temporal_overlap_only");

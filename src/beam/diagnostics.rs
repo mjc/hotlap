@@ -11,6 +11,8 @@ use crate::beam::symbols::{ParsedBeamSymbol, parse_beam_symbol};
 
 pub const MAX_DIAG_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_DIAG_RECORDS: usize = 200_000;
+pub const MAX_CORRELATION_SPANS: usize = 100_000;
+pub const MAX_CORRELATION_OBSERVATIONS: usize = 200_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -205,15 +207,21 @@ pub fn parse_lcnt_reader<R: Read>(reader: R) -> Result<LcntImportReport, Sidecar
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RequestSpan {
     pub span_id: String,
+    pub node: String,
+    pub vm_incarnation: String,
+    pub clock_domain: String,
     pub pid: String,
-    pub start_ns: u64,
-    pub end_ns: u64,
+    pub start_ns: i64,
+    pub end_ns: i64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProcessObservation {
+    pub node: String,
+    pub vm_incarnation: String,
+    pub clock_domain: String,
     pub pid: String,
-    pub monotonic_ns: u64,
+    pub monotonic_ns: i64,
     pub mailbox_depth: u64,
 }
 
@@ -226,34 +234,84 @@ pub struct SpanCorrelation {
     pub causal_claim: &'static str,
 }
 
-/// Correlates preexisting request spans with process observations purely by matching PID and
-/// monotonic interval overlap. Never asserts causality.
-#[must_use]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CorrelationError {
+    TooManySpans { found: usize, limit: usize },
+    TooManyObservations { found: usize, limit: usize },
+    InvalidSpan { span_id: String },
+    TooManyOverlaps,
+}
+
+/// Correlates bounded spans against observations with matching node, VM incarnation, PID, and
+/// clock domain. Intervals are half-open so adjacent requests never share an endpoint.
+/// This reports temporal overlap only.
+///
+/// # Errors
+/// Returns an error when either input exceeds its cap or a span has incomplete identity or an
+/// empty or inverted window, or the total number of matches exceeds the work budget.
 pub fn correlate_request_spans(
     spans: &[RequestSpan],
     observations: &[ProcessObservation],
-) -> Vec<SpanCorrelation> {
-    spans
-        .iter()
-        .map(|span| {
-            let mut count = 0_usize;
-            let mut peak: Option<u64> = None;
-            for obs in observations {
-                if obs.pid == span.pid
-                    && obs.monotonic_ns >= span.start_ns
-                    && obs.monotonic_ns <= span.end_ns
-                {
-                    count += 1;
-                    peak = Some(peak.map_or(obs.mailbox_depth, |p| p.max(obs.mailbox_depth)));
-                }
-            }
-            SpanCorrelation {
+) -> Result<Vec<SpanCorrelation>, CorrelationError> {
+    if spans.len() > MAX_CORRELATION_SPANS {
+        return Err(CorrelationError::TooManySpans {
+            found: spans.len(),
+            limit: MAX_CORRELATION_SPANS,
+        });
+    }
+    if observations.len() > MAX_CORRELATION_OBSERVATIONS {
+        return Err(CorrelationError::TooManyObservations {
+            found: observations.len(),
+            limit: MAX_CORRELATION_OBSERVATIONS,
+        });
+    }
+    for span in spans {
+        if span.span_id.trim().is_empty()
+            || span.node.trim().is_empty()
+            || span.vm_incarnation.trim().is_empty()
+            || span.clock_domain.trim().is_empty()
+            || span.pid.trim().is_empty()
+            || span.start_ns >= span.end_ns
+        {
+            return Err(CorrelationError::InvalidSpan {
                 span_id: span.span_id.clone(),
-                pid: span.pid.clone(),
-                overlapping_observations: count,
-                peak_mailbox_depth: peak,
-                causal_claim: "temporal_overlap_only",
-            }
-        })
-        .collect()
+            });
+        }
+    }
+    let mut index = std::collections::BTreeMap::new();
+    for obs in observations {
+        let key = (&obs.node, &obs.vm_incarnation, &obs.clock_domain, &obs.pid);
+        index
+            .entry(key)
+            .or_insert_with(Vec::new)
+            .push((obs.monotonic_ns, obs.mailbox_depth));
+    }
+    for series in index.values_mut() {
+        series.sort_unstable();
+    }
+    let mut remaining = MAX_CORRELATION_OBSERVATIONS * 10;
+    let mut results = Vec::with_capacity(spans.len());
+    for span in spans {
+        let key = (
+            &span.node,
+            &span.vm_incarnation,
+            &span.clock_domain,
+            &span.pid,
+        );
+        let series = index.get(&key).map_or(&[][..], Vec::as_slice);
+        let start = series.partition_point(|&(time, _)| time < span.start_ns);
+        let end = series.partition_point(|&(time, _)| time < span.end_ns);
+        let matching = &series[start..end];
+        remaining = remaining
+            .checked_sub(matching.len())
+            .ok_or(CorrelationError::TooManyOverlaps)?;
+        results.push(SpanCorrelation {
+            span_id: span.span_id.clone(),
+            pid: span.pid.clone(),
+            overlapping_observations: matching.len(),
+            peak_mailbox_depth: matching.iter().map(|&(_, depth)| depth).max(),
+            causal_claim: "temporal_overlap_only",
+        });
+    }
+    Ok(results)
 }
