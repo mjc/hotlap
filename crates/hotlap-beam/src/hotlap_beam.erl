@@ -92,9 +92,12 @@ collect(OutPath, Opts, Parent, Ref) ->
         Summary = maps:with([samples, dropped_procs], Final),
         ok = write_footer(Io, Summary#{exec_inc => ExecInc}),
         ok = file:sync(File),
+        ok = file:close(File),
         {ok, Summary}
-    after
-        ok = file:close(File)
+    catch
+        Class:Reason:Stack ->
+            _ = file:close(File),
+            erlang:raise(Class, Reason, Stack)
     end.
 
 write_row({File, Counts, MaxBytes}, Line) ->

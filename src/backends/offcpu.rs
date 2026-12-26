@@ -377,6 +377,12 @@ where
         use super::WorkloadOutcome;
         use std::io::Write;
 
+        if crate::beam::detect::redact_argv(&request.command) != request.command {
+            return Err(
+                "refusing to launch cookie-bearing command via bpftrace temporary launch script; use --offcpu-method perf-sched instead"
+                    .into(),
+            );
+        }
         // bpftrace's status describes the recorder, not its -c child. A private
         // supervisor waits once for the workload, independently of recorder I/O.
         let private = tempfile::Builder::new()

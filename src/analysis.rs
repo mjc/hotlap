@@ -998,13 +998,14 @@ fn resolve_directory_input(dir: &Path, lane: Option<&str>) -> io::Result<Resolve
     let (missing_declared, unrecognized_declared) =
         collect_declared_folded(dir, manifest_header.as_ref())?;
 
+    let beam_join_ok = beam_lane_join_ok(dir, run_json.is_some());
     let mut available = Vec::new();
     for &(lane_id, file_name) in FOLDED_LANE_FILES {
         let nested = dir.join("beam").join(file_name);
         let path = if lane_id.starts_with("beam_")
             && nested.is_file()
             && !dir.join("beam").is_symlink()
-            && (run_json.is_none() || dir.join("beam/join-status.txt").is_file())
+            && beam_join_ok
         {
             nested
         } else {
@@ -1332,8 +1333,10 @@ fn build_dir_metadata(
     let mut capabilities = AnalysisCapabilities::standalone_folded();
     let mut warnings = Vec::new();
 
-    if matches!(lane_id, "tasks_busy" | "tasks_scheduled")
-        && read_beam_capture(dir)?.is_some_and(|(_, record)| record.record_target == "beam_sidecar")
+    if matches!(
+        lane_id,
+        "tasks_busy" | "tasks_scheduled" | "stitched_os_threads"
+    ) && is_beam_sidecar_capture(dir)?
     {
         return Err(invalid_data(format!(
             "BEAM sidecar provenance cannot be replayed through Tokio lane '{lane_id}'"
@@ -1438,16 +1441,59 @@ fn build_dir_metadata(
     ))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JoinStatusState {
+    Verified,
+    Missing,
+    Invalid,
+}
+
+fn beam_lane_join_ok(dir: &Path, has_run_json: bool) -> bool {
+    match read_join_status_state(dir) {
+        JoinStatusState::Verified => true,
+        JoinStatusState::Missing => !has_run_json,
+        JoinStatusState::Invalid => false,
+    }
+}
+
+fn is_beam_sidecar_capture(dir: &Path) -> io::Result<bool> {
+    Ok(read_capture_record(dir)?.is_some_and(|(_, record)| record.record_target == "beam_sidecar"))
+}
+
+fn read_join_status_state(dir: &Path) -> JoinStatusState {
+    use std::io::Read as _;
+
+    let path = dir.join("beam/join-status.txt");
+    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        return JoinStatusState::Missing;
+    };
+    if !meta.file_type().is_file() {
+        return JoinStatusState::Invalid;
+    }
+    let Ok(file) = std::fs::File::open(&path) else {
+        return JoinStatusState::Invalid;
+    };
+    let mut prefix = String::new();
+    if file.take(256).read_to_string(&mut prefix).is_err() {
+        return JoinStatusState::Invalid;
+    }
+    if prefix.starts_with("BEAM sidecar joined to native PID ") {
+        JoinStatusState::Verified
+    } else {
+        JoinStatusState::Invalid
+    }
+}
+
 fn build_beam_lane_metadata(
     dir: &Path,
     path: &Path,
     reported_lane: Option<&str>,
     lane_id: &str,
-    capabilities: AnalysisCapabilities,
-    warnings: Vec<String>,
+    mut capabilities: AnalysisCapabilities,
+    mut warnings: Vec<String>,
 ) -> io::Result<(AnalysisSource, AnalysisCapabilities, Vec<String>)> {
     let (capture_path, capture) =
-        read_beam_capture(path.parent().unwrap_or(dir))?.ok_or_else(|| {
+        read_capture_record(path.parent().unwrap_or(dir))?.ok_or_else(|| {
             invalid_data(format!(
                 "BEAM folded lane '{lane_id}' requires typed provenance in capture.json"
             ))
@@ -1477,15 +1523,40 @@ fn build_beam_lane_metadata(
             lane_id, expected.0, expected.1, quantity, unit
         )));
     }
-    if series.beam.as_ref().is_none_or(|meta| {
-        meta.schema_version != crate::beam::capture::BEAM_SIDECAR_SCHEMA_VERSION
-            || meta.node.exec_incarnation.trim().is_empty()
-            || meta.metric_kind != crate::beam::capture::BeamMetricKind::Counter
-    }) || series.coverage.status == crate::capture::CoverageStatus::Unavailable
+    if series.coverage.status == crate::capture::CoverageStatus::Unavailable {
+        return Err(invalid_data(format!(
+            "BEAM lane '{lane_id}' is marked unavailable in capture provenance"
+        )));
+    }
+    let meta = series.beam.as_ref().ok_or_else(|| {
+        invalid_data(format!(
+            "BEAM lane '{lane_id}' is missing typed BEAM identity in capture provenance"
+        ))
+    })?;
+    if meta.schema_version != crate::beam::capture::BEAM_SIDECAR_SCHEMA_VERSION
+        || meta.node.exec_incarnation.trim().is_empty()
+        || meta.metric_kind != crate::beam::capture::BeamMetricKind::Counter
     {
         return Err(invalid_data(format!(
             "BEAM lane '{lane_id}' is missing typed BEAM identity in capture provenance"
         )));
+    }
+    if meta.relabeled_jit {
+        return Err(invalid_data(format!(
+            "BEAM lane '{lane_id}' rejects relabeled JIT provenance"
+        )));
+    }
+    capabilities.has_loss_metadata = series.coverage.dropped_records.is_some();
+    if series.coverage.status != crate::capture::CoverageStatus::Complete {
+        warnings.push(format!(
+            "BEAM lane '{lane_id}' coverage status is {:?}",
+            series.coverage.status
+        ));
+    }
+    if let Some(dropped) = series.coverage.dropped_records
+        && dropped > 0
+    {
+        warnings.push(format!("BEAM lane '{lane_id}' dropped {dropped} record(s)"));
     }
     Ok((
         AnalysisSource {
@@ -1509,7 +1580,7 @@ fn validate_beam_diff(before: &AnalysisSource, after: &AnalysisSource) -> io::Re
             .parent()
             .ok_or_else(|| invalid_data("missing BEAM run"))?;
         let (_, record) =
-            read_beam_capture(dir)?.ok_or_else(|| invalid_data("missing BEAM capture"))?;
+            read_capture_record(dir)?.ok_or_else(|| invalid_data("missing BEAM capture"))?;
         let series = record
             .series
             .into_iter()
@@ -1518,23 +1589,61 @@ fn validate_beam_diff(before: &AnalysisSource, after: &AnalysisSource) -> io::Re
         let meta = series
             .beam
             .ok_or_else(|| invalid_data("missing BEAM identity"))?;
+        let (Some(start_ns), Some(end_ns)) = (series.window.start_ns, series.window.end_ns) else {
+            return Err(invalid_data(
+                "cannot diff BEAM runs with incomplete clock or loss coverage",
+            ));
+        };
         if series.coverage.status != crate::capture::CoverageStatus::Complete
             || series.coverage.dropped_records != Some(0)
-            || series.window.start_ns.is_none()
-            || series.window.end_ns.is_none()
+            || !series.clock.is_comparable_monotonic()
+            || start_ns >= end_ns
         {
             return Err(invalid_data(
                 "cannot diff BEAM runs with incomplete clock or loss coverage",
+            ));
+        }
+        if meta.relabeled_jit {
+            return Err(invalid_data(
+                "cannot diff BEAM runs with relabeled JIT samples",
+            ));
+        }
+        if meta.node.exec_incarnation.trim().is_empty() {
+            return Err(invalid_data(
+                "cannot diff BEAM runs without exec incarnation identity",
+            ));
+        }
+        let otp_release = meta
+            .node
+            .otp_release
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| invalid_data("cannot diff BEAM runs with missing OTP release"))?;
+        let erts_version = meta
+            .node
+            .erts_version
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| invalid_data("cannot diff BEAM runs with missing ERTS version"))?;
+        if let Some(ref epoch) = meta.code_epoch
+            && epoch
+                .md5_hex
+                .as_deref()
+                .is_none_or(|digest| digest.trim().is_empty())
+        {
+            return Err(invalid_data(
+                "cannot diff BEAM runs with incomplete code epoch digest",
             ));
         }
         Ok((
             series.source,
             series.method,
             series.clock,
+            meta.runtime_source,
+            meta.relabeled_jit,
+            meta.code_epoch,
             meta.stratum,
             meta.scheduler_class,
-            meta.node.otp_release,
-            meta.node.erts_version,
+            otp_release,
+            erts_version,
         ))
     };
     if before.scope != after.scope || before.lane != after.lane || load(before)? != load(after)? {
@@ -1545,7 +1654,7 @@ fn validate_beam_diff(before: &AnalysisSource, after: &AnalysisSource) -> io::Re
     Ok(())
 }
 
-fn read_beam_capture(dir: &Path) -> io::Result<Option<(PathBuf, crate::capture::CaptureRecord)>> {
+fn read_capture_record(dir: &Path) -> io::Result<Option<(PathBuf, crate::capture::CaptureRecord)>> {
     let path = dir.join(artifacts::CAPTURE_JSON);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
@@ -1554,7 +1663,7 @@ fn read_beam_capture(dir: &Path) -> io::Result<Option<(PathBuf, crate::capture::
     };
     let record = crate::capture::CaptureRecord::from_json_str(&text).map_err(|error| {
         invalid_data(format!(
-            "invalid typed BEAM capture '{}': {error}",
+            "invalid capture.json '{}': {error}",
             path.display()
         ))
     })?;

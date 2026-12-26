@@ -63,6 +63,7 @@ pub fn summarize_perf_summary(
     limit: usize,
 ) -> Result<PerfProfileSummary, String> {
     Ok(PerfProfileSummary {
+        // Retained `PerfSummary` does not carry mmap records; streaming metadata populates this.
         beam_pids: Vec::new(),
         total_samples: input.sample_stacks.len(),
         weighted_samples: input.sample_stacks.iter().fold(0_u64, |total, sample| {

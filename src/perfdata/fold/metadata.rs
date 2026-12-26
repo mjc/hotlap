@@ -8,6 +8,7 @@ use super::{
     validate_perfdata_sections, visit_ordered_records,
 };
 use crate::perfdata::records::{
+    PERF_RECORD_MISC_CPUMODE_MASK, PERF_RECORD_MISC_CPUMODE_USER,
     PERF_RECORD_MISC_LOST_SAMPLES_BPF, PERF_RECORD_SAMPLE, has_misc_flag, parse_record,
 };
 
@@ -89,18 +90,28 @@ fn visit_sample(
 }
 
 impl PerfMetadata {
-    fn observe_image(&mut self, pid: u32, path: &str) {
-        if pid > 0 && pid != u32::MAX && crate::beam::detect::is_beam_image(path) {
+    fn observe_image(&mut self, pid: u32, path: &str, misc: u16, prot: Option<u32>) {
+        const PROT_EXEC: u32 = 0x4;
+        let is_user = (misc & PERF_RECORD_MISC_CPUMODE_MASK) == PERF_RECORD_MISC_CPUMODE_USER;
+        let is_exec = prot.is_none_or(|flags| flags & PROT_EXEC != 0);
+        if is_user
+            && is_exec
+            && pid > 0
+            && pid != u32::MAX
+            && crate::beam::detect::is_beam_image(path)
+        {
             self.beam_pids.insert(pid);
         }
     }
 
     fn record(&mut self, record: ParsedRecord, misc: u16) {
         match record {
-            ParsedRecord::Mmap(row) => self.observe_image(row.pid, &row.path),
-            ParsedRecord::Mmap2(row) => self.observe_image(row.pid, &row.path),
+            ParsedRecord::Mmap(row) => self.observe_image(row.pid, &row.path, misc, None),
+            ParsedRecord::Mmap2(row) => {
+                self.observe_image(row.pid, &row.path, misc, Some(row.prot));
+            }
             ParsedRecord::Mmap2BuildId { record, .. } => {
-                self.observe_image(record.pid, &record.path);
+                self.observe_image(record.pid, &record.path, misc, Some(record.prot));
             }
             ParsedRecord::Comm(record) => {
                 self.comms_by_tid

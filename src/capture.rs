@@ -302,7 +302,7 @@ pub enum ClockDomain {
 }
 
 impl ClockDomain {
-    fn is_comparable_monotonic(&self) -> bool {
+    pub(crate) fn is_comparable_monotonic(&self) -> bool {
         matches!(self, Self::Monotonic { source: Some(source) } if !source.trim().is_empty())
     }
 }
@@ -445,7 +445,7 @@ impl ExecutionUnit {
                     scheduler_id: Some(i2),
                     node: n2,
                 },
-            ) => n1 == n2 && (c1 != c2 || i1 != i2),
+            ) => n1 == n2 && (c1.trim() != c2.trim() || i1 != i2),
             _ => false,
         }
     }
@@ -600,6 +600,10 @@ pub enum CaptureValidationError {
         series_id: String,
         detail: &'static str,
     },
+    InvalidBeamMetadata {
+        series_id: String,
+        detail: &'static str,
+    },
     Json(String),
 }
 
@@ -640,6 +644,12 @@ impl fmt::Display for CaptureValidationError {
             ),
             Self::ArithmeticOverflow { series_id, detail } => {
                 write!(f, "series '{series_id}' overflowed u64: {detail}")
+            }
+            Self::InvalidBeamMetadata { series_id, detail } => {
+                write!(
+                    f,
+                    "series '{series_id}' has invalid BEAM metadata: {detail}"
+                )
             }
             Self::Json(message) => write!(f, "invalid capture JSON: {message}"),
         }
@@ -1025,6 +1035,7 @@ impl CaptureRecord {
                     detail: "complete coverage cannot declare positive dropped_records".to_owned(),
                 });
             }
+            validate_beam_series_meta(series)?;
             validate_series_observations(series)?;
         }
         Ok(())
@@ -1080,6 +1091,19 @@ impl CaptureRecord {
             selected.push(series);
         }
 
+        if selected.len() == 1
+            && let Some(meta) = &selected[0].beam
+            && meta.relabeled_jit
+        {
+            return Err(SumRejection::IncompatibleRuntime {
+                first_id: selected[0].id.clone(),
+                second_id: selected[0].id.clone(),
+                first: Some(
+                    crate::beam::capture::BeamAggregationRejection::RelabeledJitSample.to_string(),
+                ),
+                second: None,
+            });
+        }
         for (idx, right) in selected.iter().enumerate().skip(1) {
             for left in &selected[..idx] {
                 check_pair_compatible(left, right)?;
@@ -1333,6 +1357,60 @@ fn summarize_series(
     })
 }
 
+fn validate_beam_series_meta(series: &MeasurementSeries) -> Result<(), CaptureValidationError> {
+    let Some(meta) = &series.beam else {
+        return Ok(());
+    };
+    if meta.schema_version != crate::beam::capture::BEAM_SIDECAR_SCHEMA_VERSION {
+        return Err(CaptureValidationError::InvalidBeamMetadata {
+            series_id: series.id.clone(),
+            detail: "unsupported BEAM metadata schema_version",
+        });
+    }
+    if meta.node.exec_incarnation.trim().is_empty() {
+        return Err(CaptureValidationError::InvalidBeamMetadata {
+            series_id: series.id.clone(),
+            detail: "exec_incarnation must be non-empty",
+        });
+    }
+    if meta
+        .node
+        .os_pid
+        .zip(series.process.pid)
+        .is_some_and(|(a, b)| a != b)
+    {
+        return Err(CaptureValidationError::InvalidBeamMetadata {
+            series_id: series.id.clone(),
+            detail: "beam.node.os_pid contradicts series.process.pid",
+        });
+    }
+    if meta
+        .node
+        .os_start_ns
+        .zip(series.process.start_ns)
+        .is_some_and(|(a, b)| a != b)
+    {
+        return Err(CaptureValidationError::InvalidBeamMetadata {
+            series_id: series.id.clone(),
+            detail: "beam.node.os_start_ns contradicts series.process.start_ns",
+        });
+    }
+    if matches!(
+        series.quantity,
+        MeasurementQuantity::MailboxDepth
+            | MeasurementQuantity::VmMemoryBytes
+            | MeasurementQuantity::RefcBinaryBytes
+            | MeasurementQuantity::RetainedBytes
+    ) && meta.metric_kind == crate::beam::capture::BeamMetricKind::Counter
+    {
+        return Err(CaptureValidationError::InvalidBeamMetadata {
+            series_id: series.id.clone(),
+            detail: "gauge quantity cannot carry counter metric_kind",
+        });
+    }
+    Ok(())
+}
+
 fn validate_series_observations(series: &MeasurementSeries) -> Result<(), CaptureValidationError> {
     let mut obs_total = 0_u64;
     for obs in &series.observations {
@@ -1483,7 +1561,15 @@ fn validate_observation_execution_unit(
                 scheduler_id: bi,
                 node: bn,
             },
-        ) => ac != bc || ai != bi || an != bn,
+        ) => {
+            ac.trim() != bc.trim()
+                || an != bn
+                || match (ai, bi) {
+                    (Some(left), Some(right)) => left != right,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                }
+        }
         // Specific enclosing unit cannot be widened or stripped to Unknown/ProcessWide/ID-less.
         _ => true,
     };
@@ -1650,6 +1736,20 @@ fn check_pair_compatible(
                 series.execution_unit,
                 ExecutionUnit::BeamProcess { .. } | ExecutionUnit::BeamScheduler { .. }
             )
+            || matches!(
+                series.quantity,
+                MeasurementQuantity::Reductions
+                    | MeasurementQuantity::MailboxDepth
+                    | MeasurementQuantity::GcCount
+                    | MeasurementQuantity::GcWords
+                    | MeasurementQuantity::VmMemoryBytes
+                    | MeasurementQuantity::RefcBinaryBytes
+            )
+            || series
+                .source
+                .runtime
+                .as_deref()
+                .is_some_and(|r| r.trim().eq_ignore_ascii_case("beam"))
     };
     if (requires_vm(left) || requires_vm(right)) && (left.beam.is_none() || right.beam.is_none()) {
         return Err(SumRejection::IncompatibleRuntime {
@@ -2388,7 +2488,15 @@ impl CaptureRecord {
         if layout.command_txt().is_file()
             && let Ok(raw_cmd) = std::fs::read_to_string(layout.command_txt())
         {
-            let redacted_cmd = crate::beam::detect::redact_diagnostic(&raw_cmd);
+            let trimmed = raw_cmd.trim_end_matches('\n');
+            let redacted_cmd = if !updated_manifest.command.is_empty()
+                && (trimmed == manifest.command.join(" ")
+                    || trimmed == updated_manifest.command.join(" "))
+            {
+                format!("{}\n", updated_manifest.command.join(" "))
+            } else {
+                crate::beam::detect::redact_lines(&raw_cmd)
+            };
             if redacted_cmd != raw_cmd {
                 write_atomic(&layout.command_txt(), redacted_cmd.as_bytes())?;
             }
@@ -2949,7 +3057,7 @@ impl CaptureRecord {
                 },
                 raw_refs: lane_raw_refs,
                 observations: Vec::new(),
-        beam: None,
+                beam: None,
             }
         };
         let sched_notes = if excluded_unreliable > 0 {

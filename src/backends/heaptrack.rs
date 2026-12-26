@@ -162,7 +162,7 @@ fn write_heaptrack_summary(
     layout: &ArtifactLayout,
     output: &[u8],
 ) -> BackendResult<crate::summary::heap::HeapProfileSummary> {
-    let summary_text = crate::beam::detect::redact_diagnostic(&String::from_utf8_lossy(output));
+    let summary_text = crate::beam::detect::redact_lines(&String::from_utf8_lossy(output));
     let summary = parse_heaptrack_summary(&summary_text);
     let heap_summary = summarize_heaptrack(&summary_text);
     std::fs::write(
@@ -209,7 +209,7 @@ fn heaptrack_diagnostics(
         ));
         if status_code == Some(141) && beam_launcher {
             diagnostics.push(
-                "heaptrack exited with 141 (SIGPIPE) while profiling a BEAM launcher; the allocation recording is incomplete and must not be treated as a completed workload profile. Launch the verified OTP emulator directly with the fixture's explicit heaptrack-beam.sh wrapper, supplying BINDIR, ROOTDIR, and PROGNAME from OTP's emulator arguments.".to_string(),
+                "heaptrack exited with 141 (SIGPIPE) while profiling a BEAM launcher; the allocation recording is incomplete and must not be treated as a completed workload profile. Launch the verified OTP emulator directly with `heaptrack --record-only -o <prefix> env BINDIR=<bindir> ROOTDIR=<rootdir> PROGNAME=<progname> EMU=beam <bindir>/beam.smp <emu_args>` using values from `erl -emu_args_exit`.".to_string(),
             );
         }
     }
@@ -283,7 +283,9 @@ mod tests {
         let diagnostics = heaptrack_diagnostics(Some(141), true, true).join("\n");
         assert!(diagnostics.contains("SIGPIPE"));
         assert!(diagnostics.contains("recording is incomplete"));
-        assert!(diagnostics.contains("heaptrack-beam.sh"));
+        assert!(diagnostics.contains("beam.smp"));
+        assert!(diagnostics.contains("erl -emu_args_exit"));
+        assert!(!diagnostics.contains("heaptrack-beam.sh"));
         assert!(
             !heaptrack_diagnostics(Some(141), true, false)
                 .join("\n")

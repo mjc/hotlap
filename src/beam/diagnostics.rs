@@ -11,6 +11,7 @@ use crate::beam::symbols::{ParsedBeamSymbol, parse_beam_symbol};
 
 pub const MAX_DIAG_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_DIAG_RECORDS: usize = 200_000;
+pub const MAX_DIAG_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_CORRELATION_SPANS: usize = 100_000;
 pub const MAX_CORRELATION_OBSERVATIONS: usize = 200_000;
 
@@ -63,6 +64,7 @@ pub fn parse_tprof_reader<R: Read>(
     let mut entries = Vec::new();
     let mut skipped_lines = 0_usize;
     let mut line_no = 0_usize;
+    let mut bytes_read = 0_u64;
     let unit = mode.unit_str().to_owned();
 
     loop {
@@ -72,6 +74,16 @@ pub fn parse_tprof_reader<R: Read>(
             break;
         }
         line_no += 1;
+        bytes_read = bytes_read
+            .checked_add(n as u64)
+            .ok_or(SidecarReadError::TooManyBytes {
+                limit: MAX_DIAG_BYTES,
+            })?;
+        if bytes_read > MAX_DIAG_BYTES {
+            return Err(SidecarReadError::TooManyBytes {
+                limit: MAX_DIAG_BYTES,
+            });
+        }
         let Ok(raw) = std::str::from_utf8(&line_buf) else {
             skipped_lines += 1;
             continue;
@@ -80,12 +92,21 @@ pub fn parse_tprof_reader<R: Read>(
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
-        let (Some(mfa), Some(calls_s), Some(val_s)) = (parts.next(), parts.next(), parts.next())
-        else {
+        // Parse the two trailing numeric columns from the right so quoted MFAs
+        // containing whitespace (for example `'my mod':'my fun'/1 10 500`) stay intact.
+        let Some((head, val_s)) = trimmed.rsplit_once(char::is_whitespace) else {
             skipped_lines += 1;
             continue;
         };
+        let Some((mfa_raw, calls_s)) = head.trim_end().rsplit_once(char::is_whitespace) else {
+            skipped_lines += 1;
+            continue;
+        };
+        let mfa = mfa_raw.trim_end();
+        if mfa.is_empty() {
+            skipped_lines += 1;
+            continue;
+        }
         let (Ok(calls), Ok(measurement)) = (calls_s.parse::<u64>(), val_s.parse::<u64>()) else {
             skipped_lines += 1;
             continue;
@@ -141,6 +162,7 @@ pub fn parse_lcnt_reader<R: Read>(reader: R) -> Result<LcntImportReport, Sidecar
     let mut locks = Vec::new();
     let mut skipped_lines = 0_usize;
     let mut line_no = 0_usize;
+    let mut bytes_read = 0_u64;
 
     loop {
         line_buf.clear();
@@ -149,6 +171,16 @@ pub fn parse_lcnt_reader<R: Read>(reader: R) -> Result<LcntImportReport, Sidecar
             break;
         }
         line_no += 1;
+        bytes_read = bytes_read
+            .checked_add(n as u64)
+            .ok_or(SidecarReadError::TooManyBytes {
+                limit: MAX_DIAG_BYTES,
+            })?;
+        if bytes_read > MAX_DIAG_BYTES {
+            return Err(SidecarReadError::TooManyBytes {
+                limit: MAX_DIAG_BYTES,
+            });
+        }
         let Ok(raw) = std::str::from_utf8(&line_buf) else {
             skipped_lines += 1;
             continue;
@@ -172,6 +204,10 @@ pub fn parse_lcnt_reader<R: Read>(reader: R) -> Result<LcntImportReport, Sidecar
             skipped_lines += 1;
             continue;
         };
+        if collisions > tries {
+            skipped_lines += 1;
+            continue;
+        }
         if locks.len() >= MAX_DIAG_RECORDS {
             return Err(SidecarReadError::TooManyRecords {
                 limit: MAX_DIAG_RECORDS,

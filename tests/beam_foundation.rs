@@ -161,7 +161,7 @@ fn capture_record_round_trips_mixed_beam_and_rejects_bad_sums() {
         Some(beam_meta(BeamMetricKind::Gauge, "inc-1", 100)),
     );
     let reused_meta = beam_meta(BeamMetricKind::Counter, "inc-1", 999);
-    let reused_red = beam_series(
+    let mut reused_red = beam_series(
         "vm_reductions_reused",
         MeasurementQuantity::Reductions,
         MeasurementUnit::Reductions,
@@ -170,6 +170,7 @@ fn capture_record_round_trips_mixed_beam_and_rejects_bad_sums() {
         1_000,
         Some(reused_meta),
     );
+    reused_red.process.start_ns = Some(999);
 
     let record = CaptureRecord {
         schema_version: CAPTURE_SCHEMA_VERSION,
@@ -293,7 +294,8 @@ fn detect_and_symbols_cover_core_beam_acceptance() {
         },
     ];
     let det = detect_beam_vms(&argv, &snaps, "linux_perf", "linux_perf", None, &[]).unwrap();
-    assert!(det.confirmed);
+    assert!(!det.confirmed);
+    assert_eq!(det.control_provenance, "image_name_hint_only");
     assert_eq!(det.vms.len(), 1);
     assert_eq!(det.launcher_pids, vec![50]);
     assert!(!format!("{det:?}").contains("INNER_SECRET"));
@@ -380,4 +382,134 @@ fn beam_replay_requires_valid_sibling_evidence_and_preserves_native_lanes() {
     bad.series[0].beam = None;
     std::fs::write(beam.join("capture.json"), bad.to_json_pretty().unwrap()).unwrap();
     assert!(analyze(root, "beam_samples").is_err());
+}
+
+#[test]
+fn beam_replay_requires_verified_join_status_and_matching_provenance_for_diffs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let beam = root.join("beam");
+    std::fs::create_dir(&beam).unwrap();
+    std::fs::write(beam.join("stacks.beam.samples.folded"), "app;worker 3\n").unwrap();
+    let analyze = |path: &std::path::Path, lane| hotlap::analysis::analyze_input(path, Some(lane));
+
+    let mut valid_record = CaptureRecord {
+        schema_version: CAPTURE_SCHEMA_VERSION,
+        capture_id: "cap-beam-mixed".to_owned(),
+        name: Some("mixed-beam".to_owned()),
+        command: vec!["erl".to_owned()],
+        cwd: None,
+        platform: "linux".to_owned(),
+        started_at_unix_ms: 1_700_000_000_000,
+        ended_at_unix_ms: Some(1_700_000_001_000),
+        exit_status: Some(0),
+        record_target: "beam_sidecar".to_owned(),
+        series: vec![beam_series(
+            "beam_samples",
+            MeasurementQuantity::SampleCount,
+            MeasurementUnit::Samples,
+            ("beam", "hotlap_beam"),
+            (1000, 2000),
+            3,
+            Some(beam_meta(BeamMetricKind::Counter, "inc-1", 100)),
+        )],
+        diagnostics: Vec::new(),
+        legacy_manifest: None,
+    };
+    std::fs::write(
+        beam.join("capture.json"),
+        valid_record.to_json_pretty().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        beam.join("join-status.txt"),
+        "BEAM sidecar evidence unavailable. PID mismatch\n",
+    )
+    .unwrap();
+    assert!(analyze(root, "beam_samples").is_err());
+    std::fs::write(
+        beam.join("join-status.txt"),
+        "BEAM sidecar joined to native PID 4242.\n",
+    )
+    .unwrap();
+    assert_eq!(analyze(root, "beam_samples").unwrap().total_samples, 3);
+
+    // Diffing BEAM runs must reject changed runtime_source or relabeled_jit.
+    let other_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        other_dir.path().join("stacks.beam.samples.folded"),
+        "app;worker 3\n",
+    )
+    .unwrap();
+    valid_record.series[0].beam.as_mut().unwrap().code_epoch = Some(BeamCodeEpoch {
+        module: "bench".to_owned(),
+        version: Some("1".to_owned()),
+        md5_hex: Some("abcd".to_owned()),
+    });
+    std::fs::write(
+        beam.join("capture.json"),
+        valid_record.to_json_pretty().unwrap(),
+    )
+    .unwrap();
+    let mut mismatched = valid_record;
+    mismatched.series[0].beam.as_mut().unwrap().runtime_source = "other_exporter".to_owned();
+    std::fs::write(
+        other_dir.path().join("capture.json"),
+        mismatched.to_json_pretty().unwrap(),
+    )
+    .unwrap();
+    let before = analyze(&beam, "beam_samples").unwrap();
+    let after = analyze(other_dir.path(), "beam_samples").unwrap();
+    assert!(hotlap::analysis::validate_diff_compatibility(&before.source, &after.source).is_err());
+}
+
+#[test]
+fn publish_preserves_token_redacted_command_txt_and_validates_beam_metadata() {
+    let argv = vec![
+        "erl".to_owned(),
+        "-setcookie".to_owned(),
+        "secret-canary".to_owned(),
+        "-noshell".to_owned(),
+    ];
+    let safe = hotlap::beam::detect::safe_command_line(&argv);
+    assert_eq!(safe, "erl -setcookie [REDACTED] -noshell");
+    let mut record = CaptureRecord {
+        schema_version: CAPTURE_SCHEMA_VERSION,
+        capture_id: "cap-bad-beam".to_owned(),
+        name: None,
+        command: argv,
+        cwd: None,
+        platform: "linux".to_owned(),
+        started_at_unix_ms: 1000,
+        ended_at_unix_ms: Some(2000),
+        exit_status: Some(0),
+        record_target: "beam_sidecar".to_owned(),
+        series: vec![beam_series(
+            "mb",
+            MeasurementQuantity::MailboxDepth,
+            MeasurementUnit::Count,
+            ("beam", "hotlap_beam"),
+            (1000, 1000),
+            7,
+            Some(beam_meta(BeamMetricKind::Counter, "inc-1", 100)),
+        )],
+        diagnostics: Vec::new(),
+        legacy_manifest: None,
+    };
+    assert!(record.validate().is_err());
+    record.series[0].beam.as_mut().unwrap().metric_kind = BeamMetricKind::Gauge;
+    record.series[0]
+        .beam
+        .as_mut()
+        .unwrap()
+        .node
+        .exec_incarnation = "   ".to_owned();
+    assert!(record.validate().is_err());
+
+    let parse_err = hotlap::cli_parse_output(&clap::Error::raw(
+        clap::error::ErrorKind::UnknownArgument,
+        "unexpected argument '--cookie=cli-canary' found\n",
+    ));
+    assert_eq!(parse_err.exit_code, 2);
+    assert!(!parse_err.stderr.contains("cli-canary"));
 }

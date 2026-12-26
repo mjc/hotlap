@@ -36,24 +36,42 @@ def checksum_from(path: Path) -> tuple[int | None, int]:
     return checksum, len(phases)
 
 
-def run_one(name, cmd, cwd, logfile):
+def _terminate_group(proc, sig):
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def run_one(name, cmd, cwd, logfile, timeout_seconds=120):
     start = time.monotonic()
     proc = subprocess.Popen(cmd, cwd=cwd, stdout=logfile, stderr=subprocess.STDOUT,
                             start_new_session=True)
+    cancelled = False
+    timed_out = False
     try:
-        status = proc.wait()
-        cancelled = False
-    except KeyboardInterrupt:
-        cancelled = True
-        os.killpg(proc.pid, signal.SIGTERM)
+        status = proc.wait(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _terminate_group(proc, signal.SIGTERM)
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
+            _terminate_group(proc, signal.SIGKILL)
+            proc.wait()
+        status = 124
+    except KeyboardInterrupt:
+        cancelled = True
+        _terminate_group(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _terminate_group(proc, signal.SIGKILL)
             proc.wait()
         status = 130
     return {"name": name, "workload_status": status, "cancelled": cancelled,
-            "elapsed_seconds": time.monotonic() - start, "log": logfile.name}
+            "timed_out": timed_out, "elapsed_seconds": time.monotonic() - start,
+            "log": logfile.name}
 
 
 def sidecar_evidence(run_dir: Path, export: Path) -> dict[str, object]:
@@ -81,7 +99,11 @@ def main(argv=None):
     parser.add_argument("--with-sidecar", action="store_true",
                         help="run an additional consenting Mix VM with scheduler accounting")
     parser.add_argument("--helper", nargs="+", help="authorized helper command (argv is never recorded)")
+    parser.add_argument("--timeout-seconds", type=float, default=120.0,
+                        help="per-step timeout in seconds")
     args = parser.parse_args(argv)
+    if args.timeout_seconds <= 0:
+        parser.error("--timeout-seconds must be positive")
     os.umask(0o077)
     out = args.output.expanduser().resolve()
     if out.exists():
@@ -97,7 +119,7 @@ def main(argv=None):
     hotlap = Path(os.environ.get("HOTLAP_BIN", "hotlap")).expanduser()
     hotlap = str(hotlap.resolve()) if "/" in str(hotlap) else str(hotlap)
     # Compile once, outside both measured windows and without a compiler VM in perf.
-    subprocess.run(["mix", "compile"], cwd=ROOT, check=True)
+    subprocess.run(["mix", "compile"], cwd=ROOT, check=True, timeout=args.timeout_seconds)
     commands = [
         ("unprofiled", ["mix", "run", "--no-compile", "bench.exs"]),
         ("native", [hotlap, "cpu", "--json", "--out", str(out / "hotlap-cpu"), "--", "mix", "run", "--no-compile", "bench.exs"]),
@@ -120,7 +142,7 @@ def main(argv=None):
     try:
         for name, cmd in commands:
             with (out / f"{name}.log").open("x") as log:
-                row = run_one(name, cmd, ROOT, log)
+                row = run_one(name, cmd, ROOT, log, timeout_seconds=args.timeout_seconds)
             run_dir = out / ("joined" if name == "sidecar" else "hotlap-cpu")
             if name in ("native", "sidecar"):
                 row["profiler_status"] = row.pop("workload_status")
@@ -159,10 +181,10 @@ def main(argv=None):
     required = [r for r in observations["runs"] if r["name"] != "authorized_helper"]
     if observations.get("cancelled"):
         return 130
-    helper_failed = any(row["name"] == "authorized_helper" and row["workload_status"] != 0
+    helper_failed = any(row["name"] == "authorized_helper" and (row["workload_status"] != 0 or row.get("timed_out"))
                         for row in observations["runs"])
     return int(helper_failed or len(required) != 2 + int(args.with_sidecar) or any(
-        r.get("joined") is False or r["workload_status"] != 0 or r.get("profiler_status") not in (None, 0) or not r.get("checksum_ok")
+        r.get("joined") is False or r["workload_status"] != 0 or r.get("timed_out") or r.get("profiler_status") not in (None, 0) or not r.get("checksum_ok")
         for r in required))
 
 

@@ -52,7 +52,10 @@ fn parses_beam_sidecar_and_writes_unified_multilane_artifacts() {
     );
 
     let dir = tempfile::tempdir().unwrap();
+    let raw_input = dir.path().join("profile.raw.beam.jsonl");
+    std::fs::write(&raw_input, jsonl).unwrap();
     let layout = write_beam_artifacts(&report, dir.path(), "cap-test", 1_700_000_000_000).unwrap();
+    assert!(raw_input.is_file(), "raw sidecar input must be preserved");
     assert!(!layout.stacks_folded().exists());
     assert!(
         std::fs::read_to_string(dir.path().join("stacks.beam.samples.folded"))
@@ -116,6 +119,12 @@ fn reductions_fold_by_process_across_counter_reset_without_endpoint_mfa() {
     assert_eq!(report.processes[0].reduction_counter_resets, 1);
     assert!(report.busy_folded.contains("beam_process:<0.1.0> 17"));
     assert!(!report.busy_folded.contains("app:"));
+    let cap = report.to_capture_record("cap-no-footer", 1_700_000_000_000);
+    assert_eq!(
+        cap.series[0].coverage.status,
+        hotlap::capture::CoverageStatus::Partial
+    );
+    assert_eq!(cap.series[0].coverage.dropped_records, None);
 }
 
 #[test]

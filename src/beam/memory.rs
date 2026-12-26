@@ -17,11 +17,22 @@ pub struct ErtsMemoryBreakdown {
 }
 
 impl ErtsMemoryBreakdown {
-    /// Checks whether ERTS subcategory bytes exceed `total_bytes` (data inconsistency guard).
+    /// Checks whether ERTS subcategory bytes fit within `system_bytes` and `total_bytes`
+    /// without silent overflow.
     #[must_use]
     pub fn subcategories_fit_total(&self) -> bool {
-        let sum = self.processes_bytes.saturating_add(self.system_bytes);
-        sum <= self.total_bytes
+        let Some(top_sum) = self.processes_bytes.checked_add(self.system_bytes) else {
+            return false;
+        };
+        let Some(sys_sum) = self
+            .atom_bytes
+            .checked_add(self.binary_bytes)
+            .and_then(|s| s.checked_add(self.code_bytes))
+            .and_then(|s| s.checked_add(self.ets_bytes))
+        else {
+            return false;
+        };
+        top_sum <= self.total_bytes && sys_sum <= self.system_bytes
     }
 }
 
@@ -125,8 +136,8 @@ pub struct GcClassification {
 /// Distinguishes GC churn from sustained heap retention across two monotonic observations.
 #[must_use]
 pub fn classify_gc_behavior(
-    first_window_ns: u64,
-    last_window_ns: u64,
+    first_window_ns: i64,
+    last_window_ns: i64,
     gc_count: (u64, u64),
     gc_words: (u64, u64),
     live_bytes: (u64, u64),

@@ -45,17 +45,39 @@ class MatrixTests(unittest.TestCase):
         class Child:
             pid = 123
             def wait(self, timeout=None):
-                if timeout is None:
-                    raise KeyboardInterrupt
-                return -15
+                if timeout == 5:
+                    return -15
+                raise KeyboardInterrupt
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "run.log"
             with patch.object(cm.subprocess, "Popen", return_value=Child()), patch.object(cm.os, "killpg") as kill:
                 with log.open("w") as stream:
                     result = cm.run_one("mock", ["mock"], Path(tmp), stream)
             self.assertTrue(result["cancelled"])
+            self.assertFalse(result["timed_out"])
             self.assertEqual(result["workload_status"], 130)
             kill.assert_called_once()
+
+    def test_timeout_and_missing_process_group_are_handled(self):
+        class HangingChild:
+            pid = 456
+            def __init__(self):
+                self.calls = 0
+            def wait(self, timeout=None):
+                self.calls += 1
+                if self.calls == 1:
+                    raise cm.subprocess.TimeoutExpired(["mock"], timeout)
+                return -15
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "run.log"
+            with patch.object(cm.subprocess, "Popen", return_value=HangingChild()), patch.object(
+                cm.os, "killpg", side_effect=ProcessLookupError
+            ):
+                with log.open("w") as stream:
+                    result = cm.run_one("mock", ["mock"], Path(tmp), stream, timeout_seconds=0.1)
+            self.assertTrue(result["timed_out"])
+            self.assertFalse(result["cancelled"])
+            self.assertEqual(result["workload_status"], 124)
 
 if __name__ == "__main__":
     unittest.main()

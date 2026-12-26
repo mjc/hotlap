@@ -13,6 +13,7 @@ use crate::beam::symbols::{ParsedBeamSymbol, parse_beam_symbol};
 
 pub const MAX_PERF_MAP_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_PERF_MAP_ENTRIES: usize = 500_000;
+pub const MAX_PERF_MAP_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Observed `+JPperf` / `+JMsingle` state from argv or BEAM flag environment variables.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -50,7 +51,7 @@ pub fn evaluate_jpperf_gate(argv: &[String], env_flags: &[(&str, &str)]) -> JpPe
         while let Some(tok) = iter.next() {
             match tok {
                 "+JPperf" => match iter.next() {
-                    Some("true") => enabled = true,
+                    Some("true" | "dump" | "map" | "all") => enabled = true,
                     Some("false") => disabled = true,
                     _ => unknown = true,
                 },
@@ -62,8 +63,14 @@ pub fn evaluate_jpperf_gate(argv: &[String], env_flags: &[(&str, &str)]) -> JpPe
                 _ => {
                     if let Some(rest) = tok.strip_prefix("+JPperf=") {
                         match rest {
-                            "true" => enabled = true,
+                            "true" | "dump" | "map" | "all" => enabled = true,
                             "false" => disabled = true,
+                            _ => unknown = true,
+                        }
+                    } else if let Some(rest) = tok.strip_prefix("+JMsingle=") {
+                        match rest {
+                            "true" => single_mapped = true,
+                            "false" => {}
                             _ => unknown = true,
                         }
                     } else if tok == "+JPperfbranch" {
@@ -225,6 +232,7 @@ pub fn read_beam_perf_map_reader<R: Read>(
     let mut entries = Vec::new();
     let mut skipped_lines = 0_usize;
     let mut line_no = 0_usize;
+    let mut bytes_read = 0_u64;
     let mut truncated_tail_dropped = false;
 
     loop {
@@ -239,12 +247,27 @@ pub fn read_beam_perf_map_reader<R: Read>(
             break;
         }
         line_no += 1;
+        bytes_read =
+            bytes_read
+                .checked_add(read_len as u64)
+                .ok_or(SidecarReadError::TooManyBytes {
+                    limit: MAX_PERF_MAP_BYTES,
+                })?;
+        if bytes_read > MAX_PERF_MAP_BYTES {
+            return Err(SidecarReadError::TooManyBytes {
+                limit: MAX_PERF_MAP_BYTES,
+            });
+        }
         let has_nl = line_buf.ends_with(b"\n");
         while line_buf.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
             line_buf.pop();
         }
         if line_buf.is_empty() {
             continue;
+        }
+        if !has_nl {
+            truncated_tail_dropped = true;
+            break;
         }
         let Ok(line) = std::str::from_utf8(&line_buf) else {
             skipped_lines += 1;
@@ -255,8 +278,6 @@ pub fn read_beam_perf_map_reader<R: Read>(
                 return Err(SidecarReadError::TooManyRecords { limit: max_entries });
             }
             entries.push(entry);
-        } else if !has_nl {
-            truncated_tail_dropped = true;
         } else {
             skipped_lines += 1;
         }
@@ -277,10 +298,12 @@ pub fn read_beam_perf_map_reader<R: Read>(
 }
 
 fn parse_perf_map_line(line: &str, app_prefixes: &[&str]) -> Option<BeamPerfMapEntry> {
-    let mut parts = line.splitn(3, char::is_whitespace);
-    let addr_hex = parts.next()?.trim_start_matches("0x");
-    let size_hex = parts.next()?.trim_start_matches("0x");
-    let raw_sym = parts.next()?.trim();
+    let trimmed = line.trim();
+    let (addr_tok, rest) = trimmed.split_once(char::is_whitespace)?;
+    let (size_tok, raw_sym) = rest.trim_start().split_once(char::is_whitespace)?;
+    let addr_hex = addr_tok.trim_start_matches("0x");
+    let size_hex = size_tok.trim_start_matches("0x");
+    let raw_sym = raw_sym.trim();
     if raw_sym.is_empty() {
         return None;
     }
@@ -406,13 +429,23 @@ pub fn verify_code_epoch(
             found: actual.version.clone(),
         });
     }
-    if expected.md5_hex.is_none() || actual.md5_hex.is_none() {
+    let expected_digest = expected
+        .md5_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let actual_digest = actual
+        .md5_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if expected_digest.is_none() || actual_digest.is_none() {
         return Err(SourceEpochError::MissingDigest {
             expected: expected.md5_hex.clone(),
             found: actual.md5_hex.clone(),
         });
     }
-    if expected.md5_hex != actual.md5_hex {
+    if expected_digest != actual_digest {
         return Err(SourceEpochError::DigestMismatch {
             expected: expected.md5_hex.clone(),
             found: actual.md5_hex.clone(),

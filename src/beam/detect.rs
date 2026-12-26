@@ -60,9 +60,9 @@ impl AttachIdentity {
     #[cfg(target_os = "linux")]
     pub(crate) fn observe(pid: u32) -> Option<Self> {
         let process = crate::platform::read_process_identity(pid)?;
-        let image = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-        let image = image.to_str()?.to_owned();
-        (is_beam_image(&image) && process.matches_live()).then(|| Self {
+        let exe_path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let image = exe_path.to_str()?.to_owned();
+        (is_verified_beam_executable(&exe_path) && process.matches_live()).then(|| Self {
             pid,
             start: format!("boot ticks {}", process.start_ticks),
             image,
@@ -82,7 +82,7 @@ impl AttachIdentity {
         let row = std::str::from_utf8(&output.stdout).ok()?.trim();
         let (start, image) = row.split_at_checked(24)?;
         let image = image.trim();
-        is_beam_image(image).then(|| Self {
+        is_verified_beam_executable(Path::new(image)).then(|| Self {
             pid,
             start: start.to_owned(),
             image: image.to_owned(),
@@ -212,7 +212,8 @@ pub fn classify_launch_hint(argv: &[String]) -> Option<BeamLaunchHint> {
     }
 }
 
-/// Returns `true` only for verified BEAM emulator images (`beam`, `beam.smp`, `beam.debug.smp`).
+/// Returns `true` when `executable`'s basename matches a known BEAM emulator image name.
+/// This is a name match only and does not prove the binary is actually an OTP emulator.
 #[must_use]
 pub fn is_beam_image(executable: &str) -> bool {
     let name = basename(executable);
@@ -222,12 +223,96 @@ pub fn is_beam_image(executable: &str) -> bool {
     )
 }
 
-/// Detects confirmed BEAM VMs from process snapshots without modifying workloads or probing
-/// remote/distribution endpoints. Rejects PID reuse conflicts across snapshots.
+/// Verifies that `path` has a BEAM emulator image name, is a regular ELF or Mach-O binary,
+/// and contains core ERTS markers (`erts_internal` and `erl_init`) within a bounded scan.
+#[must_use]
+pub fn is_verified_beam_executable(path: &Path) -> bool {
+    use std::io::Read as _;
+
+    const MAX_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+    const CHUNK_BYTES: usize = 64 * 1024;
+    const OVERLAP_BYTES: usize = 32;
+    const MARKER_ERTS: &[u8] = b"erts_internal";
+    const MARKER_INIT: &[u8] = b"erl_init";
+
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if !is_beam_image(name) {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = file.take(MAX_SCAN_BYTES);
+    let mut buf = vec![0_u8; OVERLAP_BYTES + CHUNK_BYTES];
+    let mut carry = 0_usize;
+    let mut saw_magic = false;
+    let mut saw_erts = false;
+    let mut saw_init = false;
+    loop {
+        let Ok(read) = reader.read(&mut buf[carry..]) else {
+            return false;
+        };
+        if read == 0 {
+            break;
+        }
+        let window = &buf[..carry + read];
+        if !saw_magic {
+            if !has_native_executable_magic(window) {
+                return false;
+            }
+            saw_magic = true;
+        }
+        if !saw_erts {
+            saw_erts = window
+                .windows(MARKER_ERTS.len())
+                .any(|slice| slice == MARKER_ERTS);
+        }
+        if !saw_init {
+            saw_init = window
+                .windows(MARKER_INIT.len())
+                .any(|slice| slice == MARKER_INIT);
+        }
+        if saw_erts && saw_init {
+            return true;
+        }
+        let win_len = window.len();
+        carry = win_len.min(OVERLAP_BYTES);
+        buf.copy_within(win_len - carry..win_len, 0);
+    }
+    false
+}
+
+fn has_native_executable_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && matches!(
+            &bytes[..4],
+            b"\x7fELF"
+                | [0xfe, 0xed, 0xfa, 0xce | 0xcf]
+                | [0xce | 0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+        )
+}
+
+/// Detects candidate BEAM VMs from process snapshots without modifying workloads or probing
+/// remote/distribution endpoints. Rejects PID reuse conflicts and ambiguous missing-start
+/// duplicates across snapshots.
+///
+/// Basename matches alone are treated as unverified image hints (`confirmed = false`).
+/// Confirmation requires a verified emulator executable on disk; launch ownership further
+/// requires callers to scope `snapshots` to the launched root process tree.
 ///
 /// # Errors
 /// Returns [`BeamDetectError::PidReuseConflict`] if two snapshots share a PID with different
-/// start timestamps.
+/// start timestamps, or share a PID with missing `start_ns` and different executables.
 pub fn detect_beam_vms(
     launch_argv: &[String],
     snapshots: &[ProcessSnapshot],
@@ -239,14 +324,20 @@ pub fn detect_beam_vms(
     let hint = classify_launch_hint(launch_argv);
     let mut by_pid = BTreeMap::<u32, &ProcessSnapshot>::new();
     for snap in snapshots {
-        if let Some(prev) = by_pid.get(&snap.pid)
-            && prev.start_ns != snap.start_ns
-        {
-            return Err(BeamDetectError::PidReuseConflict {
-                pid: snap.pid,
-                first_start_ns: prev.start_ns,
-                second_start_ns: snap.start_ns,
-            });
+        if let Some(prev) = by_pid.get(&snap.pid) {
+            if prev.start_ns != snap.start_ns
+                || (prev.start_ns.is_none() && prev.executable != snap.executable)
+            {
+                return Err(BeamDetectError::PidReuseConflict {
+                    pid: snap.pid,
+                    first_start_ns: prev.start_ns,
+                    second_start_ns: snap.start_ns,
+                });
+            }
+            // Preserve emulator image evidence across out-of-order exec snapshots of one lifetime.
+            if is_beam_image(&prev.executable) && !is_beam_image(&snap.executable) {
+                continue;
+            }
         }
         by_pid.insert(snap.pid, snap);
     }
@@ -254,10 +345,14 @@ pub fn detect_beam_vms(
     let mut vms = Vec::new();
     let mut vm_pids = BTreeSet::new();
     let mut launcher_set = BTreeSet::new();
+    let mut verified_any = false;
 
     for snap in by_pid.values() {
         if !is_beam_image(&snap.executable) {
             continue;
+        }
+        if is_verified_beam_executable(Path::new(&snap.executable)) {
+            verified_any = true;
         }
         vm_pids.insert(snap.pid);
         let mut chain = Vec::new();
@@ -302,17 +397,8 @@ pub fn detect_beam_vms(
         .copied()
         .filter(|pid| !vm_pids.contains(pid) && !launcher_pids.contains(pid))
         .collect();
-    let confirmed = !vms.is_empty();
-    let remediation = if confirmed {
-        None
-    } else if hint.is_some() {
-        Some(
-            "launch command looked like BEAM, but no confirmed beam/beam.smp image was observed"
-                .to_owned(),
-        )
-    } else {
-        None
-    };
+    let confirmed = verified_any;
+    let (control_provenance, remediation) = detection_provenance(confirmed, !vms.is_empty(), hint);
 
     Ok(BeamDetectionReport {
         vms,
@@ -323,16 +409,38 @@ pub fn detect_beam_vms(
         requested_backend: requested_backend.to_owned(),
         actual_backend: actual_backend.to_owned(),
         fallback_reason: fallback_reason.map(|r| redact_diagnostic(&r)),
-        control_provenance: if confirmed {
-            "confirmed_beam_image".to_owned()
-        } else if hint.is_some() {
-            "launch_hint_only".to_owned()
-        } else {
-            "no_beam_signal".to_owned()
-        },
+        control_provenance,
         remediation,
         redacted_diagnostics: diagnostics.iter().map(|d| redact_diagnostic(d)).collect(),
     })
+}
+
+fn detection_provenance(
+    confirmed: bool,
+    has_image_match: bool,
+    hint: Option<BeamLaunchHint>,
+) -> (String, Option<String>) {
+    if confirmed {
+        ("verified_beam_image".to_owned(), None)
+    } else if has_image_match {
+        (
+            "image_name_hint_only".to_owned(),
+            Some(
+                "process executable matched a BEAM image name, but emulator identity was not verified on disk"
+                    .to_owned(),
+            ),
+        )
+    } else if hint.is_some() {
+        (
+            "launch_hint_only".to_owned(),
+            Some(
+                "launch command looked like BEAM, but no verified beam/beam.smp image was observed"
+                    .to_owned(),
+            ),
+        )
+    } else {
+        ("no_beam_signal".to_owned(), None)
+    }
 }
 
 fn is_cookie_flag(flag: &str) -> bool {
@@ -386,10 +494,19 @@ fn cookie_prefix(text: &str) -> Option<&str> {
     .into_iter()
     .flat_map(|key| text.match_indices(key))
     .filter_map(|(pos, key)| {
+        let left_ok = text[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
         let end = pos + key.len();
-        text[end..]
-            .starts_with(|c: char| c == '=' || c.is_whitespace())
-            .then_some(&text[..end])
+        let right_ok = text[end..].starts_with(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '=' | '\'' | '"' | ':' | ',' | ';' | '\\' | ')' | ']' | '}'
+                )
+        });
+        (left_ok && right_ok).then_some(&text[..end])
     })
     .min_by_key(|prefix| prefix.len())
 }
@@ -401,6 +518,28 @@ pub fn redact_diagnostic(text: &str) -> String {
         Some(prefix) => format!("{prefix}={REDACTED_VALUE}"),
         None => text.to_owned(),
     }
+}
+
+/// Scrubs cookie-bearing fragments independently on each line, preserving line endings
+/// and leaving unrelated lines intact.
+#[must_use]
+pub fn redact_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, newline) = match line.strip_suffix('\n') {
+            Some(rest) => (rest, "\n"),
+            None => (line, ""),
+        };
+        if let Some(prefix) = cookie_prefix(body) {
+            out.push_str(prefix);
+            out.push('=');
+            out.push_str(REDACTED_VALUE);
+        } else {
+            out.push_str(body);
+        }
+        out.push_str(newline);
+    }
+    out
 }
 
 /// Preserve opaque output byte-for-byte except for lines containing cookie options.
@@ -521,7 +660,9 @@ mod tests {
             &["RELEASE_COOKIE=NESTED_SECRET started".to_owned()],
         )
         .unwrap();
-        assert!(report.confirmed);
+        assert!(!report.confirmed);
+        assert_eq!(report.control_provenance, "image_name_hint_only");
+        assert!(report.remediation.is_some());
         assert_eq!(report.vms.len(), 2);
         assert_eq!(report.launcher_pids, vec![10]);
         assert_eq!(report.sibling_pids, vec![13]);
@@ -594,7 +735,9 @@ mod tests {
 
 #[cfg(test)]
 mod persistence_tests {
-    use super::{redact_argv, redact_diagnostic};
+    use super::{
+        BeamDetectError, ProcessSnapshot, detect_beam_vms, redact_argv, redact_diagnostic,
+    };
 
     #[test]
     fn persisted_logs_preserve_opaque_lines_and_scrub_cookie_values() {
@@ -626,9 +769,68 @@ mod persistence_tests {
             "-env RELEASE_COOKIE cookie-canary",
             "--cookie\tsecret-canary",
             "RELEASE_COOKIE='token with spaces canary'",
+            "[\"-setcookie\", \"json-canary\"]",
+            "'-env' 'RELEASE_COOKIE' 'shell-canary'",
+            "sh -c 'erl \"-setcookie\" nested-canary'",
+            "\"RELEASE_COOKIE\": \"map-canary\"",
+            "--cookie\"tight-canary\"",
         ] {
-            assert!(!redact_diagnostic(diagnostic).contains("canary"));
+            let redacted = redact_diagnostic(diagnostic);
+            assert!(
+                !redacted.contains("canary"),
+                "leaked canary from {diagnostic:?} as {redacted:?}"
+            );
         }
+        assert_eq!(
+            redact_diagnostic("foo-cookie=keep-me ERL_COOKIE_FILE=/etc/keep"),
+            "foo-cookie=keep-me ERL_COOKIE_FILE=/etc/keep"
+        );
+    }
+
+    #[test]
+    fn duplicate_pid_without_start_time_and_out_of_order_exec_are_handled() {
+        let ambiguous = vec![
+            ProcessSnapshot {
+                pid: 42,
+                ppid: Some(1),
+                start_ns: None,
+                executable: "/bin/sh".to_owned(),
+                argv: vec!["sh".to_owned()],
+            },
+            ProcessSnapshot {
+                pid: 42,
+                ppid: Some(1),
+                start_ns: None,
+                executable: "/usr/bin/other".to_owned(),
+                argv: vec!["other".to_owned()],
+            },
+        ];
+        assert!(matches!(
+            detect_beam_vms(&[], &ambiguous, "linux_perf", "linux_perf", None, &[]),
+            Err(BeamDetectError::PidReuseConflict { pid: 42, .. })
+        ));
+
+        let out_of_order = vec![
+            ProcessSnapshot {
+                pid: 43,
+                ppid: Some(1),
+                start_ns: Some(50),
+                executable: "/opt/erts/bin/beam.smp".to_owned(),
+                argv: vec!["beam.smp".to_owned()],
+            },
+            ProcessSnapshot {
+                pid: 43,
+                ppid: Some(1),
+                start_ns: Some(50),
+                executable: "/opt/bin/erl".to_owned(),
+                argv: vec!["erl".to_owned()],
+            },
+        ];
+        let report =
+            detect_beam_vms(&[], &out_of_order, "linux_perf", "linux_perf", None, &[]).unwrap();
+        assert_eq!(report.vms.len(), 1);
+        assert_eq!(report.vms[0].image, "/opt/erts/bin/beam.smp");
+        assert!(!report.confirmed);
     }
 }
 
@@ -656,5 +858,14 @@ mod attach_scope {
         );
         assert!(before.evidence(None).contains("unavailable"));
         assert!(!is_beam_image("/tmp/beam.unrelated.smp"));
+        let dir = tempfile::tempdir().unwrap();
+        let fake_beam = dir.path().join("beam.smp");
+        std::fs::write(&fake_beam, b"\x7fELFnot-an-otp-emulator").unwrap();
+        assert!(is_beam_image(&fake_beam.to_string_lossy()));
+        assert!(!is_verified_beam_executable(&fake_beam));
+
+        let marker_beam = dir.path().join("beam.debug.smp");
+        std::fs::write(&marker_beam, b"\x7fELF\0erts_internal\0erl_init\0").unwrap();
+        assert!(is_verified_beam_executable(&marker_beam));
     }
 }

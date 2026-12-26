@@ -115,7 +115,7 @@ pub fn cli_parse_output(error: &clap::Error) -> CliOutput {
     if error.use_stderr() {
         // Clap's documented usage-error status is 2; help and version use 0.
         CliOutput {
-            stderr: text,
+            stderr: beam::detect::redact_diagnostic(&text),
             exit_code: 2,
             ..CliOutput::default()
         }
@@ -666,7 +666,12 @@ fn record_runtime_scope(
             .or(request.threads_of_pid)
             .and_then(beam::detect::AttachIdentity::observe);
         before.evidence(after.as_ref())
-    } else if beam::detect::classify_launch_hint(&request.command).is_some() {
+    } else if beam::detect::classify_launch_hint(&request.command).is_some()
+        || request
+            .command
+            .first()
+            .is_some_and(|cmd| beam::detect::is_beam_image(cmd))
+    {
         let scope = match request.kind {
             cli::ProfileKind::Memory => {
                 "Native heap measurements exclude VM allocator and GC breakdowns."
@@ -679,9 +684,12 @@ fn record_runtime_scope(
                 "Syscall latency does not establish request or mailbox latency."
             }
         };
-        format!(
-            "BEAM launcher detected. {scope} Use a consenting local exporter for logical process evidence."
-        )
+        let label = if beam::detect::classify_launch_hint(&request.command).is_some() {
+            "Launch command matches a BEAM launcher hint (unconfirmed; no emulator image verified)."
+        } else {
+            "Command matches a BEAM emulator image name (unconfirmed unless runtime identity is verified)."
+        };
+        format!("{label} {scope} Use a consenting local exporter for logical process evidence.")
     } else {
         return Ok(());
     };
@@ -1089,7 +1097,7 @@ fn finalize_dual_hstl(
     task_result.manifest.duration_secs = Some(request.duration_secs);
     std::fs::write(
         task_result.layout.command_txt(),
-        format!("{}\n", request.command.join(" ")),
+        format!("{}\n", beam::detect::safe_command_line(&request.command)),
     )?;
     backends::hstl::finalize_hstl_artifacts_with_os_threads(
         task_result.layout,
@@ -1722,8 +1730,9 @@ fn run_parse_command(command: ParseCommand) -> backends::BackendResult<CliOutput
 
 fn run_parse_beam_command(command: ParseBeamCommand) -> backends::BackendResult<CliOutput> {
     use crate::beam::diagnostics::{parse_lcnt_reader, parse_tprof_reader};
+    use std::fmt::Write as _;
 
-    let (json, rendered) = match command {
+    let stdout = match command {
         ParseBeamCommand::Summary(args) => {
             let prefixes: Vec<&str> = args.app_prefixes.iter().map(String::as_str).collect();
             let report = beam::report::analyze_beam_sidecar_path(
@@ -1758,18 +1767,52 @@ fn run_parse_beam_command(command: ParseBeamCommand) -> backends::BackendResult<
                 .map(String::as_str)
                 .collect::<Vec<_>>();
             let report = parse_tprof_reader(input, args.mode, &prefixes)?;
-            (args.json, serde_json::to_value(report)?)
+            if args.json {
+                format!("{}\n", serde_json::to_string_pretty(&report)?)
+            } else {
+                let mut text = format!(
+                    "BEAM tprof ({:?}): {} entries, {} skipped lines\n{}\n",
+                    report.mode,
+                    report.entries.len(),
+                    report.skipped_lines,
+                    report.lab_only_note
+                );
+                for entry in report.entries.iter().take(20) {
+                    let _ = writeln!(
+                        text,
+                        "  {} calls={} {}={}",
+                        entry.symbol.display, entry.calls, entry.unit, entry.measurement
+                    );
+                }
+                text
+            }
         }
         ParseBeamCommand::Lcnt(args) => {
             let input = std::fs::File::open(&args.input)?;
             let report = parse_lcnt_reader(input)?;
-            (args.json, serde_json::to_value(report)?)
+            if args.json {
+                format!("{}\n", serde_json::to_string_pretty(&report)?)
+            } else {
+                let mut text = format!(
+                    "BEAM lcnt: {} locks, {} skipped lines\n{}\n",
+                    report.locks.len(),
+                    report.skipped_lines,
+                    report.lab_only_note
+                );
+                for lock in report.locks.iter().take(20) {
+                    let _ = writeln!(
+                        text,
+                        "  {} tries={} collisions={} ratio={:.4} wait_us={}",
+                        lock.lock,
+                        lock.tries,
+                        lock.collisions,
+                        lock.collision_ratio,
+                        lock.wait_time_us
+                    );
+                }
+                text
+            }
         }
-    };
-    let stdout = if json {
-        format!("{}\n", serde_json::to_string_pretty(&rendered)?)
-    } else {
-        format!("{rendered}\n")
     };
     Ok(CliOutput {
         stdout,

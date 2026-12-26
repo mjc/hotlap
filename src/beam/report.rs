@@ -373,7 +373,7 @@ impl BeamReport {
             coverage: CoverageInfo {
                 status: coverage_status,
                 observed_records: Some(self.process_records),
-                dropped_records: Some(self.dropped_procs),
+                dropped_records: self.has_footer.then_some(self.dropped_procs),
                 unresolved_frames: Some(0),
                 total_value: Some(total_reds),
                 notes: Vec::new(),
@@ -468,7 +468,7 @@ impl BeamReport {
                         CoverageStatus::Complete
                     },
                     observed_records: Some(self.memory_records),
-                    dropped_records: Some(0),
+                    dropped_records: self.has_footer.then_some(0),
                     unresolved_frames: None,
                     total_value: Some(self.memory.latest_total_bytes),
                     notes: Vec::new(),
@@ -1197,7 +1197,21 @@ pub fn write_beam_artifacts(
     started_at_unix_ms: u128,
 ) -> crate::backends::BackendResult<ArtifactLayout> {
     let layout = ArtifactLayout::new(out_dir.to_path_buf());
-    layout.prepare()?;
+    std::fs::create_dir_all(out_dir)?;
+    for derived in [
+        out_dir.join("stacks.beam.samples.folded"),
+        out_dir.join("stacks.beam.reductions.folded"),
+        layout.summary_txt(),
+        layout.summary_json(),
+        layout.capture_json(),
+        layout.flamegraph_svg(),
+    ] {
+        match std::fs::remove_file(derived) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
 
     if !report.stacks_folded.is_empty() {
         std::fs::write(
