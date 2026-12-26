@@ -100,6 +100,8 @@ pub enum ParseCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ParseBeamCommand {
+    /// Parse runtime snapshots from a consenting local BEAM collector.
+    Summary(ParseBeamSummaryArgs),
     /// Import normalized `tprof` MFA/count/value rows.
     Tprof(ParseBeamTprofArgs),
     /// Import normalized isolated `lcnt` lock/tries/collisions/wait-us rows.
@@ -241,6 +243,9 @@ pub struct RunArgs {
         conflicts_with_all = ["pid", "tids", "threads_of_pid"]
     )]
     pub tokio_console_addr: Option<String>,
+    /// Read consented BEAM sidecar evidence from a private local path.
+    #[arg(long, value_name = "PATH")]
+    pub beam_sidecar: Option<PathBuf>,
     /// Capture OS worker-thread scheduling alongside async task profiling (multi-lane).
     #[arg(long)]
     pub with_os_threads: bool,
@@ -302,6 +307,7 @@ pub struct ProfileInvocation {
     pub offcpu_method: Option<OffcpuChoice>,
     pub async_backend: Option<AsyncBackendChoice>,
     pub tokio_console_addr: Option<String>,
+    pub beam_sidecar: Option<PathBuf>,
     pub with_os_threads: bool,
     pub kind: ProfileKind,
     pub out: Option<PathBuf>,
@@ -332,6 +338,7 @@ impl CliCommand {
                 offcpu_method: args.offcpu_method,
                 async_backend: args.async_backend,
                 tokio_console_addr: args.tokio_console_addr.clone(),
+                beam_sidecar: args.beam_sidecar.clone(),
                 with_os_threads: args.with_os_threads,
                 kind: args.kind,
                 out: args.out.clone(),
@@ -372,6 +379,7 @@ impl CliCommand {
                         command: ParseHstlCommand::Summary(args),
                     } => args.json,
                     ParseCommand::Beam { command } => match command {
+                        ParseBeamCommand::Summary(args) => args.json,
                         ParseBeamCommand::Tprof(args) => args.json,
                         ParseBeamCommand::Lcnt(args) => args.json,
                     },
@@ -397,6 +405,7 @@ impl ProfileInvocation {
             offcpu_method: args.offcpu_method,
             async_backend: args.async_backend,
             tokio_console_addr: args.tokio_console_addr.clone(),
+            beam_sidecar: args.beam_sidecar.clone(),
             with_os_threads: args.with_os_threads,
             kind,
             out: args.out.clone(),
@@ -439,6 +448,9 @@ pub struct ProfileArgs {
         conflicts_with_all = ["pid", "tids", "threads_of_pid"]
     )]
     pub tokio_console_addr: Option<String>,
+    /// Read consented BEAM sidecar evidence from a private local path.
+    #[arg(long, value_name = "PATH")]
+    pub beam_sidecar: Option<PathBuf>,
     /// Capture OS worker-thread scheduling alongside async task profiling (multi-lane).
     #[arg(long)]
     pub with_os_threads: bool,
@@ -749,6 +761,22 @@ pub struct ParseHstlSummaryArgs {
     /// defaults to 1ms, 5ms, and 10ms).
     #[arg(long = "threshold-ns", value_delimiter = ',')]
     pub thresholds_ns: Vec<u64>,
+
+    pub input: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ParseBeamSummaryArgs {
+    #[arg(long)]
+    pub json: bool,
+
+    /// Optional output directory for unified stacks, multi-lane SVG, summaries, and capture.json.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+
+    /// Application module prefix used for origin classification (repeatable).
+    #[arg(long = "app-prefix")]
+    pub app_prefixes: Vec<String>,
 
     pub input: PathBuf,
 }

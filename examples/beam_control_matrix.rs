@@ -1,6 +1,6 @@
-//! Runs the BEAM control matrix (unprofiled, native CPU, and optional helper)
-//! without Python, retaining private machine-readable observations even when
-//! a command fails to spawn, times out, or is interrupted.
+//! Runs the BEAM control matrix (unprofiled, native CPU, optional sidecar,
+//! and optional helper) without Python, retaining private machine-readable
+//! observations even when a command fails to spawn, times out, or is interrupted.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
@@ -31,6 +31,7 @@ const VERSION_PROBE_GRACE: Duration = Duration::from_millis(250);
 #[derive(Debug, Eq, PartialEq)]
 struct CliArgs {
     output: PathBuf,
+    with_sidecar: bool,
     timeout_secs: f64_wrapper::PositiveFinite,
     helper: Vec<String>,
 }
@@ -94,6 +95,7 @@ impl RunOutcome {
 
 fn parse_args(args: &[String]) -> Result<CliArgs, String> {
     let mut output: Option<PathBuf> = None;
+    let mut with_sidecar = false;
     let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
     let mut helper = Vec::new();
     let mut idx = 0_usize;
@@ -109,6 +111,8 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
             }
             helper = rest.to_vec();
             break;
+        } else if arg == "--with-sidecar" {
+            with_sidecar = true;
         } else if arg == "--timeout-seconds" {
             let value = args
                 .get(idx + 1)
@@ -132,11 +136,12 @@ fn parse_args(args: &[String]) -> Result<CliArgs, String> {
         idx += 1;
     }
     let output = output.ok_or_else(|| {
-        "usage: beam-control-matrix OUTPUT [--timeout-seconds SECS] [--helper CMD [ARGS...]]"
+        "usage: beam-control-matrix OUTPUT [--with-sidecar] [--timeout-seconds SECS] [--helper CMD [ARGS...]]"
             .to_owned()
     })?;
     Ok(CliArgs {
         output,
+        with_sidecar,
         timeout_secs: f64_wrapper::PositiveFinite(timeout_secs),
         helper,
     })
@@ -410,6 +415,66 @@ fn resolve_hotlap_bin() -> String {
     }
 }
 
+fn sidecar_evidence(run_dir: &Path, export: &Path) -> serde_json::Map<String, Value> {
+    let mut evidence = serde_json::Map::new();
+    evidence.insert("joined".to_owned(), Value::Bool(false));
+    if !export.is_file() {
+        return evidence;
+    }
+    let digest = (|| -> io::Result<String> {
+        let mut reader = File::open(export)?;
+        let mut hasher = blake3::Hasher::new();
+        io::copy(&mut reader, &mut hasher)?;
+        Ok(hasher.finalize().to_hex().to_string())
+    })();
+    match digest {
+        Ok(hex) => {
+            evidence.insert("export_blake3".to_owned(), Value::String(hex));
+        }
+        Err(err) => {
+            evidence.insert("read_error".to_owned(), Value::String(err.to_string()));
+            return evidence;
+        }
+    }
+    let read_result = (|| -> Result<(u64, u64, bool), String> {
+        let summary_raw =
+            fs::read_to_string(run_dir.join("beam/summary.json")).map_err(|e| e.to_string())?;
+        let capture_raw =
+            fs::read_to_string(run_dir.join("beam/capture.json")).map_err(|e| e.to_string())?;
+        let summary: Value = serde_json::from_str(&summary_raw).map_err(|e| e.to_string())?;
+        let capture: Value = serde_json::from_str(&capture_raw).map_err(|e| e.to_string())?;
+        if capture.get("record_target").and_then(Value::as_str) != Some("beam_sidecar") {
+            return Err("unexpected record_target".to_owned());
+        }
+        let process_records = summary
+            .get("process_records")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing process_records".to_owned())?;
+        let dropped_procs = summary
+            .get("dropped_procs")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "missing dropped_procs".to_owned())?;
+        let has_footer = summary.get("has_footer").and_then(Value::as_bool) == Some(true);
+        Ok((process_records, dropped_procs, has_footer))
+    })();
+    match read_result {
+        Ok((process_records, dropped_procs, has_footer)) => {
+            evidence.insert("process_records".to_owned(), json!(process_records));
+            evidence.insert("dropped_procs".to_owned(), json!(dropped_procs));
+            evidence.insert(
+                "joined".to_owned(),
+                Value::Bool(process_records > 0 && has_footer),
+            );
+        }
+        Err(err) => {
+            if err != "unexpected record_target" {
+                evidence.insert("read_error".to_owned(), Value::String(err));
+            }
+        }
+    }
+    evidence
+}
+
 fn outcome_to_json(out: &Path, outcome: &RunOutcome) -> (Value, bool) {
     let mut row = serde_json::Map::new();
     row.insert("name".to_owned(), json!(outcome.name));
@@ -420,24 +485,40 @@ fn outcome_to_json(out: &Path, outcome: &RunOutcome) -> (Value, bool) {
     if let Some(err) = &outcome.spawn_error {
         row.insert("spawn_error".to_owned(), json!(err));
     }
-    let ok = if outcome.name == "native" {
+    let ok = if outcome.name == "native" || outcome.name == "sidecar" {
+        let run_dir = out.join(if outcome.name == "sidecar" {
+            "joined"
+        } else {
+            "hotlap-cpu"
+        });
         row.insert("profiler_status".to_owned(), json!(outcome.workload_status));
-        let recorded_status = fs::read_to_string(out.join("hotlap-cpu/run.json"))
+        let recorded_status = fs::read_to_string(run_dir.join("run.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .and_then(|v| v.get("exit_status").and_then(Value::as_i64));
         row.insert("workload_status".to_owned(), json!(recorded_status));
-        let (checksum, phases) = checksum_from(&out.join("hotlap-cpu/stdout.log"));
+        let (checksum, phases) = checksum_from(&run_dir.join("stdout.log"));
         let checksum_ok = checksum == Some(EXPECTED_CHECKSUM) && phases == PHASES.len();
         row.insert("checksum".to_owned(), json!(checksum));
         row.insert("completed_phases".to_owned(), json!(phases));
         row.insert("checksum_ok".to_owned(), json!(checksum_ok));
+        let joined_ok = if outcome.name == "sidecar" {
+            let evidence = sidecar_evidence(&run_dir, &out.join("runtime.jsonl"));
+            let joined = evidence.get("joined").and_then(Value::as_bool) == Some(true);
+            for (key, value) in evidence {
+                row.insert(key, value);
+            }
+            joined
+        } else {
+            true
+        };
         outcome.spawn_error.is_none()
             && !outcome.timed_out
             && !outcome.cancelled
             && outcome.workload_status == Some(0)
             && recorded_status == Some(0)
             && checksum_ok
+            && joined_ok
     } else if outcome.name == "unprofiled" {
         row.insert("profiler_status".to_owned(), Value::Null);
         row.insert("workload_status".to_owned(), json!(outcome.workload_status));
@@ -465,6 +546,7 @@ fn outcome_to_json(out: &Path, outcome: &RunOutcome) -> (Value, bool) {
 fn matrix_commands(
     out: &Path,
     hotlap: &str,
+    with_sidecar: bool,
     helper: &[String],
 ) -> Vec<(&'static str, Vec<String>)> {
     let mut commands: Vec<(&'static str, Vec<String>)> = vec![
@@ -491,68 +573,78 @@ fn matrix_commands(
             ],
         ),
     ];
+    if with_sidecar {
+        let ebin = out.join("ebin");
+        let export = out.join("runtime.jsonl");
+        commands.push((
+            "sidecar",
+            vec![
+                hotlap.to_owned(),
+                "cpu".to_owned(),
+                "--json".to_owned(),
+                "--out".to_owned(),
+                out.join("joined").display().to_string(),
+                "--beam-sidecar".to_owned(),
+                export.display().to_string(),
+                "--".to_owned(),
+                "mix".to_owned(),
+                "run".to_owned(),
+                "--no-compile".to_owned(),
+                "sidecar.exs".to_owned(),
+                ebin.display().to_string(),
+                export.display().to_string(),
+            ],
+        ));
+    }
     if !helper.is_empty() {
         commands.push(("authorized_helper", helper.to_vec()));
     }
     commands
 }
 
-fn execute_matrix(
+fn compile_sidecar_exporter(
     workload_dir: &Path,
     out: &Path,
-    hotlap: &str,
     timeout: Duration,
-    helper: &[String],
     cancel_flag: &AtomicBool,
-) -> io::Result<i32> {
-    let mut runs = Vec::new();
-    let mut all_ok = true;
-    let mut cancelled = false;
-
-    let compile_outcome = run_one(
-        "compile",
-        &["mix".to_owned(), "compile".to_owned()],
+) -> io::Result<Option<RunOutcome>> {
+    let ebin = out.join("ebin");
+    fs::create_dir(&ebin)?;
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("crates/hotlap-beam/src/hotlap_beam.erl");
+    let erlc_outcome = run_one(
+        "erlc",
+        &[
+            "erlc".to_owned(),
+            "-Werror".to_owned(),
+            "-o".to_owned(),
+            ebin.display().to_string(),
+            source.display().to_string(),
+        ],
         workload_dir,
-        &out.join("compile.log"),
+        &out.join("erlc.log"),
         timeout,
         cancel_flag,
         GRACE_DURATION,
     );
-    let compile_ok = compile_outcome.spawn_error.is_none()
-        && !compile_outcome.timed_out
-        && !compile_outcome.cancelled
-        && compile_outcome.workload_status == Some(0);
-    if compile_ok {
-        for (name, cmd) in matrix_commands(out, hotlap, helper) {
-            let log_path = out.join(format!("{name}.log"));
-            let outcome = run_one(
-                name,
-                &cmd,
-                workload_dir,
-                &log_path,
-                timeout,
-                cancel_flag,
-                GRACE_DURATION,
-            );
-            let is_cancelled = outcome.cancelled;
-            let (row, ok) = outcome_to_json(out, &outcome);
-            runs.push(row);
-            if !ok {
-                all_ok = false;
-            }
-            if is_cancelled {
-                cancelled = true;
-                break;
-            }
-        }
+    let erlc_ok = erlc_outcome.spawn_error.is_none()
+        && !erlc_outcome.timed_out
+        && !erlc_outcome.cancelled
+        && erlc_outcome.workload_status == Some(0);
+    if erlc_ok {
+        Ok(None)
     } else {
-        all_ok = false;
-        cancelled = compile_outcome.cancelled;
-        let (row, _) = outcome_to_json(out, &compile_outcome);
-        runs.push(row);
+        Ok(Some(erlc_outcome))
     }
+}
 
-    let versions = json!({
+fn collect_versions(
+    workload_dir: &Path,
+    out: &Path,
+    hotlap: &str,
+    cancel_flag: &AtomicBool,
+) -> Value {
+    json!({
         "erl": probe_version(
             "erl",
             &[
@@ -584,7 +676,78 @@ fn execute_matrix(
             VERSION_PROBE_TIMEOUT,
             cancel_flag,
         ),
-    });
+    })
+}
+
+fn execute_matrix(
+    workload_dir: &Path,
+    out: &Path,
+    hotlap: &str,
+    with_sidecar: bool,
+    timeout: Duration,
+    helper: &[String],
+    cancel_flag: &AtomicBool,
+) -> io::Result<i32> {
+    let mut runs = Vec::new();
+    let mut all_ok = true;
+    let mut cancelled = false;
+
+    let compile_outcome = run_one(
+        "compile",
+        &["mix".to_owned(), "compile".to_owned()],
+        workload_dir,
+        &out.join("compile.log"),
+        timeout,
+        cancel_flag,
+        GRACE_DURATION,
+    );
+    let mut ready = compile_outcome.spawn_error.is_none()
+        && !compile_outcome.timed_out
+        && !compile_outcome.cancelled
+        && compile_outcome.workload_status == Some(0);
+    if !ready {
+        all_ok = false;
+        cancelled = compile_outcome.cancelled;
+        let (row, _) = outcome_to_json(out, &compile_outcome);
+        runs.push(row);
+    }
+    if ready
+        && with_sidecar
+        && let Some(erlc_outcome) =
+            compile_sidecar_exporter(workload_dir, out, timeout, cancel_flag)?
+    {
+        ready = false;
+        all_ok = false;
+        cancelled = erlc_outcome.cancelled;
+        let (row, _) = outcome_to_json(out, &erlc_outcome);
+        runs.push(row);
+    }
+    if ready {
+        for (name, cmd) in matrix_commands(out, hotlap, with_sidecar, helper) {
+            let log_path = out.join(format!("{name}.log"));
+            let outcome = run_one(
+                name,
+                &cmd,
+                workload_dir,
+                &log_path,
+                timeout,
+                cancel_flag,
+                GRACE_DURATION,
+            );
+            let is_cancelled = outcome.cancelled;
+            let (row, ok) = outcome_to_json(out, &outcome);
+            runs.push(row);
+            if !ok {
+                all_ok = false;
+            }
+            if is_cancelled {
+                cancelled = true;
+                break;
+            }
+        }
+    }
+
+    let versions = collect_versions(workload_dir, out, hotlap, cancel_flag);
     if cancel_flag.load(Ordering::Relaxed) {
         cancelled = true;
     }
@@ -639,6 +802,7 @@ fn main() {
         &workload_dir,
         &out,
         &hotlap,
+        parsed.with_sidecar,
         timeout,
         &parsed.helper,
         &cancel_flag,
@@ -686,6 +850,7 @@ mod tests {
     fn helper_captures_option_arguments_verbatim() {
         let args = [
             "out-dir",
+            "--with-sidecar",
             "--timeout-seconds",
             "30",
             "--helper",
@@ -700,6 +865,7 @@ mod tests {
         .collect::<Vec<_>>();
         let parsed = parse_args(&args).unwrap();
         assert_eq!(parsed.output, PathBuf::from("out-dir"));
+        assert!(parsed.with_sidecar);
         assert_eq!(parsed.timeout_secs.0, 30.0);
         assert_eq!(
             parsed.helper,
@@ -722,6 +888,46 @@ mod tests {
             .is_err()
         );
         assert!(parse_args(&["out".to_owned(), "--helper".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn join_requires_capture_and_completed_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let export = root.join("runtime.jsonl");
+        fs::write(&export, "{}\n").unwrap();
+        let beam = root.join("beam");
+        fs::create_dir(&beam).unwrap();
+        assert_eq!(
+            sidecar_evidence(root, &export).get("joined"),
+            Some(&Value::Bool(false))
+        );
+        let capture = beam.join("capture.json");
+        fs::write(
+            &capture,
+            json!({"record_target": "beam_sidecar"}).to_string(),
+        )
+        .unwrap();
+        for (count, footer, expected) in [
+            (1, Value::Null, false),
+            (0, Value::Bool(true), false),
+            (1, Value::Bool(true), true),
+        ] {
+            fs::write(
+                beam.join("summary.json"),
+                json!({"process_records": count, "dropped_procs": 0, "has_footer": footer})
+                    .to_string(),
+            )
+            .unwrap();
+            let ev = sidecar_evidence(root, &export);
+            assert_eq!(ev.get("joined"), Some(&Value::Bool(expected)));
+            assert!(ev.get("export_blake3").and_then(Value::as_str).is_some());
+        }
+        fs::write(&capture, json!({"record_target": "native"}).to_string()).unwrap();
+        assert_eq!(
+            sidecar_evidence(root, &export).get("joined"),
+            Some(&Value::Bool(false))
+        );
     }
 
     #[test]

@@ -572,6 +572,13 @@ where
         .pid
         .or(request.threads_of_pid)
         .and_then(beam::detect::AttachIdentity::observe);
+    if let Some(path) = &invocation.beam_sidecar {
+        beam::sidecar_join::preflight_destination(
+            path,
+            request.kind,
+            !request.command.is_empty() || attach.is_some(),
+        )?;
+    }
     let mut result = match request.kind {
         cli::ProfileKind::Cpu if platform == "linux" => {
             LinuxPerfBackend::with_renderer(runner, flamegraph_renderer).profile(&request)?
@@ -608,12 +615,24 @@ where
             .into());
         }
     };
-    record_runtime_scope(&mut result, &request, attach.as_ref())?;
+    record_runtime_scope(
+        &mut result,
+        &request,
+        attach.as_ref(),
+        invocation.beam_sidecar.as_deref(),
+    )?;
+    render_profile_result(&request, &result)
+}
+
+fn render_profile_result(
+    request: &ProfileRequest,
+    result: &backends::ProfileResult,
+) -> backends::BackendResult<CliOutput> {
     let exit_code = result.completion.exit_code()?;
     let stderr = if request.json {
         String::new()
     } else {
-        completion_summary(&request, &result, exit_code)
+        completion_summary(request, result, exit_code)
     };
     Ok(CliOutput {
         stdout: if request.json {
@@ -630,7 +649,17 @@ fn record_runtime_scope(
     result: &mut backends::ProfileResult,
     request: &ProfileRequest,
     before: Option<&beam::detect::AttachIdentity>,
+    sidecar: Option<&std::path::Path>,
 ) -> backends::BackendResult<()> {
+    if let Some(path) = sidecar {
+        let verified = before.and_then(|identity| {
+            let pid = request.pid.or(request.threads_of_pid)?;
+            (beam::detect::AttachIdentity::observe(pid).as_ref() == Some(identity)).then_some(pid)
+        });
+        let note = beam::sidecar_join::join_after_recording(path, result, verified)
+            .unwrap_or_else(|error| format!("BEAM sidecar evidence unavailable. {error}"));
+        return save_runtime_note(result, note);
+    }
     let note = if let Some(before) = before {
         let after = request
             .pid
@@ -664,6 +693,13 @@ fn record_runtime_scope(
     } else {
         return Ok(());
     };
+    save_runtime_note(result, note)
+}
+
+fn save_runtime_note(
+    result: &mut backends::ProfileResult,
+    note: String,
+) -> backends::BackendResult<()> {
     result.manifest.diagnostics.push(note.clone());
     let mut capture = capture::CaptureRecord::read_from_path(&result.layout.capture_json())?;
     capture.diagnostics.push(note);
@@ -1697,6 +1733,32 @@ fn run_parse_beam_command(command: ParseBeamCommand) -> backends::BackendResult<
     use std::fmt::Write as _;
 
     let stdout = match command {
+        ParseBeamCommand::Summary(args) => {
+            let prefixes: Vec<&str> = args.app_prefixes.iter().map(String::as_str).collect();
+            let report = beam::report::analyze_beam_sidecar_path(
+                &args.input,
+                &prefixes,
+                beam::capture::SidecarLimits::default(),
+            )?;
+            if let Some(out_dir) = &args.out {
+                let started_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis());
+                let capture_id = format!("cap-beam-{started_ms}");
+                let _ =
+                    beam::report::write_beam_artifacts(&report, out_dir, &capture_id, started_ms)?;
+            }
+            let stdout = if args.json {
+                format!("{}\n", serde_json::to_string_pretty(&report)?)
+            } else {
+                report.text()
+            };
+            return Ok(CliOutput {
+                stdout,
+                stderr: String::new(),
+                exit_code: 0,
+            });
+        }
         ParseBeamCommand::Tprof(args) => {
             let input = std::fs::File::open(&args.input)?;
             let prefixes = args

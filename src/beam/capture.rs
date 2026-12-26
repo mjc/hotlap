@@ -35,6 +35,7 @@ pub enum BeamSchedulerClass {
     DirtyCpu,
     DirtyIo,
     Aux,
+    Poll,
     Unknown,
 }
 
@@ -46,6 +47,7 @@ impl BeamSchedulerClass {
             Self::DirtyCpu => "dirty_cpu",
             Self::DirtyIo => "dirty_io",
             Self::Aux => "aux",
+            Self::Poll => "poll",
             Self::Unknown => "unknown",
         }
     }

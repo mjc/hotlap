@@ -84,6 +84,10 @@ fn memory_candidates_never_double_count_and_gc_distinguishes_churn_from_retentio
     assert!(mem.subcategories_fit_total());
     let cu = CarrierUtilization::new("binary_alloc", 500, 1000);
     assert_eq!(cu.utilization, Some(0.5));
+    assert_eq!(
+        CarrierUtilization::new("invalid", 1001, 1000).utilization,
+        None
+    );
 
     let report = rank_refc_binary_candidates(
         vec![
