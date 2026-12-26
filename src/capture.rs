@@ -2338,8 +2338,32 @@ impl CaptureRecord {
         manifest: &mut RunManifest,
     ) -> std::io::Result<()> {
         let mut updated_manifest = manifest.clone();
+        updated_manifest.command = crate::beam::detect::redact_argv(&updated_manifest.command);
+        updated_manifest.diagnostics = updated_manifest
+            .diagnostics
+            .iter()
+            .map(|d| crate::beam::detect::redact_diagnostic(d))
+            .collect();
+        updated_manifest.fallback_reason = updated_manifest
+            .fallback_reason
+            .as_deref()
+            .map(crate::beam::detect::redact_diagnostic);
         Self::record_artifact(&mut updated_manifest, layout);
+        if layout.command_txt().is_file()
+            && let Ok(raw_cmd) = std::fs::read_to_string(layout.command_txt())
+        {
+            let redacted_cmd = crate::beam::detect::redact_diagnostic(&raw_cmd);
+            if redacted_cmd != raw_cmd {
+                write_atomic(&layout.command_txt(), redacted_cmd.as_bytes())?;
+            }
+        }
         let mut updated_record = self.clone();
+        updated_record.command = crate::beam::detect::redact_argv(&updated_record.command);
+        updated_record.diagnostics = updated_record
+            .diagnostics
+            .iter()
+            .map(|d| crate::beam::detect::redact_diagnostic(d))
+            .collect();
         updated_record.legacy_manifest = Some(updated_manifest.clone());
         let manifest_json = serde_json::to_string_pretty(&updated_manifest)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
