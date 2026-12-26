@@ -1,3 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
-exec python3 "$(dirname "$0")/control_matrix.py" "$@"
+root="$(cd "$(dirname "$0")/../.." && pwd)"
+exec cargo run --quiet --manifest-path "$root/Cargo.toml" --example beam-control-matrix -- "$@"

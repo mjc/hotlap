@@ -89,19 +89,25 @@ fn visit_sample(
     Ok(())
 }
 
+pub(super) fn observe_beam_image_pid(
+    beam_pids: &mut std::collections::BTreeSet<u32>,
+    pid: u32,
+    path: &str,
+    misc: u16,
+    prot: Option<u32>,
+) {
+    const PROT_EXEC: u32 = 0x4;
+    let is_user = (misc & PERF_RECORD_MISC_CPUMODE_MASK) == PERF_RECORD_MISC_CPUMODE_USER;
+    let is_exec = prot.is_none_or(|flags| flags & PROT_EXEC != 0);
+    if is_user && is_exec && pid > 0 && pid != u32::MAX && crate::beam::detect::is_beam_image(path)
+    {
+        beam_pids.insert(pid);
+    }
+}
+
 impl PerfMetadata {
     fn observe_image(&mut self, pid: u32, path: &str, misc: u16, prot: Option<u32>) {
-        const PROT_EXEC: u32 = 0x4;
-        let is_user = (misc & PERF_RECORD_MISC_CPUMODE_MASK) == PERF_RECORD_MISC_CPUMODE_USER;
-        let is_exec = prot.is_none_or(|flags| flags & PROT_EXEC != 0);
-        if is_user
-            && is_exec
-            && pid > 0
-            && pid != u32::MAX
-            && crate::beam::detect::is_beam_image(path)
-        {
-            self.beam_pids.insert(pid);
-        }
+        observe_beam_image_pid(&mut self.beam_pids, pid, path, misc, prot);
     }
 
     fn record(&mut self, record: ParsedRecord, misc: u16) {

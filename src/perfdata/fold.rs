@@ -218,6 +218,8 @@ pub struct PerfSummary {
     pub comms_by_pid: BTreeMap<u32, String>,
     pub comms_by_tid: BTreeMap<u32, String>,
     pub mmaps: Vec<String>,
+    /// PIDs with executable user mappings whose image name matches a BEAM emulator.
+    pub beam_pids: std::collections::BTreeSet<u32>,
     /// Native unsigned wrapping sum of `PERF_RECORD_LOST` payloads.
     /// May overlap other loss counters; not a unique physical-loss estimate.
     pub lost_records: u64,
@@ -838,6 +840,17 @@ fn summarize_perfdata_source(
     Ok(summary)
 }
 
+fn record_mmap_beam_and_path(
+    summary: &mut PerfSummary,
+    pid: u32,
+    path: &str,
+    misc: u16,
+    prot: Option<u32>,
+) {
+    metadata::observe_beam_image_pid(&mut summary.beam_pids, pid, path, misc, prot);
+    summary.mmaps.push(path.to_owned());
+}
+
 fn summarize_record(
     summary: &mut PerfSummary,
     parsed_record: ParsedRecord,
@@ -875,7 +888,7 @@ fn summarize_record(
             Ok(())
         }
         ParsedRecord::Mmap(record) => {
-            summary.mmaps.push(record.path.clone());
+            record_mmap_beam_and_path(summary, record.pid, &record.path, source_misc, None);
             let build_id = header_build_ids
                 .get(&record.path)
                 .map(|id| id.bytes.clone());
@@ -898,7 +911,13 @@ fn summarize_record(
             )
         }
         ParsedRecord::Mmap2(record) => {
-            summary.mmaps.push(record.path.clone());
+            record_mmap_beam_and_path(
+                summary,
+                record.pid,
+                &record.path,
+                source_misc,
+                Some(record.prot),
+            );
             let build_id = header_build_ids
                 .get(&record.path)
                 .map(|id| id.bytes.clone());
@@ -908,7 +927,7 @@ fn summarize_record(
             Ok(())
         }
         ParsedRecord::Mmap2BuildId { misc, record } => {
-            summary.mmaps.push(record.path.clone());
+            record_mmap_beam_and_path(summary, record.pid, &record.path, misc, Some(record.prot));
             summary
                 .mmap_table
                 .insert_mmap2_build_id_with_misc(record, misc);
