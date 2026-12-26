@@ -120,9 +120,19 @@ pub fn parse_beam_symbol(raw: &str, app_prefixes: &[&str]) -> ParsedBeamSymbol {
         .map_or(String::new(), |v| format!("@{v}"));
     // Keep grouping keyed by raw module identity + raw function + arity + version
     // so two modules with the same display text never conflate.
+    // Keep quoting in the identity. Unquoting before grouping makes distinct MFA
+    // tokenizations such as `'a:b':c/1` and `a:'b:c'/1` collide.
     let group_key = match arity {
-        Some(a) => format!("{unquoted_mod}:{unquoted_func}/{a}{version_tag}"),
-        None => format!("{unquoted_mod}:{unquoted_func}{version_tag}"),
+        Some(a) => format!(
+            "{}:{}:{a}{version_tag}",
+            raw_component_key(mod_part),
+            raw_component_key(func_part)
+        ),
+        None => format!(
+            "{}:{}{version_tag}",
+            raw_component_key(mod_part),
+            raw_component_key(func_part)
+        ),
     };
     let origin = classify_origin(Some(&unquoted_mod), &unquoted_func, app_prefixes);
     let search_keys = dedup_keys(vec![
@@ -156,6 +166,10 @@ pub fn parse_beam_symbol(raw: &str, app_prefixes: &[&str]) -> ParsedBeamSymbol {
         jit_decoration,
         origin,
     }
+}
+
+fn raw_component_key(input: &str) -> String {
+    format!("{}:{input}", input.len())
 }
 
 /// Returns `true` if `query` matches either the raw or normalized symbol identity.
@@ -411,6 +425,14 @@ mod tests {
         assert_ne!(elixir_mod.group_key, erl_mod.group_key);
         assert!(search_matches(&elixir_mod, "Elixir.Foo:bar/1"));
         assert!(!search_matches(&erl_mod, "Elixir.Foo:bar/1"));
+    }
+
+    #[test]
+    fn quoted_mfa_delimiters_do_not_collide_after_normalization() {
+        let left = parse_beam_symbol("'a:b':c/1", &[]);
+        let right = parse_beam_symbol("a:'b:c'/1", &[]);
+        assert_eq!(left.display, right.display);
+        assert_ne!(left.group_key, right.group_key);
     }
 
     #[test]

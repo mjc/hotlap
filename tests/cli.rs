@@ -29,6 +29,50 @@ fn version_flags_report_package_version() {
 }
 
 #[test]
+fn plumbing_imports_scoped_beam_diagnostic_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let tprof = dir.path().join("tprof.txt");
+    std::fs::write(&tprof, "lists:reverse/1 4 24\n").unwrap();
+    let tprof_out = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"))
+        .args([
+            "plumbing",
+            "parse",
+            "beam",
+            "tprof",
+            "--mode",
+            "call-count",
+            "--json",
+        ])
+        .arg(&tprof)
+        .output()
+        .unwrap();
+    assert!(
+        tprof_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tprof_out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&tprof_out.stdout).unwrap();
+    assert_eq!(report["entries"][0]["calls"], 4);
+    assert_eq!(report["entries"][0]["measurement"], 24);
+
+    let lcnt = dir.path().join("lcnt.txt");
+    std::fs::write(&lcnt, "run_queue 100 5 700\n").unwrap();
+    let lcnt_out = std::process::Command::new(env!("CARGO_BIN_EXE_hotlap"))
+        .args(["plumbing", "parse", "beam", "lcnt", "--json"])
+        .arg(&lcnt)
+        .output()
+        .unwrap();
+    assert!(
+        lcnt_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lcnt_out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&lcnt_out.stdout).unwrap();
+    assert_eq!(report["locks"][0]["tries"], 100);
+    assert_eq!(report["locks"][0]["wait_time_us"], 700);
+}
+
+#[test]
 fn installed_binary_version_flags_report_package_version() {
     for flag in ["--version", "-V"] {
         for (binary, prefix) in [

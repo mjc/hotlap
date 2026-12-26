@@ -113,6 +113,7 @@ pub(crate) fn visit_cpu_profile(
         }
         weight_unit = Some(row_unit);
         let weight = weight_value;
+        let mut location = sample_location(row, &ids)?;
         let mut frames = Vec::new();
         if let Some(symbol) = row.children().find(|node| node.has_tag_name("symbol")) {
             frames.extend(
@@ -125,9 +126,9 @@ pub(crate) fn visit_cpu_profile(
             .children()
             .find(|node| node.has_tag_name("backtrace") || node.has_tag_name("tagged-backtrace"))
         {
-            collect_frames(stack, &ids, 0, &mut frames)?;
+            location.beam_image = collect_frames(stack, &ids, 0, &mut frames)?;
         }
-        sample(&frames, raw, sample_location(row, &ids)?)?;
+        sample(&frames, raw, location)?;
         if let Some(&symbol) = frames.first() {
             rows.push(XctraceCpuRow {
                 symbol: symbol.to_owned(),
@@ -198,7 +199,8 @@ fn collect_frames<'a, 'input>(
     ids: &CellIds<'a, 'input>,
     depth: usize,
     frames: &mut Vec<&'a str>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut beam_image = false;
     if depth >= 32 {
         return Err("cyclic or deeply nested xctrace backtrace".to_string());
     }
@@ -206,6 +208,14 @@ fn collect_frames<'a, 'input>(
     for child in stack.children().filter(roxmltree::Node::is_element) {
         let child = resolve_cell(child, ids)?;
         if child.has_tag_name("frame") {
+            if !beam_image {
+                beam_image = child
+                    .children()
+                    .filter(|n| n.has_tag_name("binary"))
+                    .filter_map(|n| resolve_cell(n, ids).ok())
+                    .filter_map(|n| n.attribute("path").or_else(|| n.attribute("name")))
+                    .any(crate::beam::detect::is_beam_image);
+            }
             frames.extend(
                 child
                     .attribute("name")
@@ -215,10 +225,10 @@ fn collect_frames<'a, 'input>(
                     .filter(|name| !name.is_empty()),
             );
         } else if child.has_tag_name("backtrace") {
-            collect_frames(child, ids, depth + 1, frames)?;
+            beam_image |= collect_frames(child, ids, depth + 1, frames)?;
         }
     }
-    Ok(())
+    Ok(beam_image)
 }
 
 #[must_use]
@@ -1143,6 +1153,7 @@ pub(crate) fn visit_blocked_stacks(
 
 #[derive(Default)]
 pub(crate) struct SampleLocation {
+    pub(crate) beam_image: bool,
     pub(crate) tid: Option<u64>,
     pub(crate) name: Option<String>,
     pub(crate) core: Option<u64>,
@@ -1168,10 +1179,33 @@ fn sample_location<'a, 'input>(
         None
     };
     Ok(SampleLocation {
+        beam_image: false,
         tid,
         name: thread.and_then(|t| t.attribute("fmt")).map(str::to_owned),
         core: optional(row, "core")?.and_then(integer),
         time: optional(row, "sample-time")?.and_then(integer),
         weight: 0,
     })
+}
+
+#[cfg(test)]
+mod beam_image_tests {
+    use super::visit_cpu_profile;
+    #[test]
+    fn only_target_frames_can_supply_emulator_evidence() {
+        let xml = r#"<trace>
+        <row><process><pid>42</pid></process><weight>1</weight><backtrace><frame name="vm"><binary id="123" name="beam.smp"/></frame></backtrace></row>
+        <row><process><pid>43</pid></process><weight>2</weight><backtrace><frame name="beam.smp"/></backtrace></row>
+        <row><process><pid>44</pid></process><weight>3</weight><backtrace><frame name="gc"><binary ref="123"/></frame></backtrace></row>
+        </trace>"#;
+        for (pid, expected) in [(42, true), (43, false), (44, true)] {
+            let mut observed = None;
+            visit_cpu_profile(xml, Some(pid), |_, _, location| {
+                observed = Some(location.beam_image);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(observed, Some(expected));
+        }
+    }
 }

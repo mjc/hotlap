@@ -28,8 +28,8 @@ use backends::{ProfileRequest, ProfilerBackend};
 use clap::Parser;
 use cli::{
     AnalyzeFlamegraphArgs, AnalyzePerfdataArgs, Cli, CliCommand, FlamegraphAnalysisMode,
-    FlamegraphReportArgs, FlamegraphReportCommand, ParseCommand, ParseFlamegraphCommand,
-    ParseHstlCommand, ParsePerfCommand, PlumbingCommand,
+    FlamegraphReportArgs, FlamegraphReportCommand, ParseBeamCommand, ParseCommand,
+    ParseFlamegraphCommand, ParseHstlCommand, ParsePerfCommand, PlumbingCommand,
 };
 use flamegraph::analysis::{
     FlamegraphCategory, FlamegraphDelta, FlamegraphEntry, diff_flamegraphs, parse_category_rules,
@@ -568,7 +568,11 @@ where
         async_backend: invocation.async_backend,
         tokio_console_addr: invocation.tokio_console_addr,
     };
-    let result = match request.kind {
+    let attach = request
+        .pid
+        .or(request.threads_of_pid)
+        .and_then(beam::detect::AttachIdentity::observe);
+    let mut result = match request.kind {
         cli::ProfileKind::Cpu if platform == "linux" => {
             LinuxPerfBackend::with_renderer(runner, flamegraph_renderer).profile(&request)?
         }
@@ -604,6 +608,7 @@ where
             .into());
         }
     };
+    record_runtime_scope(&mut result, &request, attach.as_ref())?;
     let exit_code = result.completion.exit_code()?;
     let stderr = if request.json {
         String::new()
@@ -621,6 +626,43 @@ where
     })
 }
 
+fn record_runtime_scope(
+    result: &mut backends::ProfileResult,
+    request: &ProfileRequest,
+    before: Option<&beam::detect::AttachIdentity>,
+) -> backends::BackendResult<()> {
+    let note = if let Some(before) = before {
+        let after = request
+            .pid
+            .or(request.threads_of_pid)
+            .and_then(beam::detect::AttachIdentity::observe);
+        before.evidence(after.as_ref())
+    } else if beam::detect::classify_launch_hint(&request.command).is_some() {
+        let scope = match request.kind {
+            cli::ProfileKind::Memory => {
+                "Native heap measurements exclude VM allocator and GC breakdowns."
+            }
+            cli::ProfileKind::Cpu => "Native CPU weights do not measure BEAM reductions.",
+            cli::ProfileKind::Offcpu | cli::ProfileKind::Async => {
+                "OS thread waits do not establish logical process queue delay."
+            }
+            cli::ProfileKind::Latency => {
+                "Syscall latency does not establish request or mailbox latency."
+            }
+        };
+        format!(
+            "BEAM launcher detected. {scope} Use a consenting local exporter for logical process evidence."
+        )
+    } else {
+        return Ok(());
+    };
+    result.manifest.diagnostics.push(note.clone());
+    let mut capture = capture::CaptureRecord::read_from_path(&result.layout.capture_json())?;
+    capture.diagnostics.push(note);
+    capture.publish_manifest_and_capture(&result.layout, &mut result.manifest)?;
+    Ok(())
+}
+
 fn completion_summary(
     request: &ProfileRequest,
     result: &backends::ProfileResult,
@@ -635,7 +677,7 @@ fn completion_summary(
     .into_iter()
     .find(|(_, path)| path.is_file())
     .map(|(id, _)| id.to_owned());
-    output::CompletionSummary {
+    let mut summary = output::CompletionSummary {
         kind: backends::capabilities::profile_kind_name(request.kind).to_owned(),
         backend: backend_label(result.manifest.actual_backend).to_owned(),
         artifact_dir: layout.root().to_path_buf(),
@@ -647,7 +689,17 @@ fn completion_summary(
         flamegraph_available: layout.stacks_folded().is_file() || layout.flamegraph_svg().is_file(),
         lane,
     }
-    .render()
+    .render();
+    for note in result
+        .manifest
+        .diagnostics
+        .iter()
+        .filter(|line| line.starts_with("BEAM "))
+    {
+        summary.push_str(note);
+        summary.push('\n');
+    }
+    summary
 }
 
 const fn backend_label(backend: manifest::BackendName) -> &'static str {
@@ -1628,7 +1680,40 @@ fn run_parse_command(command: ParseCommand) -> backends::BackendResult<CliOutput
         ParseCommand::Perf { command } => run_parse_perf_command(command),
         ParseCommand::Flamegraph { command } => run_parse_flamegraph_command(command),
         ParseCommand::Hstl { command } => run_parse_hstl_command(command),
+        ParseCommand::Beam { command } => run_parse_beam_command(command),
     }
+}
+
+fn run_parse_beam_command(command: ParseBeamCommand) -> backends::BackendResult<CliOutput> {
+    use crate::beam::diagnostics::{parse_lcnt_reader, parse_tprof_reader};
+
+    let (json, rendered) = match command {
+        ParseBeamCommand::Tprof(args) => {
+            let input = std::fs::File::open(&args.input)?;
+            let prefixes = args
+                .app_prefixes
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let report = parse_tprof_reader(input, args.mode, &prefixes)?;
+            (args.json, serde_json::to_value(report)?)
+        }
+        ParseBeamCommand::Lcnt(args) => {
+            let input = std::fs::File::open(&args.input)?;
+            let report = parse_lcnt_reader(input)?;
+            (args.json, serde_json::to_value(report)?)
+        }
+    };
+    let stdout = if json {
+        format!("{}\n", serde_json::to_string_pretty(&rendered)?)
+    } else {
+        format!("{rendered}\n")
+    };
+    Ok(CliOutput {
+        stdout,
+        stderr: String::new(),
+        exit_code: 0,
+    })
 }
 
 fn run_parse_hstl_command(command: ParseHstlCommand) -> backends::BackendResult<CliOutput> {

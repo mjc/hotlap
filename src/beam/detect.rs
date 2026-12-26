@@ -48,6 +48,67 @@ pub struct ProcessSnapshot {
     pub argv: Vec<String>,
 }
 
+/// A live attach identity is scoped to a single PID. Never read unrelated argv.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AttachIdentity {
+    pid: u32,
+    start: String,
+    image: String,
+}
+
+impl AttachIdentity {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn observe(pid: u32) -> Option<Self> {
+        let process = crate::platform::read_process_identity(pid)?;
+        let image = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let image = image.to_str()?.to_owned();
+        (is_beam_image(&image) && process.matches_live()).then(|| Self {
+            pid,
+            start: format!("boot ticks {}", process.start_ticks),
+            image,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn observe(pid: u32) -> Option<Self> {
+        let output = std::process::Command::new("/bin/ps")
+            .env("LC_ALL", "C")
+            .args(["-ww", "-p", &pid.to_string(), "-o", "lstart=,comm="])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let row = std::str::from_utf8(&output.stdout).ok()?.trim();
+        let (start, image) = row.split_at_checked(24)?;
+        let image = image.trim();
+        is_beam_image(image).then(|| Self {
+            pid,
+            start: start.to_owned(),
+            image: image.to_owned(),
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn observe(_: u32) -> Option<Self> {
+        None
+    }
+
+    pub(crate) fn evidence(&self, after: Option<&Self>) -> String {
+        if after == Some(self) {
+            format!(
+                "BEAM image observed at both attach boundaries for PID {} (start {}). Native samples cover OS threads.",
+                self.pid, self.start
+            )
+        } else {
+            format!(
+                "BEAM PID {} exited, changed identity or became inaccessible during attach. VM attribution unavailable.",
+                self.pid
+            )
+        }
+    }
+}
+
 /// Verified BEAM VM identity retained across `exec` and launcher trees.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BeamVmIdentity {
@@ -158,10 +219,7 @@ pub fn is_beam_image(executable: &str) -> bool {
     matches!(
         name,
         "beam" | "beam.smp" | "beam.debug.smp" | "beam.asan.smp"
-    ) || (name.starts_with("beam.")
-        && Path::new(name)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("smp")))
+    )
 }
 
 /// Detects confirmed BEAM VMs from process snapshots without modifying workloads or probing
@@ -571,5 +629,32 @@ mod persistence_tests {
         ] {
             assert!(!redact_diagnostic(diagnostic).contains("canary"));
         }
+    }
+}
+
+#[cfg(test)]
+mod attach_scope {
+    use super::*;
+
+    #[test]
+    fn a_changed_start_or_disappeared_vm_loses_attribution() {
+        let identity = |start: &str| AttachIdentity {
+            pid: 123,
+            start: start.to_owned(),
+            image: "/opt/erts/bin/beam.smp".into(),
+        };
+        let before = identity("111");
+        assert!(
+            before
+                .evidence(Some(&before))
+                .contains("both attach boundaries")
+        );
+        assert!(
+            before
+                .evidence(Some(&identity("222")))
+                .contains("unavailable")
+        );
+        assert!(before.evidence(None).contains("unavailable"));
+        assert!(!is_beam_image("/tmp/beam.unrelated.smp"));
     }
 }

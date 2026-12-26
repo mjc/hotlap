@@ -22,6 +22,7 @@ pub(crate) struct PerfSampleMetadata {
 
 #[derive(Default)]
 pub(crate) struct PerfMetadata {
+    pub beam_pids: std::collections::BTreeSet<u32>,
     pub comms_by_tid: BTreeMap<u32, String>,
     pub lost_records: u64,
     pub lost_samples: u64,
@@ -88,8 +89,19 @@ fn visit_sample(
 }
 
 impl PerfMetadata {
+    fn observe_image(&mut self, pid: u32, path: &str) {
+        if pid > 0 && pid != u32::MAX && crate::beam::detect::is_beam_image(path) {
+            self.beam_pids.insert(pid);
+        }
+    }
+
     fn record(&mut self, record: ParsedRecord, misc: u16) {
         match record {
+            ParsedRecord::Mmap(row) => self.observe_image(row.pid, &row.path),
+            ParsedRecord::Mmap2(row) => self.observe_image(row.pid, &row.path),
+            ParsedRecord::Mmap2BuildId { record, .. } => {
+                self.observe_image(record.pid, &record.path);
+            }
             ParsedRecord::Comm(record) => {
                 self.comms_by_tid
                     .insert(record.tid, record.comm.to_string());

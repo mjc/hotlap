@@ -91,6 +91,39 @@ pub enum ParseCommand {
         #[command(subcommand)]
         command: ParseHstlCommand,
     },
+    /// Import sanitized, normalized OTP laboratory diagnostic exports.
+    Beam {
+        #[command(subcommand)]
+        command: ParseBeamCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ParseBeamCommand {
+    /// Import normalized `tprof` MFA/count/value rows.
+    Tprof(ParseBeamTprofArgs),
+    /// Import normalized isolated `lcnt` lock/tries/collisions/wait-us rows.
+    Lcnt(ParseBeamLcntArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ParseBeamTprofArgs {
+    /// tprof mode determines the measurement unit (call-time, call-count, call-memory).
+    #[arg(long, value_enum)]
+    pub mode: crate::beam::diagnostics::TprofMode,
+    /// Optional application module prefixes to classify as application code.
+    #[arg(long = "app-prefix")]
+    pub app_prefixes: Vec<String>,
+    #[arg(long)]
+    pub json: bool,
+    pub input: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ParseBeamLcntArgs {
+    #[arg(long)]
+    pub json: bool,
+    pub input: PathBuf,
 }
 
 #[derive(Debug, Subcommand)]
@@ -332,6 +365,10 @@ impl CliCommand {
                     ParseCommand::Hstl {
                         command: ParseHstlCommand::Summary(args),
                     } => args.json,
+                    ParseCommand::Beam { command } => match command {
+                        ParseBeamCommand::Tprof(args) => args.json,
+                        ParseBeamCommand::Lcnt(args) => args.json,
+                    },
                     ParseCommand::Flamegraph { command } => match command {
                         ParseFlamegraphCommand::Top(args) => args.json,
                         ParseFlamegraphCommand::Search(args) => args.json,

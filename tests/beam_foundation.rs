@@ -207,6 +207,13 @@ fn capture_record_round_trips_mixed_beam_and_rejects_bad_sums() {
         Err(SumRejection::IncompatibleRuntime { .. })
     ));
 
+    let mut incomplete = decoded;
+    incomplete.series.last_mut().unwrap().beam = None;
+    assert!(matches!(
+        incomplete.try_sum_series(&["vm_reductions", "vm_reductions_reused"]),
+        Err(SumRejection::IncompatibleRuntime { .. })
+    ));
+
     // Legacy JSON without `beam` field deserializes cleanly with beam=None.
     let stripped = json.replace("\"beam\":", "\"ignored_beam\":");
     assert!(serde_json::from_str::<serde_json::Value>(&stripped).is_ok());
@@ -318,4 +325,59 @@ fn detect_and_symbols_cover_core_beam_acceptance() {
     assert!(!escape_folded_frame("a;b\nc").contains(';'));
     assert!(!escape_html("<&>").contains('<'));
     assert!(!escape_terminal("\x1b[0m").contains('\x1b'));
+}
+
+#[test]
+fn beam_replay_requires_valid_sibling_evidence_and_preserves_native_lanes() {
+    let samples = beam_series(
+        "beam_samples",
+        MeasurementQuantity::SampleCount,
+        MeasurementUnit::Samples,
+        ("beam", "hotlap_beam"),
+        (1000, 2000),
+        3,
+        Some(beam_meta(BeamMetricKind::Counter, "inc-1", 100)),
+    );
+    let record = CaptureRecord {
+        schema_version: CAPTURE_SCHEMA_VERSION,
+        capture_id: "cap-beam-mixed".to_owned(),
+        name: Some("mixed-beam".to_owned()),
+        command: vec!["erl".to_owned()],
+        cwd: None,
+        platform: "linux".to_owned(),
+        started_at_unix_ms: 1_700_000_000_000,
+        ended_at_unix_ms: Some(1_700_000_001_000),
+        exit_status: Some(0),
+        record_target: "beam_sidecar".to_owned(),
+        series: vec![samples],
+        diagnostics: Vec::new(),
+        legacy_manifest: None,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let beam = root.join("beam");
+    std::fs::create_dir(&beam).unwrap();
+    std::fs::write(root.join("stacks.folded"), "native 2\n").unwrap();
+    std::fs::write(beam.join("stacks.folded"), "wrong 9\n").unwrap();
+    std::fs::write(beam.join("stacks.beam.samples.folded"), "app;worker 3\n").unwrap();
+    let json = record.to_json_pretty().unwrap();
+    std::fs::write(root.join("capture.json"), &json).unwrap();
+    let analyze = |path: &std::path::Path, lane| hotlap::analysis::analyze_input(path, Some(lane));
+    assert!(analyze(root, "beam_samples").is_err());
+    std::fs::write(beam.join("capture.json"), &json).unwrap();
+    for path in [root, beam.as_path()] {
+        let report = analyze(path, "beam_samples").unwrap();
+        assert_eq!(report.source.unit, "samples");
+        assert_eq!(report.total_samples, 3);
+    }
+    assert_eq!(analyze(root, "os_threads").unwrap().total_samples, 2);
+    let mut bad = record;
+    bad.series[0].unit = MeasurementUnit::Nanoseconds;
+    std::fs::write(beam.join("capture.json"), bad.to_json_pretty().unwrap()).unwrap();
+    assert!(analyze(root, "beam_samples").is_err());
+    bad.series[0].unit = MeasurementUnit::Samples;
+    bad.series[0].beam = None;
+    std::fs::write(beam.join("capture.json"), bad.to_json_pretty().unwrap()).unwrap();
+    assert!(analyze(root, "beam_samples").is_err());
 }

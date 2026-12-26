@@ -90,4 +90,10 @@ defmodule BeamControlTest do
     after_pids = Process.list() |> MapSet.new()
     assert MapSet.difference(after_pids, before) == MapSet.new()
   end
+
+  test "worker accepts an explicit call deadline for receive phases" do
+    report = BeamControl.Worker.run_phase(:receive, %{receive_ms: 100}, 1_000)
+    assert report.work_count == 100
+    assert report.extra.elapsed_ms >= 90
+  end
 end

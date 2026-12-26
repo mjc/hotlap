@@ -1080,10 +1080,9 @@ impl CaptureRecord {
             selected.push(series);
         }
 
-        let first = selected[0];
         for (idx, right) in selected.iter().enumerate().skip(1) {
-            check_pair_compatible(first, right)?;
             for left in &selected[..idx] {
+                check_pair_compatible(left, right)?;
                 match left.quantity {
                     MeasurementQuantity::RetainedBytes
                     | MeasurementQuantity::MailboxDepth
@@ -1120,6 +1119,7 @@ impl CaptureRecord {
             }
         }
 
+        let first = selected[0];
         let mut total = 0_u64;
         let mut has_partial_coverage = false;
         let mut dropped_records: Option<u64> = Some(0);
@@ -1464,6 +1464,26 @@ fn validate_observation_execution_unit(
                     (None, _) => false,
                 }
         }
+        (
+            ExecutionUnit::BeamProcess {
+                pid: a, node: an, ..
+            },
+            ExecutionUnit::BeamProcess {
+                pid: b, node: bn, ..
+            },
+        ) => a != b || an != bn,
+        (
+            ExecutionUnit::BeamScheduler {
+                scheduler_class: ac,
+                scheduler_id: ai,
+                node: an,
+            },
+            ExecutionUnit::BeamScheduler {
+                scheduler_class: bc,
+                scheduler_id: bi,
+                node: bn,
+            },
+        ) => ac != bc || ai != bi || an != bn,
         // Specific enclosing unit cannot be widened or stripped to Unknown/ProcessWide/ID-less.
         _ => true,
     };
@@ -1622,6 +1642,14 @@ fn check_pair_compatible(
         return Err(SumRejection::IncompatibleClock {
             first_id: left.id.clone(),
             second_id: right.id.clone(),
+        });
+    }
+    if left.beam.is_some() != right.beam.is_some() {
+        return Err(SumRejection::IncompatibleRuntime {
+            first_id: left.id.clone(),
+            second_id: right.id.clone(),
+            first: left.beam.as_ref().map(|meta| meta.runtime_source.clone()),
+            second: right.beam.as_ref().map(|meta| meta.runtime_source.clone()),
         });
     }
     if let (Some(b1), Some(b2)) = (&left.beam, &right.beam)
@@ -2284,6 +2312,7 @@ fn profile_kind_scope(kind: ProfileKind) -> &'static str {
 /// Real per-capture metadata gathered while summarizing an xctrace export.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct XctraceCaptureStats {
+    pub beam_image: bool,
     pub pid: u32,
     pub observed_records: Option<u64>,
     pub total_value: Option<u64>,
@@ -3179,6 +3208,7 @@ mod backend_emission_tests {
             call_graph: PerfCallGraph::Dwarf,
         });
         let profile = PerfProfileSummary {
+            beam_pids: Vec::new(),
             total_samples: 10,
             weighted_samples: 1000,
             lost_records: 1,
@@ -3619,6 +3649,7 @@ mod backend_emission_tests {
         // Failed/interrupted linux_perf leaves dropped_records unknown (None).
         let perf_manifest = base_manifest(BackendName::LinuxPerf, ProfileKind::Cpu);
         let empty_perf = PerfProfileSummary {
+            beam_pids: Vec::new(),
             total_samples: 0,
             weighted_samples: 0,
             lost_records: 0,

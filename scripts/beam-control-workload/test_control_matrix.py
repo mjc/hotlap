@@ -1,0 +1,44 @@
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).with_name("control_matrix.py")
+spec = importlib.util.spec_from_file_location("control_matrix", SCRIPT)
+cm = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cm)
+
+class MatrixTests(unittest.TestCase):
+    def test_checksum_requires_exact_integer_and_all_phases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stdout.log"
+            rows = [{"type": "phase", "phase": phase} for phase in cm.PHASES]
+            rows.append({"type": "run_end", "total_checksum": cm.EXPECTED_CHECKSUM})
+            path.write_text("\n".join(json.dumps(r) for r in rows))
+            self.assertEqual(cm.checksum_from(path), (cm.EXPECTED_CHECKSUM, cm.EXPECTED_PHASES))
+            rows[2] = rows[1]
+            path.write_text("\n".join(json.dumps(r) for r in rows))
+            self.assertIsNone(cm.checksum_from(path)[0])
+            path.write_text(json.dumps({"type": "run_end", "total_checksum": str(cm.EXPECTED_CHECKSUM)}))
+            self.assertEqual(cm.checksum_from(path)[0], None)
+
+    def test_interrupt_terminates_process_group_and_records_cancel(self):
+        class Child:
+            pid = 123
+            def wait(self, timeout=None):
+                if timeout is None:
+                    raise KeyboardInterrupt
+                return -15
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "run.log"
+            with patch.object(cm.subprocess, "Popen", return_value=Child()), patch.object(cm.os, "killpg") as kill:
+                with log.open("w") as stream:
+                    result = cm.run_one("mock", ["mock"], Path(tmp), stream)
+            self.assertTrue(result["cancelled"])
+            self.assertEqual(result["workload_status"], 130)
+            kill.assert_called_once()
+
+if __name__ == "__main__":
+    unittest.main()

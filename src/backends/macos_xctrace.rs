@@ -252,6 +252,10 @@ fn write_xctrace_manifest_and_capture(
     capture_stats: &crate::capture::XctraceCaptureStats,
     completion: super::ProfileCompletion,
 ) -> BackendResult<()> {
+    if capture_stats.beam_image {
+        let target_pid = capture_stats.pid;
+        manifest.diagnostics.push(format!("BEAM emulator image observed in xctrace samples for PID {target_pid}. Anonymous JIT frames retain their native weights."));
+    }
     crate::capture::CaptureRecord::from_xctrace(manifest, capture_stats, completion)
         .publish_manifest_and_capture(layout, manifest)?;
     Ok(())
@@ -531,6 +535,7 @@ fn summarize_cpu(
     )?;
     let stats = crate::capture::XctraceCaptureStats {
         pid,
+        beam_image: cpu.locations.iter().any(|loc| loc.beam_image),
         observed_records: Some(u64::try_from(cpu.locations.len()).unwrap_or(u64::MAX)),
         total_value: summary_json
             .get("total_count")

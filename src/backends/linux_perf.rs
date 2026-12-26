@@ -208,6 +208,14 @@ where
             tool_versions,
             recorder_failed,
         )?;
+        if !profile_summary.beam_pids.is_empty() {
+            manifest.diagnostics.push(format!(
+                "BEAM image mapped in perf for PIDs {:?}. Native CPU sample weights retained.",
+                profile_summary.beam_pids
+            ));
+            let gate = crate::beam::jit::evaluate_jpperf_gate(&request.command, &[]);
+            manifest.diagnostics.extend(gate.warnings);
+        }
         let completion = super::ProfileCompletion::from_recorder(
             output.status_code,
             self.runner.cancellation_signal(),

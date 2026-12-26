@@ -3,6 +3,7 @@
 
 use std::io::{BufReader, Read};
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::beam::capture::{SidecarReadError, read_bounded_line};
@@ -11,7 +12,7 @@ use crate::beam::symbols::{ParsedBeamSymbol, parse_beam_symbol};
 pub const MAX_DIAG_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_DIAG_RECORDS: usize = 200_000;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum TprofMode {
     CallTime,

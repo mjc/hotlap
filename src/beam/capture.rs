@@ -389,7 +389,8 @@ pub struct BeamSidecarRecord {
     pub schema_version: u32,
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub monotonic_ns: Option<u64>,
+    /// OTP monotonic time may be negative. Keep the VM clock's signed value intact.
+    pub monotonic_ns: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -649,7 +650,7 @@ fn parse_sidecar_value(val: Value, line_no: usize) -> Result<BeamSidecarRecord, 
             field: "kind",
         })?
         .to_owned();
-    let monotonic_ns = map.get("monotonic_ns").and_then(Value::as_u64);
+    let monotonic_ns = map.get("monotonic_ns").and_then(Value::as_i64);
     let value = map.get("value").and_then(Value::as_u64);
     let unit = map
         .get("unit")
@@ -858,6 +859,13 @@ mod tests {
             read_sidecar_reader(jsonl.as_bytes(), tiny_recs),
             Err(SidecarReadError::TooManyRecords { limit: 1 })
         ));
+    }
+
+    #[test]
+    fn sidecar_reader_preserves_negative_otp_monotonic_time() {
+        let jsonl = r#"{"schema_version":1,"kind":"process_sample","monotonic_ns":-987654321,"pid":"<0.10.0>"}"#;
+        let parsed = read_sidecar_reader(jsonl.as_bytes(), SidecarLimits::default()).unwrap();
+        assert_eq!(parsed.records[0].monotonic_ns, Some(-987_654_321));
     }
 
     #[test]

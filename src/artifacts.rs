@@ -38,6 +38,16 @@ impl ArtifactLayout {
     /// cannot be removed. Unrelated files in the directory are preserved.
     pub fn prepare(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.root)?;
+        // Only the join marker belongs to the parent run. Never traverse a
+        // user-supplied symlink or recursively delete an existing subdirectory.
+        let beam = self.root.join("beam");
+        if beam.is_dir() && !beam.is_symlink() {
+            match std::fs::remove_file(beam.join("join-status.txt")) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
         for entry in std::fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -53,6 +63,8 @@ impl ArtifactLayout {
                         | STDERR_LOG
                         | COMMAND_TXT
                         | STACKS_FOLDED
+                        | "stacks.beam.samples.folded"
+                        | "stacks.beam.reductions.folded"
                         | STACKS_STITCHED_FOLDED
                         | STACKS_TASKS_BUSY_FOLDED
                         | STACKS_TASKS_SCHEDULED_FOLDED

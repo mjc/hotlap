@@ -108,17 +108,7 @@ where
             return Err(error.into());
         }
 
-        let summary_text = String::from_utf8_lossy(&print_output.stdout);
-        let summary = parse_heaptrack_summary(&summary_text);
-        let heap_summary = summarize_heaptrack(&summary_text);
-        std::fs::write(
-            layout.summary_txt(),
-            render_heaptrack_summary_text(&summary),
-        )?;
-        std::fs::write(
-            layout.summary_json(),
-            format!("{}\n", serde_json::to_string_pretty(&heap_summary)?),
-        )?;
+        let heap_summary = write_heaptrack_summary(&layout, &print_output.stdout)?;
         write_tool_errors(&layout, output.status_code, &output.stderr, recorder_failed)?;
 
         let mut manifest = RunManifest {
@@ -143,7 +133,11 @@ where
                 artifacts.push(raw_output);
                 artifacts
             },
-            diagnostics: heaptrack_diagnostics(output.status_code, recorder_failed),
+            diagnostics: heaptrack_diagnostics(
+                output.status_code,
+                recorder_failed,
+                crate::beam::detect::classify_launch_hint(&request.command).is_some(),
+            ),
         };
         let completion = super::ProfileCompletion::from_recorder(
             output.status_code,
@@ -162,6 +156,24 @@ where
 
 fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {
     validate_request_controls(request, HEAPTRACK_CAPABILITIES)
+}
+
+fn write_heaptrack_summary(
+    layout: &ArtifactLayout,
+    output: &[u8],
+) -> BackendResult<crate::summary::heap::HeapProfileSummary> {
+    let summary_text = crate::beam::detect::redact_diagnostic(&String::from_utf8_lossy(output));
+    let summary = parse_heaptrack_summary(&summary_text);
+    let heap_summary = summarize_heaptrack(&summary_text);
+    std::fs::write(
+        layout.summary_txt(),
+        render_heaptrack_summary_text(&summary),
+    )?;
+    std::fs::write(
+        layout.summary_json(),
+        format!("{}\n", serde_json::to_string_pretty(&heap_summary)?),
+    )?;
+    Ok(heap_summary)
 }
 
 fn write_tool_errors(
@@ -185,12 +197,21 @@ fn write_tool_errors(
     }
 }
 
-fn heaptrack_diagnostics(status_code: Option<i32>, recorder_failed: bool) -> Vec<String> {
+fn heaptrack_diagnostics(
+    status_code: Option<i32>,
+    recorder_failed: bool,
+    beam_launcher: bool,
+) -> Vec<String> {
     let mut diagnostics = vec!["heaptrack executed".to_string()];
     if recorder_failed {
         diagnostics.push(format!(
             "heaptrack exited with {status_code:?}; raw heaptrack artifacts were preserved"
         ));
+        if status_code == Some(141) && beam_launcher {
+            diagnostics.push(
+                "heaptrack exited with 141 (SIGPIPE) while profiling a BEAM launcher; the allocation recording is incomplete and must not be treated as a completed workload profile. Launch the verified OTP emulator directly with the fixture's explicit heaptrack-beam.sh wrapper, supplying BINDIR, ROOTDIR, and PROGNAME from OTP's emulator arguments.".to_string(),
+            );
+        }
     }
     diagnostics
 }
@@ -251,4 +272,22 @@ fn unix_ms_now() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::heaptrack_diagnostics;
+
+    #[test]
+    fn sigpipe_on_beam_launcher_marks_profile_incomplete_and_names_explicit_route() {
+        let diagnostics = heaptrack_diagnostics(Some(141), true, true).join("\n");
+        assert!(diagnostics.contains("SIGPIPE"));
+        assert!(diagnostics.contains("recording is incomplete"));
+        assert!(diagnostics.contains("heaptrack-beam.sh"));
+        assert!(
+            !heaptrack_diagnostics(Some(141), true, false)
+                .join("\n")
+                .contains("recording is incomplete")
+        );
+    }
 }

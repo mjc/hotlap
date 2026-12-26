@@ -132,6 +132,7 @@ pub struct BeamPerfMapEntry {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BeamPerfMapIndex {
     entries: Vec<BeamPerfMapEntry>,
+    prefix_max_end: Vec<u64>,
     pub skipped_lines: usize,
     pub truncated_tail_dropped: bool,
 }
@@ -143,7 +144,15 @@ impl BeamPerfMapIndex {
         let idx = self.entries.partition_point(|e| e.start_addr <= addr);
         let entry = self.entries.get(idx.checked_sub(1)?)?;
         let offset = addr.checked_sub(entry.start_addr)?;
-        (offset < entry.size).then_some((entry, offset))
+        if offset >= entry.size {
+            return None;
+        }
+        // perf maps have no timestamps or generation IDs. If ranges overlap,
+        // choosing the last sorted row would fabricate an identity.
+        if idx > 1 && self.prefix_max_end[idx - 2] > addr {
+            return None;
+        }
+        Some((entry, offset))
     }
 
     #[must_use]
@@ -154,6 +163,39 @@ impl BeamPerfMapIndex {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod map_ambiguity_tests {
+    use super::{SourceEpochError, read_beam_perf_map_reader, verify_code_epoch};
+    use crate::beam::capture::BeamCodeEpoch;
+
+    #[test]
+    fn overlapping_map_ranges_are_not_resolved() {
+        let map =
+            read_beam_perf_map_reader(b"1000 100 first/1\n1080 100 second/1\n".as_slice(), &[], 8)
+                .expect("valid map");
+        assert!(map.resolve(0x1090).is_none());
+        assert_eq!(
+            map.resolve(0x1010)
+                .map(|(entry, _)| entry.symbol.display.as_str()),
+            Some("first/1")
+        );
+    }
+
+    #[test]
+    fn absent_digests_never_verify_source_epoch() {
+        let expected = BeamCodeEpoch {
+            module: "demo".into(),
+            version: None,
+            md5_hex: None,
+        };
+        let actual = expected.clone();
+        assert!(matches!(
+            verify_code_epoch(&expected, &actual),
+            Err(SourceEpochError::MissingDigest { .. })
+        ));
     }
 }
 
@@ -220,8 +262,15 @@ pub fn read_beam_perf_map_reader<R: Read>(
         }
     }
     entries.sort_by_key(|e| (e.start_addr, e.size));
+    let mut prefix_max_end = Vec::with_capacity(entries.len());
+    let mut max_end = 0_u64;
+    for entry in &entries {
+        max_end = max_end.max(entry.start_addr.saturating_add(entry.size));
+        prefix_max_end.push(max_end);
+    }
     Ok(BeamPerfMapIndex {
         entries,
+        prefix_max_end,
         skipped_lines,
         truncated_tail_dropped,
     })
@@ -298,6 +347,10 @@ pub enum SourceEpochError {
         expected: Option<String>,
         found: Option<String>,
     },
+    MissingDigest {
+        expected: Option<String>,
+        found: Option<String>,
+    },
 }
 
 impl fmt::Display for SourceEpochError {
@@ -319,6 +372,12 @@ impl fmt::Display for SourceEpochError {
                 write!(
                     f,
                     "code MD5 digest mismatch: expected {expected:?}, found {found:?}"
+                )
+            }
+            Self::MissingDigest { expected, found } => {
+                write!(
+                    f,
+                    "source epoch cannot be verified without both code MD5 digests: expected {expected:?}, found {found:?}"
                 )
             }
         }
@@ -345,6 +404,12 @@ pub fn verify_code_epoch(
         return Err(SourceEpochError::VersionMismatch {
             expected: expected.version.clone(),
             found: actual.version.clone(),
+        });
+    }
+    if expected.md5_hex.is_none() || actual.md5_hex.is_none() {
+        return Err(SourceEpochError::MissingDigest {
+            expected: expected.md5_hex.clone(),
+            found: actual.md5_hex.clone(),
         });
     }
     if expected.md5_hex != actual.md5_hex {
