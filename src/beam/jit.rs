@@ -51,7 +51,7 @@ pub fn evaluate_jpperf_gate(argv: &[String], env_flags: &[(&str, &str)]) -> JpPe
         while let Some(tok) = iter.next() {
             match tok {
                 "+JPperf" => match iter.next() {
-                    Some("true" | "dump" | "map" | "all") => enabled = true,
+                    Some("true" | "dump" | "map") => enabled = true,
                     Some("false") => disabled = true,
                     Some("fp" | "no_fp") => {}
                     _ => unknown = true,
@@ -64,7 +64,7 @@ pub fn evaluate_jpperf_gate(argv: &[String], env_flags: &[(&str, &str)]) -> JpPe
                 _ => {
                     if let Some(rest) = tok.strip_prefix("+JPperf=") {
                         match rest {
-                            "true" | "dump" | "map" | "all" => enabled = true,
+                            "true" | "dump" | "map" => enabled = true,
                             "false" => disabled = true,
                             "fp" | "no_fp" => {}
                             _ => unknown = true,
@@ -495,4 +495,21 @@ pub fn verify_code_epoch(
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod jpperf_gate_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsupported_jpperf_all_flag_as_unknown() {
+        let report_space =
+            evaluate_jpperf_gate(&["erl".into(), "+JPperf".into(), "all".into()], &[]);
+        assert_eq!(report_space.mode, JpPerfMode::Unknown);
+        assert!(!report_space.single_mapped_wx);
+
+        let report_eq = evaluate_jpperf_gate(&["erl".into(), "+JPperf=all".into()], &[]);
+        assert_eq!(report_eq.mode, JpPerfMode::Unknown);
+        assert!(!report_eq.single_mapped_wx);
+    }
 }

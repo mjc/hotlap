@@ -25,6 +25,8 @@ const PHASES: &[&str] = &[
 ];
 const DEFAULT_TIMEOUT_SECS: f64 = 120.0;
 const GRACE_DURATION: Duration = Duration::from_secs(5);
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const VERSION_PROBE_GRACE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Eq, PartialEq)]
 struct CliArgs {
@@ -360,20 +362,44 @@ fn prepare_private_dir(output: &Path) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-fn probe_version(program: &str, args: &[&str], cwd: &Path) -> String {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    match cmd.output() {
-        Ok(out) => {
-            let mut combined = out.stdout;
-            combined.extend_from_slice(&out.stderr);
-            String::from_utf8_lossy(&combined).trim().to_owned()
-        }
-        Err(err) => format!("unavailable: {err}"),
+fn probe_version(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    out_dir: &Path,
+    label: &str,
+    timeout: Duration,
+    cancel_flag: &AtomicBool,
+) -> String {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return "unavailable: cancelled".to_owned();
     }
+    let log_path = out_dir.join(format!(".version-probe-{label}.log"));
+    let _ = fs::remove_file(&log_path);
+    let mut cmd_args = Vec::with_capacity(args.len() + 1);
+    cmd_args.push(program.to_owned());
+    cmd_args.extend(args.iter().map(|s| (*s).to_owned()));
+    let outcome = run_one(
+        label,
+        &cmd_args,
+        cwd,
+        &log_path,
+        timeout,
+        cancel_flag,
+        VERSION_PROBE_GRACE,
+    );
+    let output = fs::read_to_string(&log_path).unwrap_or_default();
+    let _ = fs::remove_file(&log_path);
+    if outcome.cancelled {
+        return "unavailable: cancelled".to_owned();
+    }
+    if outcome.timed_out {
+        return "unavailable: timed out".to_owned();
+    }
+    if let Some(err) = outcome.spawn_error {
+        return format!("unavailable: {err}");
+    }
+    output.trim().to_owned()
 }
 
 fn resolve_hotlap_bin() -> String {
@@ -612,6 +638,47 @@ fn compile_sidecar_exporter(
     }
 }
 
+fn collect_versions(
+    workload_dir: &Path,
+    out: &Path,
+    hotlap: &str,
+    cancel_flag: &AtomicBool,
+) -> Value {
+    json!({
+        "erl": probe_version(
+            "erl",
+            &[
+                "-noshell",
+                "-eval",
+                "io:format(\"OTP ~s ERTS ~s~n\", [erlang:system_info(otp_release), erlang:system_info(version)]), halt().",
+            ],
+            workload_dir,
+            out,
+            "erl",
+            VERSION_PROBE_TIMEOUT,
+            cancel_flag,
+        ),
+        "elixir": probe_version(
+            "elixir",
+            &["--version"],
+            workload_dir,
+            out,
+            "elixir",
+            VERSION_PROBE_TIMEOUT,
+            cancel_flag,
+        ),
+        "hotlap": probe_version(
+            hotlap,
+            &["--version"],
+            workload_dir,
+            out,
+            "hotlap",
+            VERSION_PROBE_TIMEOUT,
+            cancel_flag,
+        ),
+    })
+}
+
 fn execute_matrix(
     workload_dir: &Path,
     out: &Path,
@@ -680,19 +747,10 @@ fn execute_matrix(
         }
     }
 
-    let versions = json!({
-        "erl": probe_version(
-            "erl",
-            &[
-                "-noshell",
-                "-eval",
-                "io:format(\"OTP ~s ERTS ~s~n\", [erlang:system_info(otp_release), erlang:system_info(version)]), halt().",
-            ],
-            workload_dir,
-        ),
-        "elixir": probe_version("elixir", &["--version"], workload_dir),
-        "hotlap": probe_version(hotlap, &["--version"], workload_dir),
-    });
+    let versions = collect_versions(workload_dir, out, hotlap, cancel_flag);
+    if cancel_flag.load(Ordering::Relaxed) {
+        cancelled = true;
+    }
     let observations = json!({
         "platform": std::env::consts::OS,
         "machine": std::env::consts::ARCH,
@@ -919,5 +977,34 @@ mod tests {
         );
         assert!(outcome.timed_out);
         assert_eq!(outcome.workload_status, Some(124));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_version_times_out_and_respects_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let timed_out = probe_version(
+            "/bin/sh",
+            &["-c", "sleep 10"],
+            dir.path(),
+            dir.path(),
+            "hung",
+            Duration::from_millis(120),
+            &cancel,
+        );
+        assert_eq!(timed_out, "unavailable: timed out");
+
+        cancel.store(true, Ordering::Relaxed);
+        let cancelled = probe_version(
+            "/bin/sh",
+            &["-c", "echo ok"],
+            dir.path(),
+            dir.path(),
+            "cancelled",
+            Duration::from_secs(5),
+            &cancel,
+        );
+        assert_eq!(cancelled, "unavailable: cancelled");
     }
 }
