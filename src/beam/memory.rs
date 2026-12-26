@@ -19,44 +19,62 @@ pub(crate) struct HeapCookieRedaction {
 
 impl HeapCookieRedaction {
     pub(crate) fn new(argv: &[String]) -> Self {
-        use super::detect::{redact_argv, redact_lines};
-        let redacted = redact_argv(argv);
-        let mut argv_values: Vec<_> = argv
-            .iter()
-            .zip(&redacted)
-            .filter_map(|(original, safe)| cookie_value(original, safe).map(str::to_owned))
-            .collect();
-        for key in ["ERL_COOKIE", "RELEASE_COOKIE"] {
-            if let Ok(value) = std::env::var(key)
-                && !value.is_empty()
-            {
-                argv_values.push(value);
-            }
-        }
-        let mut nested_cookie = false;
-        for value in [
+        let env_pairs: Vec<(&str, String)> = [
+            "ERL_COOKIE",
+            "RELEASE_COOKIE",
             "ERL_AFLAGS",
             "ERL_FLAGS",
             "ERL_ZFLAGS",
             "ELIXIR_ERL_OPTIONS",
         ]
         .into_iter()
-        .filter_map(std::env::var_os)
-        {
-            for line in value.to_string_lossy().lines() {
-                let safe = redact_lines(line);
-                if safe != line {
-                    nested_cookie = true;
-                    argv_values.extend(cookie_value(line, &safe).map(str::to_owned));
+        .filter_map(|key| std::env::var(key).ok().map(|value| (key, value)))
+        .collect();
+        let env_refs: Vec<(&str, &str)> = env_pairs
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect();
+        Self::from_argv_and_env(argv, &env_refs)
+    }
+
+    pub(crate) fn from_argv_and_env(argv: &[String], env_vars: &[(&str, &str)]) -> Self {
+        use super::detect::{redact_argv, redact_lines};
+        let redacted = redact_argv(argv);
+        let mut argv_values: Vec<String> = Vec::new();
+        for (original, safe) in argv.iter().zip(&redacted) {
+            if safe == super::detect::REDACTED_VALUE && !original.is_empty() {
+                argv_values.push(original.clone());
+            } else if safe != original {
+                argv_values.extend(extract_cookie_values(original));
+            }
+        }
+        let mut has_cookie_env = false;
+        let mut nested_cookie = false;
+        for &(key, value) in env_vars {
+            if matches!(key, "ERL_COOKIE" | "RELEASE_COOKIE") {
+                has_cookie_env = true;
+                if !value.is_empty() {
+                    argv_values.push(value.to_owned());
+                }
+            } else if matches!(
+                key,
+                "ERL_AFLAGS" | "ERL_FLAGS" | "ERL_ZFLAGS" | "ELIXIR_ERL_OPTIONS"
+            ) {
+                for line in value.lines() {
+                    let safe = redact_lines(line);
+                    if safe != line {
+                        nested_cookie = true;
+                    }
+                    let extracted = extract_cookie_values(line);
+                    if !extracted.is_empty() {
+                        nested_cookie = true;
+                        argv_values.extend(extracted);
+                    }
                 }
             }
         }
-        let sensitive = argv != redacted
-            || !argv_values.is_empty()
-            || nested_cookie
-            || ["ERL_COOKIE", "RELEASE_COOKIE"]
-                .into_iter()
-                .any(|key| std::env::var_os(key).is_some());
+        let sensitive =
+            argv != redacted || !argv_values.is_empty() || nested_cookie || has_cookie_env;
         argv_values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
         argv_values.dedup();
         Self {
@@ -90,18 +108,88 @@ impl HeapCookieRedaction {
     }
 }
 
-fn cookie_value<'a>(original: &'a str, safe: &str) -> Option<&'a str> {
-    if safe == super::detect::REDACTED_VALUE {
-        return (!original.is_empty()).then_some(original);
+fn split_option_tokens(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in input.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some('"') if ch == '\\' => escaped = true,
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_whitespace() || ch == ';' => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            Some(_) | None => current.push(ch),
+        }
     }
-    let prefix = safe.strip_suffix("=[REDACTED]")?;
-    let suffix = original
-        .strip_prefix(prefix)?
-        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | '\'' | '"'));
-    let value = suffix
-        .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ';'))
-        .next()?;
-    (!value.is_empty()).then_some(value)
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn extract_cookie_values(text: &str) -> Vec<String> {
+    let tokens = split_option_tokens(text);
+    let mut values = Vec::new();
+    let mut idx = 0_usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "-setcookie" {
+            if let Some(first) = tokens.get(idx + 1) {
+                if !first.is_empty() {
+                    values.push(first.clone());
+                }
+                idx += 2;
+                // OTP accepts both -setcookie COOKIE and -setcookie NODE COOKIE.
+                if let Some(second) = tokens.get(idx)
+                    && !second.starts_with('-')
+                    && !second.is_empty()
+                {
+                    values.push(second.clone());
+                    idx += 1;
+                }
+                continue;
+            }
+        } else if matches!(tok, "--cookie" | "-cookie") {
+            if let Some(val) = tokens.get(idx + 1) {
+                if !val.is_empty() {
+                    values.push(val.clone());
+                }
+                idx += 2;
+                continue;
+            }
+        } else if tok == "-env"
+            && let Some(key) = tokens.get(idx + 1)
+            && matches!(key.as_str(), "RELEASE_COOKIE" | "ERL_COOKIE")
+        {
+            if let Some(val) = tokens.get(idx + 2) {
+                if !val.is_empty() {
+                    values.push(val.clone());
+                }
+                idx += 3;
+                continue;
+            }
+        } else if let Some((key, val)) = tok.split_once('=')
+            && matches!(
+                key,
+                "-setcookie" | "--cookie" | "-cookie" | "RELEASE_COOKIE" | "ERL_COOKIE"
+            )
+            && !val.is_empty()
+        {
+            values.push(val.to_owned());
+        }
+        idx += 1;
+    }
+    values
 }
 
 /// ERTS memory categories from `erlang:memory/0`, kept separate from native heap bytes.
@@ -317,5 +405,22 @@ mod tests {
         assert!(!memory.subcategories_fit_total());
         memory.ets_bytes = u64::MAX;
         assert!(!memory.subcategories_fit_total());
+    }
+
+    #[test]
+    fn nested_launcher_options_collect_node_and_multiple_cookie_values() {
+        let redaction = super::HeapCookieRedaction::from_argv_and_env(
+            &["erl".to_owned(), "-noshell".to_owned()],
+            &[(
+                "ERL_FLAGS",
+                "-setcookie node@host secret-value --cookie second-secret -env RELEASE_COOKIE third-secret",
+            )],
+        );
+        assert!(redaction.sensitive());
+        let scrubbed = redaction
+            .text("printed secret-value and second-secret and third-secret plus node@host\n");
+        for secret in ["secret-value", "second-secret", "third-secret", "node@host"] {
+            assert!(!scrubbed.contains(secret), "leaked {secret} in {scrubbed}");
+        }
     }
 }

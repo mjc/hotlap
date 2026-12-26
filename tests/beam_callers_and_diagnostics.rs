@@ -1097,3 +1097,52 @@ fn strict_span_correlation_and_callers_cli_parsing() {
     ]);
     assert!(parsed.command.requests_json());
 }
+
+#[test]
+fn callers_handles_deep_recursion_without_quadratic_string_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let folded_path = dir.path().join("stacks.folded");
+    let mut stack = String::with_capacity(20_000 * 7 + 8);
+    for i in 0..20_000 {
+        if i > 0 {
+            stack.push(';');
+        }
+        stack.push_str("target");
+    }
+    stack.push_str(" 10\n");
+    std::fs::write(&folded_path, &stack).unwrap();
+
+    let analysis = analyze_callers_input(&folded_path, None, "target", false, 5, 0.0).unwrap();
+    assert_eq!(analysis.total_samples, 10);
+    assert_eq!(analysis.matched_samples, 10);
+    assert_eq!(analysis.total_call_paths, 20_000);
+    assert_eq!(analysis.call_paths.len(), 5);
+    assert!(analysis.truncated);
+    assert_eq!(analysis.call_paths[0].path, "target");
+    assert_eq!(analysis.call_paths[1].path, "target;target");
+}
+
+#[test]
+fn wake_to_run_preserves_equal_timestamp_input_order() {
+    let ev = |ts: i64, kind: WakeRunEventKind| WakeRunEvent {
+        node: "n@host".into(),
+        vm_incarnation: "inc-1".into(),
+        clock_domain: "beam-mono".into(),
+        pid: "<0.42.0>".into(),
+        monotonic_ns: ts,
+        kind,
+    };
+    let stats = measure_wake_to_run_delays(&[
+        ev(90, WakeRunEventKind::Wakeup),
+        ev(100, WakeRunEventKind::Run),
+        ev(100, WakeRunEventKind::Wakeup),
+        ev(110, WakeRunEventKind::Run),
+    ])
+    .unwrap();
+    assert_eq!(stats.matched_pairs, 2);
+    assert_eq!(stats.unmatched_wakeups, 0);
+    assert_eq!(stats.unmatched_runs, 0);
+    assert_eq!(stats.ambiguous_events, 0);
+    assert_eq!(stats.min_ns, Some(10));
+    assert_eq!(stats.max_ns, Some(10));
+}
