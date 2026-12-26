@@ -233,6 +233,28 @@ pub struct AsyncTaskSummary {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// Scheduled-time aggregates that keep unreliable `block_on` root time separate
+/// from executor queue delay. Raw per-task `scheduled_ns` counters are untouched.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct ScheduledAggregates {
+    /// Sum of `scheduled_ns` over tasks with reliable scheduled time, or `None`
+    /// when no task is eligible or the sum overflows `u64`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reliable_scheduled_ns: Option<u64>,
+    /// Number of tasks whose `scheduled_ns` is flagged unreliable.
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub unreliable_scheduled_tasks: usize,
+    /// Sum of `scheduled_ns` over the excluded unreliable tasks, or `None` when
+    /// nothing was excluded or the sum overflows `u64`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unreliable_scheduled_ns: Option<u64>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 impl AsyncTaskSummary {
     /// Sorts tasks deterministically, refreshes aggregate counts, and computes lint warnings.
     pub fn finalize(&mut self) {
@@ -294,6 +316,42 @@ impl AsyncTaskSummary {
             && !self.diagnostics.iter().any(|d| d == block_on_note)
         {
             self.diagnostics.push(block_on_note.to_owned());
+        }
+        for key in [
+            "reliable_scheduled_ns",
+            "unreliable_scheduled_tasks",
+            "unreliable_scheduled_ns",
+        ] {
+            self.extra.remove(key);
+        }
+        if let Ok(serde_json::Value::Object(aggregates)) =
+            serde_json::to_value(self.scheduled_aggregates())
+        {
+            self.extra.extend(aggregates);
+        }
+    }
+
+    /// Separates reliable executor `scheduled_ns` from unreliable `block_on`
+    /// root time, using checked addition so huge counters never wrap.
+    #[must_use]
+    pub fn scheduled_aggregates(&self) -> ScheduledAggregates {
+        let mut reliable_sum = Some(0_u64);
+        let mut reliable_tasks = 0_usize;
+        let mut unreliable_sum = Some(0_u64);
+        let mut unreliable_tasks = 0_usize;
+        for task in &self.tasks {
+            if task.has_unreliable_scheduled_time() {
+                unreliable_tasks = unreliable_tasks.saturating_add(1);
+                unreliable_sum = unreliable_sum.and_then(|sum| sum.checked_add(task.scheduled_ns));
+            } else {
+                reliable_tasks = reliable_tasks.saturating_add(1);
+                reliable_sum = reliable_sum.and_then(|sum| sum.checked_add(task.scheduled_ns));
+            }
+        }
+        ScheduledAggregates {
+            reliable_scheduled_ns: reliable_sum.filter(|_| reliable_tasks > 0),
+            unreliable_scheduled_tasks: unreliable_tasks,
+            unreliable_scheduled_ns: unreliable_sum.filter(|_| unreliable_tasks > 0),
         }
     }
 
@@ -366,6 +424,7 @@ impl AsyncTaskSummary {
             "tasks observed: {} (active: {}, completed: {})",
             self.total_tasks_observed, self.active_tasks, self.completed_tasks
         );
+        self.write_scheduled_aggregate_line(&mut out);
         if !self.tasks.is_empty() {
             out.push_str("\nTop tasks by busy + scheduled duration\n");
             for task in self.tasks.iter().take(25) {
@@ -431,6 +490,24 @@ impl AsyncTaskSummary {
             }
         }
         out
+    }
+
+    fn write_scheduled_aggregate_line(&self, out: &mut String) {
+        let aggregates = self.scheduled_aggregates();
+        if aggregates.unreliable_scheduled_tasks == 0 {
+            return;
+        }
+        let excluded = aggregates
+            .unreliable_scheduled_ns
+            .map_or_else(|| "overflow".to_owned(), |ns| format!("{ns}ns"));
+        let reliable = aggregates
+            .reliable_scheduled_ns
+            .map_or_else(|| "unavailable".to_owned(), |ns| format!("{ns}ns"));
+        let _ = writeln!(
+            out,
+            "scheduled aggregate: {} task(s) excluded as unreliable ({excluded}); reliable scheduled total: {reliable}",
+            aggregates.unreliable_scheduled_tasks
+        );
     }
 }
 
@@ -535,100 +612,173 @@ pub fn config_enables_tokio_unstable(crate_root: &Path) -> bool {
 
 #[must_use]
 pub fn config_enables_tokio_unstable_for_target(crate_root: &Path, target: Option<&str>) -> bool {
-    let target_cfg_atoms = target.and_then(rustc_target_cfg_atoms);
+    let active = collect_cargo_config_rustflags(crate_root, target);
+    tokens_enable_tokio_unstable(&active)
+}
 
-    let mut dirs: Vec<&Path> = crate_root.ancestors().collect();
-    // Walk furthest-to-closest so Cargo array merging appends parent flags before child flags.
-    dirs.reverse();
+/// Collects the active `rustflags` tokens from Cargo config files for `crate_root`
+/// and `target`, following Cargo's search order (`$CARGO_HOME` / `$HOME/.cargo`
+/// plus `crate_root` ancestors), legacy `config`-before-`config.toml` precedence,
+/// `[build].target` / host-triple resolution, `cfg(...)` target matching, and
+/// array merging across config layers.
+pub(crate) fn collect_cargo_config_rustflags(
+    crate_root: &Path,
+    target: Option<&str>,
+) -> Vec<String> {
+    let (target_flags, build_flags) = collect_cargo_config_rustflags_layers(crate_root, target);
+    // Match Cargo precedence: matching [target.*].rustflags overrides [build].rustflags.
+    target_flags.or(build_flags).unwrap_or_default()
+}
+
+pub(crate) fn collect_cargo_config_rustflags_layers(
+    crate_root: &Path,
+    target: Option<&str>,
+) -> (Option<Vec<String>>, Option<Vec<String>>) {
+    let resolved_target = target
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| config_build_target(crate_root))
+        .or_else(host_target_triple);
+    let target_cfg_atoms = resolved_target.as_deref().and_then(rustc_target_cfg_atoms);
+
     let mut target_flags: Option<Vec<String>> = None;
     let mut build_flags: Option<Vec<String>> = None;
-    for dir in dirs {
-        for candidate in [dir.join(".cargo/config.toml"), dir.join(".cargo/config")] {
-            let Ok(contents) = std::fs::read_to_string(candidate) else {
-                continue;
-            };
-            let (file_target, file_build) =
-                extract_cargo_config_rustflags(&contents, target, target_cfg_atoms.as_ref());
-            for (slot, next) in [
-                (&mut target_flags, file_target),
-                (&mut build_flags, file_build),
-            ] {
-                if let Some((is_array, tokens)) = next {
-                    if is_array {
-                        slot.get_or_insert_with(Vec::new).extend(tokens);
-                    } else {
-                        *slot = Some(tokens);
-                    }
+    for dir in cargo_config_dirs(crate_root) {
+        let Some(contents) = read_cargo_config_in_dir(&dir) else {
+            continue;
+        };
+        let (file_target, file_build) = extract_cargo_config_rustflags(
+            &contents,
+            resolved_target.as_deref(),
+            target_cfg_atoms.as_ref(),
+        );
+        for (slot, next) in [
+            (&mut target_flags, file_target),
+            (&mut build_flags, file_build),
+        ] {
+            if let Some((is_array, tokens)) = next {
+                if is_array {
+                    slot.get_or_insert_with(Vec::new).extend(tokens);
+                } else {
+                    *slot = Some(tokens);
                 }
             }
         }
     }
-    // Match Cargo precedence: matching [target.*].rustflags overrides [build].rustflags.
-    let active = target_flags.or(build_flags).unwrap_or_default();
-    tokens_enable_tokio_unstable(&active)
+    (target_flags, build_flags)
+}
+
+fn cargo_config_home() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("CARGO_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".cargo"))
+}
+
+fn same_config_dir(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Returns Cargo config directories ordered furthest-to-closest (lowest to
+/// highest precedence): `$CARGO_HOME` (or `$HOME/.cargo`), then ancestor
+/// `.cargo` directories ending at `crate_root/.cargo`.
+fn cargo_config_dirs(crate_root: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let cargo_home = cargo_config_home();
+    if let Some(home) = &cargo_home {
+        dirs.push(home.clone());
+    }
+    let mut ancestors: Vec<&Path> = crate_root.ancestors().collect();
+    ancestors.reverse();
+    for dir in ancestors {
+        let dot_cargo = dir.join(".cargo");
+        if cargo_home
+            .as_ref()
+            .is_some_and(|home| same_config_dir(home, &dot_cargo))
+        {
+            continue;
+        }
+        dirs.push(dot_cargo);
+    }
+    dirs
+}
+
+/// Reads Cargo config from a single config directory, honoring Cargo's legacy
+/// `config` precedence over `config.toml`.
+fn read_cargo_config_in_dir(dir: &Path) -> Option<String> {
+    [dir.join("config"), dir.join("config.toml")]
+        .into_iter()
+        .find_map(|candidate| std::fs::read_to_string(candidate).ok())
 }
 
 fn config_build_target(crate_root: &Path) -> Option<String> {
-    for dir in crate_root.ancestors() {
-        for candidate in [dir.join(".cargo/config.toml"), dir.join(".cargo/config")] {
-            let Ok(contents) = std::fs::read_to_string(candidate) else {
+    for dir in cargo_config_dirs(crate_root).into_iter().rev() {
+        let Some(contents) = read_cargo_config_in_dir(&dir) else {
+            continue;
+        };
+        let mut section = String::new();
+        let mut in_target_array = false;
+        let mut target_array_buf = String::new();
+        let parse_single_target = |raw: &str| -> Option<String> {
+            let inner = raw
+                .trim()
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))?;
+            let items: Vec<&str> = inner
+                .split(',')
+                .map(|s| s.trim().trim_matches(['"', '\'']))
+                .filter(|s| !s.is_empty())
+                .collect();
+            (items.len() == 1).then(|| items[0].to_owned())
+        };
+        for raw_line in contents.lines() {
+            let line = strip_toml_comment(raw_line).trim();
+            if line.is_empty() {
                 continue;
-            };
-            let mut section = String::new();
-            let mut in_target_array = false;
-            let mut target_array_buf = String::new();
-            let parse_single_target = |raw: &str| -> Option<String> {
-                let inner = raw
-                    .trim()
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))?;
-                let items: Vec<&str> = inner
-                    .split(',')
-                    .map(|s| s.trim().trim_matches(['"', '\'']))
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                (items.len() == 1).then(|| items[0].to_owned())
-            };
-            for raw_line in contents.lines() {
-                let line = raw_line.split('#').next().unwrap_or("").trim();
-                if line.is_empty() {
-                    continue;
+            }
+            if !in_target_array && line.starts_with('[') && line.ends_with(']') {
+                line.clone_into(&mut section);
+                continue;
+            }
+            if in_target_array {
+                target_array_buf.push(' ');
+                target_array_buf.push_str(line);
+                if contains_closing_bracket(line) {
+                    in_target_array = false;
+                    if let Some(target) = parse_single_target(&target_array_buf) {
+                        return Some(target);
+                    }
+                    target_array_buf.clear();
                 }
-                if !in_target_array && line.starts_with('[') && line.ends_with(']') {
-                    line.clone_into(&mut section);
-                    continue;
-                }
-                if in_target_array {
-                    target_array_buf.push(' ');
-                    target_array_buf.push_str(line);
-                    if line.contains(']') {
-                        in_target_array = false;
-                        if let Some(target) = parse_single_target(&target_array_buf) {
+                continue;
+            }
+            if section == "[build]"
+                && let Some((key, value)) = line.split_once('=')
+                && key.trim() == "target"
+            {
+                let trimmed = value.trim();
+                if trimmed.starts_with('[') {
+                    if contains_closing_bracket(trimmed) {
+                        if let Some(target) = parse_single_target(trimmed) {
                             return Some(target);
                         }
-                        target_array_buf.clear();
-                    }
-                    continue;
-                }
-                if section == "[build]"
-                    && let Some((key, value)) = line.split_once('=')
-                    && key.trim() == "target"
-                {
-                    let trimmed = value.trim();
-                    if trimmed.starts_with('[') {
-                        if trimmed.contains(']') {
-                            if let Some(target) = parse_single_target(trimmed) {
-                                return Some(target);
-                            }
-                        } else {
-                            in_target_array = true;
-                            trimmed.clone_into(&mut target_array_buf);
-                        }
                     } else {
-                        let scalar = trimmed.trim_matches(['"', '\'']);
-                        if !scalar.is_empty() {
-                            return Some(scalar.to_owned());
-                        }
+                        in_target_array = true;
+                        trimmed.clone_into(&mut target_array_buf);
+                    }
+                } else {
+                    let scalar = trimmed.trim_matches(['"', '\'']);
+                    if !scalar.is_empty() {
+                        return Some(scalar.to_owned());
                     }
                 }
             }
@@ -753,16 +903,19 @@ fn extract_cargo_config_rustflags(
                   build_out: &mut Option<ParsedRustflags>| {
         let parsed = parse_rustflags_value(val);
         if matches_target(sec) {
-            match (target_out.as_mut(), parsed.0) {
-                (Some((true, existing)), true) => existing.extend(parsed.1),
-                _ => *target_out = Some(parsed),
+            if let Some((is_array, existing)) = target_out.as_mut() {
+                // Distinct matching [target.*] sections within one file join in order.
+                *is_array = *is_array && parsed.0;
+                existing.extend(parsed.1);
+            } else {
+                *target_out = Some(parsed);
             }
         } else if sec == "[build]" {
             *build_out = Some(parsed);
         }
     };
     for raw_line in contents.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
@@ -777,7 +930,7 @@ fn extract_cargo_config_rustflags(
         if in_rustflags_array {
             array_buf.push(' ');
             array_buf.push_str(line);
-            if line.contains(']') {
+            if contains_closing_bracket(line) {
                 in_rustflags_array = false;
                 record(
                     &array_section,
@@ -793,7 +946,7 @@ fn extract_cargo_config_rustflags(
             && key.trim() == "rustflags"
         {
             let value = value.trim();
-            if value.starts_with('[') && !value.contains(']') {
+            if value.starts_with('[') && !contains_closing_bracket(value) {
                 in_rustflags_array = true;
                 section.clone_into(&mut array_section);
                 value.clone_into(&mut array_buf);
@@ -807,15 +960,144 @@ fn extract_cargo_config_rustflags(
 
 fn parse_rustflags_value(raw: &str) -> ParsedRustflags {
     let trimmed = raw.trim();
-    let is_array = trimmed.starts_with('[');
-    let inner = trimmed.trim_start_matches('[').trim_end_matches(']');
-    let tokens = inner
-        .split([',', ' ', '\t'])
-        .map(|s| s.trim().trim_matches(['"', '\'']))
-        .filter(|s| !s.is_empty())
+    if let Some(inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return (true, parse_toml_string_array(inner));
+    }
+    let decoded = if let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        decode_toml_basic_string(inner)
+    } else if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
+        inner.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    let tokens = decoded
+        .split_ascii_whitespace()
         .map(ToOwned::to_owned)
         .collect();
-    (is_array, tokens)
+    (false, tokens)
+}
+
+fn decode_toml_basic_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            push_toml_escape(&mut out, &mut chars);
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn push_toml_escape(out: &mut String, chars: &mut std::str::Chars<'_>) {
+    let Some(esc) = chars.next() else {
+        out.push('\\');
+        return;
+    };
+    match esc {
+        'b' => out.push('\u{0008}'),
+        't' => out.push('\t'),
+        'n' => out.push('\n'),
+        'f' => out.push('\u{000C}'),
+        'r' => out.push('\r'),
+        '"' => out.push('"'),
+        '\\' => out.push('\\'),
+        'u' => push_toml_unicode_escape(out, chars, 4),
+        'U' => push_toml_unicode_escape(out, chars, 8),
+        other => {
+            out.push('\\');
+            out.push(other);
+        }
+    }
+}
+
+fn push_toml_unicode_escape(out: &mut String, chars: &mut std::str::Chars<'_>, digits: usize) {
+    let mut hex = String::with_capacity(digits);
+    for _ in 0..digits {
+        if let Some(ch) = chars.next() {
+            hex.push(ch);
+        }
+    }
+    if hex.len() == digits
+        && let Ok(code) = u32::from_str_radix(&hex, 16)
+        && let Some(ch) = char::from_u32(code)
+    {
+        out.push(ch);
+    }
+}
+
+fn parse_toml_string_array(inner: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let mut value = String::new();
+            while let Some(next) = chars.next() {
+                if next == '\\' && quote == '"' {
+                    push_toml_escape(&mut value, &mut chars);
+                } else if next == quote {
+                    break;
+                } else {
+                    value.push(next);
+                }
+            }
+            if !value.is_empty() {
+                items.push(value);
+            }
+        }
+    }
+    items
+}
+
+fn strip_toml_comment(raw_line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in raw_line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_single && !in_double => return &raw_line[..idx],
+            _ => {}
+        }
+    }
+    raw_line
+}
+
+fn contains_closing_bracket(raw: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            ']' if !in_single && !in_double => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn tokens_enable_tokio_unstable(tokens: &[String]) -> bool {
@@ -834,6 +1116,9 @@ pub struct CargoPrereqQuery<'a> {
     pub no_default_features: bool,
     pub target: Option<&'a str>,
     pub include_dev_deps: bool,
+    /// Effective `CARGO_ENCODED_RUSTFLAGS` for the build (e.g. from `--runtime-hooks`),
+    /// overriding parent-process environment and config files when set.
+    pub effective_rustflags: Option<String>,
 }
 
 fn host_target_triple() -> Option<String> {
@@ -958,21 +1243,34 @@ pub fn inspect_tokio_console_prereqs_for_query(
         }
     }
 
-    let encoded_rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
-    let rustflags = std::env::var("RUSTFLAGS").ok();
-    let tokio_unstable_enabled = if encoded_rustflags.is_some() || rustflags.is_some() {
-        env_enables_tokio_unstable(rustflags.as_deref(), encoded_rustflags.as_deref())
-    } else {
-        root.as_deref().is_some_and(|dir| {
-            config_enables_tokio_unstable_for_target(dir, resolved_target.as_deref())
-        })
-    };
+    let tokio_unstable_enabled = resolve_tokio_unstable_enabled(
+        query.effective_rustflags.as_deref(),
+        root.as_deref(),
+        resolved_target.as_deref(),
+    );
 
     Some(TokioPrereqReport {
         has_tokio,
         has_console_subscriber,
         tokio_unstable_enabled,
     })
+}
+
+fn resolve_tokio_unstable_enabled(
+    effective_rustflags: Option<&str>,
+    root: Option<&Path>,
+    resolved_target: Option<&str>,
+) -> bool {
+    if let Some(effective) = effective_rustflags {
+        return env_enables_tokio_unstable(None, Some(effective));
+    }
+    let encoded_rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS").ok();
+    let rustflags = std::env::var("RUSTFLAGS").ok();
+    if encoded_rustflags.is_some() || rustflags.is_some() {
+        env_enables_tokio_unstable(rustflags.as_deref(), encoded_rustflags.as_deref())
+    } else {
+        root.is_some_and(|dir| config_enables_tokio_unstable_for_target(dir, resolved_target))
+    }
 }
 
 /// Classifies a failed `tokio-console` launch or connection into an actionable message.
@@ -1075,5 +1373,79 @@ pub fn probe_tokio_console(request: &ProfileRequest) -> AsyncProbeResult {
     AsyncProbeResult::Unavailable {
         reason: "no task-level async source configured".to_owned(),
         remediation: "instrument the Tokio app with `console-subscriber` + `RUSTFLAGS=\"--cfg tokio_unstable\"` and pass `--async-backend tokio-console` or `--tokio-console-addr <URI>`".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod rustflags_toml_tests {
+    use super::{parse_rustflags_value, parse_toml_string_array};
+
+    #[test]
+    fn decodes_toml_basic_string_escapes_in_rustflags() {
+        let (is_array, tokens) = parse_rustflags_value(r#""--cfg mode=\"fast\"""#);
+        assert!(!is_array);
+        assert_eq!(tokens, vec!["--cfg", r#"mode="fast""#]);
+
+        let literal = parse_rustflags_value(r#"'--cfg mode=\"raw\"'"#);
+        assert!(!literal.0);
+        assert_eq!(literal.1, vec!["--cfg", r#"mode=\"raw\""#]);
+
+        let array = parse_toml_string_array(r#""--cfg", "mode=\"fast\"", "path\\to\\file""#);
+        assert_eq!(array, vec!["--cfg", r#"mode="fast""#, r"path\to\file"]);
+    }
+
+    #[test]
+    fn joins_distinct_matching_target_sections_mixed_and_scalar() {
+        let cfg_atoms: std::collections::BTreeSet<String> =
+            ["unix".to_owned()].into_iter().collect();
+        let mixed = r#"
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["--cfg", "triple_flag"]
+
+[target.'cfg(unix)']
+rustflags = "--cfg cfg_flag"
+"#;
+        let (target_flags, _) = super::extract_cargo_config_rustflags(
+            mixed,
+            Some("x86_64-unknown-linux-gnu"),
+            Some(&cfg_atoms),
+        );
+        assert_eq!(
+            target_flags,
+            Some((
+                false,
+                vec![
+                    "--cfg".to_owned(),
+                    "triple_flag".to_owned(),
+                    "--cfg".to_owned(),
+                    "cfg_flag".to_owned(),
+                ]
+            ))
+        );
+
+        let two_scalars = r#"
+[target.x86_64-unknown-linux-gnu]
+rustflags = "--cfg first_flag"
+
+[target.'cfg(unix)']
+rustflags = "--cfg second_flag"
+"#;
+        let (target_flags, _) = super::extract_cargo_config_rustflags(
+            two_scalars,
+            Some("x86_64-unknown-linux-gnu"),
+            Some(&cfg_atoms),
+        );
+        assert_eq!(
+            target_flags,
+            Some((
+                false,
+                vec![
+                    "--cfg".to_owned(),
+                    "first_flag".to_owned(),
+                    "--cfg".to_owned(),
+                    "second_flag".to_owned(),
+                ]
+            ))
+        );
     }
 }

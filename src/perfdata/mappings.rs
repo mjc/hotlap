@@ -2873,7 +2873,7 @@ mod tests {
         let mut empty = super::NativeDsoRegistry::default();
         empty.sort();
         assert!(empty.sorted);
-        assert!(empty.order.is_empty());
+        assert_eq!(empty.order, [] as [usize; 0]);
 
         let file = |inode| super::FileIdentity {
             major: 0,
@@ -3630,7 +3630,7 @@ mod tests {
         for (&pid, bucket) in &table.mappings_by_pid {
             let mut max_end = 0;
             let mut last_start = 0;
-            assert!(!bucket.is_empty());
+            assert_ne!(bucket, &[] as &[super::IndexedMapping]);
             for indexed in bucket {
                 assert!(indexed_slots.insert(indexed.index), "slot indexed twice");
                 let mapping = &arena[indexed.index];

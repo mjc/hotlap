@@ -1114,6 +1114,35 @@ where
     write_folded_perfdata_from_file(&file, options, Some(&mut symbol_cache), writer)
 }
 
+pub(crate) fn write_folded_perfdata_file_with_symbols_and_jit<R, W>(
+    path: &Path,
+    options: FoldOptions,
+    symbol_resolver: &R,
+    jit_index: &crate::perfdata::jit::JitSymbolIndex,
+    writer: &mut W,
+) -> Result<(), String>
+where
+    R: SymbolResolver,
+    W: IoWrite + ?Sized,
+{
+    let file = File::open(path).map_err(|error| format!("failed to open perf.data: {error}"))?;
+    let mut symbol_cache = SymbolFrameCache::new(symbol_resolver);
+    let (header, layouts, state) = file_replay_state(&file)?;
+    let mut sink = SampleSink::new(
+        state,
+        FoldedOutput::new(Some(&mut symbol_cache), options, layouts.event_name_width)
+            .with_jit_index(Some(jit_index)),
+    );
+    replay_records(
+        &mut FileSource::new(&file)?,
+        header,
+        &layouts,
+        options,
+        &mut sink,
+    )?;
+    write_fold_counts(sink.output.buffers.counts, writer)
+}
+
 pub(crate) fn write_inferno_perf_script_file_with_options<W>(
     path: &Path,
     options: FoldOptions,
@@ -1659,6 +1688,7 @@ where
 
 struct FoldedOutput<'a, 'cache, R> {
     symbol_cache: Option<&'a mut SymbolFrameCache<'cache, R>>,
+    jit_index: Option<&'a crate::perfdata::jit::JitSymbolIndex>,
     inline: bool,
     count_periods: bool,
     event_name_width: usize,
@@ -1676,6 +1706,7 @@ impl<'a, 'cache, R: SymbolResolver> FoldedOutput<'a, 'cache, R> {
     ) -> Self {
         Self {
             symbol_cache,
+            jit_index: None,
             inline: options.inline,
             count_periods: options.count_periods,
             event_name_width,
@@ -1684,6 +1715,14 @@ impl<'a, 'cache, R: SymbolResolver> FoldedOutput<'a, 'cache, R> {
             header_scratch: Vec::new(),
             buffers: FoldedRenderBuffers::default(),
         }
+    }
+
+    fn with_jit_index(
+        mut self,
+        jit_index: Option<&'a crate::perfdata::jit::JitSymbolIndex>,
+    ) -> Self {
+        self.jit_index = jit_index;
+        self
     }
 
     fn fold_perf_text(
@@ -1864,7 +1903,11 @@ impl<R: SymbolResolver> SampleOutput for FoldedOutput<'_, '_, R> {
         // numeric values overlap that recorded-callchain encoding.
         let frames = sample.frames.iter().rev().copied();
         self.buffers.projecting = true;
+        let jit_lookup = self
+            .jit_index
+            .and_then(|jit| sample.pid.map(|pid| (jit, pid, sample.time.unwrap_or(0))));
         let status = FoldFrameResolver::new(&mut accumulator.mmap_table, self.inline)
+            .with_jit(jit_lookup)
             .render_folded_stack_for_stack(
                 sample.map_group(),
                 comm,
@@ -3173,6 +3216,7 @@ struct FoldFrameResolver<'a> {
     mmap_table: &'a mut MmapTable,
     inline: bool,
     cookie_to_suppress: Option<u64>,
+    jit: Option<(&'a crate::perfdata::jit::JitSymbolIndex, u32, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -3515,7 +3559,16 @@ impl<'a> FoldFrameResolver<'a> {
             mmap_table,
             inline,
             cookie_to_suppress: None,
+            jit: None,
         }
+    }
+
+    fn with_jit(
+        mut self,
+        jit: Option<(&'a crate::perfdata::jit::JitSymbolIndex, u32, u64)>,
+    ) -> Self {
+        self.jit = jit;
+        self
     }
 
     fn mapping_decision(
@@ -3628,6 +3681,7 @@ impl<'a> FoldFrameResolver<'a> {
                             buffers,
                             cache,
                             self.inline,
+                            self.jit,
                         )?;
                         if matches!(status, FoldedRenderStatus::RequiresPerfText) {
                             return Ok(status);
@@ -3645,6 +3699,7 @@ impl<'a> FoldFrameResolver<'a> {
                         buffers,
                         frame,
                         symbol_cache.as_deref_mut(),
+                        self.jit,
                     );
                 }
             }
@@ -3952,6 +4007,7 @@ fn append_pending_folded_frames<R: SymbolResolver>(
     buffers: &mut FoldedRenderBuffers,
     cache: &mut SymbolFrameCache<'_, R>,
     inline: bool,
+    jit: Option<(&crate::perfdata::jit::JitSymbolIndex, u32, u64)>,
 ) -> Result<FoldedRenderStatus, String> {
     if pending.iter().any(|(_, decision, _)| {
         matches!(decision, FrameMappingDecision::Mapped(mapping) if mapping_requires_perf_text(mapping))
@@ -3972,7 +4028,7 @@ fn append_pending_folded_frames<R: SymbolResolver>(
     for (frame, decision, repeats) in pending.iter().copied() {
         let segment_start = if repeats > 1 { buffers.stack_len() } else { 0 };
         let status =
-            append_prefetched_folded_frame(table, buffers, frame, decision, cache, inline)?;
+            append_prefetched_folded_frame(table, buffers, frame, decision, cache, inline, jit)?;
         if matches!(status, FoldedRenderStatus::RequiresPerfText) {
             return Ok(status);
         }
@@ -3990,6 +4046,7 @@ fn append_prefetched_folded_frame<R: SymbolResolver>(
     decision: FrameMappingDecision<'_>,
     cache: &mut SymbolFrameCache<'_, R>,
     inline: bool,
+    jit: Option<(&crate::perfdata::jit::JitSymbolIndex, u32, u64)>,
 ) -> Result<FoldedRenderStatus, String> {
     match decision {
         FrameMappingDecision::Mapped(mapping) => {
@@ -4009,7 +4066,7 @@ fn append_prefetched_folded_frame<R: SymbolResolver>(
             append_folded_address_label(buffers, frame.address());
         }
         FrameMappingDecision::Unknown => {
-            append_unmapped_folded_frame(table, buffers, frame, Some(cache));
+            append_unmapped_folded_frame(table, buffers, frame, Some(cache), jit);
         }
     }
     Ok(FoldedRenderStatus::Rendered)
@@ -4048,6 +4105,7 @@ fn append_unmapped_folded_frame<R: SymbolResolver>(
     buffers: &mut FoldedRenderBuffers,
     frame: FoldFrame,
     symbol_cache: Option<&mut SymbolFrameCache<'_, R>>,
+    jit: Option<(&crate::perfdata::jit::JitSymbolIndex, u32, u64)>,
 ) {
     let address = frame.address();
     if symbol_cache.is_some() && is_kernel_mode_frame(frame) && is_kernel_space_frame(address) {
@@ -4061,6 +4119,12 @@ fn append_unmapped_folded_frame<R: SymbolResolver>(
             append_raw_symbol_label(buffers, label);
             return;
         }
+    } else if let Some((jit_index, pid, timestamp)) = jit
+        && !is_kernel_mode_frame(frame)
+        && let Some(resolved) = jit_index.resolve(pid, timestamp, address)
+    {
+        append_raw_symbol_label(buffers, &resolved.name);
+        return;
     }
     append_cached_inferno_perf_folded_label_to_buffers(buffers, UNKNOWN_FRAME);
 }
@@ -6712,7 +6776,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert!(delivered.is_empty());
+        assert_eq!(delivered, [] as [usize; 0]);
         let record = ordered_record(32, &mut queue);
         queue.queue(record, 30);
         queue
@@ -7227,7 +7291,7 @@ mod tests {
             .collect();
         let ids = super::recorded_build_ids_by_filename(events).unwrap();
         assert_eq!(ids.len(), 2);
-        assert!(ids["/object-0"].bytes.is_empty());
+        assert_eq!(ids["/object-0"].bytes, [] as [u8; 0]);
         assert_eq!(ids["/object-1"].bytes, [0; 20]);
     }
 
@@ -8077,7 +8141,7 @@ mod tests {
         inferno::collapse::perf::Folder::default()
             .collapse(std::io::Cursor::new(&script), &mut expected)
             .unwrap();
-        assert!(!expected.is_empty());
+        assert_ne!(expected, [] as [u8; 0]);
         let mut actual = Vec::new();
         super::write_fold_counts(direct.buffers.counts, &mut actual).unwrap();
         assert_eq!(
@@ -8774,7 +8838,7 @@ mod tests {
                 ));
                 output.write_sample_event(&mut state, &sample).unwrap();
             }
-            assert!(!output.buffers.counts.scratch_stack.is_empty());
+            assert_ne!(output.buffers.counts.scratch_stack, [] as [usize; 0]);
             super::EVENT_NAME_PARSES.with(|parses| assert_eq!(parses.get(), 0, "{name:?}"));
         }
     }
@@ -8987,7 +9051,7 @@ mod tests {
             .unwrap();
         let mut actual = Vec::new();
         super::write_fold_counts(buffers.counts, &mut actual).unwrap();
-        assert!(!expected.is_empty());
+        assert_ne!(expected, [] as [u8; 0]);
         assert_eq!(actual, expected);
     }
 
@@ -13071,7 +13135,7 @@ mod tests {
             .unwrap();
         let mut actual = Vec::new();
         super::write_fold_counts(output.buffers.counts, &mut actual).unwrap();
-        assert!(!expected.is_empty());
+        assert_ne!(expected, [] as [u8; 0]);
         assert_eq!(actual, expected);
     }
 
@@ -13192,8 +13256,9 @@ mod tests {
             ),
             vec![0x4000, 0x1233]
         );
-        assert!(
-            super::perf_accepted_object_unwind_frames(&test_regs(0), true, Vec::new()).is_empty()
+        assert_eq!(
+            super::perf_accepted_object_unwind_frames(&test_regs(0), true, Vec::new()),
+            [] as [u64; 0]
         );
     }
 
@@ -13225,7 +13290,10 @@ mod tests {
         );
         // A non-leaf-only sample with no accepted frames stays empty: the
         // sampled IP is never invented absent the leaf-only predicate.
-        assert!(super::perf_accepted_object_unwind_frames(&regs, false, Vec::new()).is_empty());
+        assert_eq!(
+            super::perf_accepted_object_unwind_frames(&regs, false, Vec::new()),
+            [] as [u64; 0]
+        );
     }
 
     #[test]

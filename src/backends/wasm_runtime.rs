@@ -470,28 +470,58 @@ impl WasmDualLaneSummary {
 struct JsonTable<'a> {
     schema: Vec<String>,
     rows: Vec<&'a Value>,
+    columns: Option<&'a serde_json::Map<String, Value>>,
+    len: usize,
 }
 
 impl<'a> JsonTable<'a> {
     fn parse(value: &'a Value) -> Option<Self> {
         match value {
             Value::Object(object) => {
-                let rows = object.get("data")?.as_array()?;
-                let schema = parse_schema(object.get("schema"));
-                Some(Self {
-                    schema,
-                    rows: rows.iter().collect(),
-                })
+                if let Some(rows) = object.get("data").and_then(Value::as_array) {
+                    let schema = parse_schema(object.get("schema"));
+                    return Some(Self {
+                        schema,
+                        rows: rows.iter().collect(),
+                        columns: None,
+                        len: rows.len(),
+                    });
+                }
+                let len = object
+                    .get("length")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok())
+                    .or_else(|| {
+                        object
+                            .values()
+                            .find_map(|value| value.as_array().map(Vec::len))
+                    })?;
+                if object.values().any(Value::is_array) {
+                    Some(Self {
+                        schema: Vec::new(),
+                        rows: Vec::new(),
+                        columns: Some(object),
+                        len,
+                    })
+                } else {
+                    None
+                }
             }
             Value::Array(rows) => Some(Self {
                 schema: Vec::new(),
                 rows: rows.iter().collect(),
+                columns: None,
+                len: rows.len(),
             }),
             _ => None,
         }
     }
 
-    fn value<'b>(&self, row: &'b Value, name: &str) -> Option<&'b Value> {
+    fn value_at(&self, row_index: usize, name: &str) -> Option<&'a Value> {
+        if let Some(columns) = self.columns {
+            return columns.get(name)?.as_array()?.get(row_index);
+        }
+        let row = self.rows.get(row_index)?;
         if let Value::Object(object) = row
             && let Some(value) = object.get(name)
         {
@@ -504,19 +534,24 @@ impl<'a> JsonTable<'a> {
         }
     }
 
-    fn u64(&self, row: &Value, name: &str) -> Option<u64> {
-        value_as_u64(self.value(row, name)?)
+    fn u64_at(&self, row_index: usize, name: &str) -> Option<u64> {
+        value_as_u64(self.value_at(row_index, name)?)
     }
 
-    fn string(&self, row: &Value, name: &str, strings: &[String]) -> Option<String> {
-        let resolved = resolve_string(self.value(row, name)?, strings);
+    fn string_at(&self, row_index: usize, name: &str, strings: &[String]) -> Option<String> {
+        let resolved = resolve_string(self.value_at(row_index, name)?, strings);
         (!resolved.is_empty()).then_some(resolved)
     }
 
-    fn first_string(&self, row: &Value, names: &[&str], strings: &[String]) -> Option<String> {
+    fn first_string_at(
+        &self,
+        row_index: usize,
+        names: &[&str],
+        strings: &[String],
+    ) -> Option<String> {
         names
             .iter()
-            .find_map(|name| self.string(row, name, strings))
+            .find_map(|name| self.string_at(row_index, name, strings))
     }
 }
 
@@ -652,6 +687,7 @@ struct FrameResolver {
     funcs: Vec<FuncEntry>,
     frames: Vec<FrameEntry>,
     stacks: Vec<StackEntry>,
+    uses_null_prefix: bool,
 }
 
 impl FrameResolver {
@@ -663,30 +699,53 @@ impl FrameResolver {
                 .or_else(|| root.get("stringTable"))
                 .or_else(|| root.get("stringArray")),
         );
+        let resources = table_for(thread, root, "resourceTable")
+            .and_then(JsonTable::parse)
+            .map(|table| {
+                (0..table.len)
+                    .map(|row_index| table.string_at(row_index, "name", &strings))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let funcs = table_for(thread, root, "funcTable")
             .and_then(JsonTable::parse)
             .map(|table| {
-                table
-                    .rows
-                    .iter()
-                    .map(|row| FuncEntry {
-                        name: table
-                            .first_string(
-                                row,
-                                &["name", "functionName", "function", "symbol"],
+                (0..table.len)
+                    .map(|row_index| {
+                        let module = if resources.is_empty() {
+                            table.first_string_at(
+                                row_index,
+                                &["resource", "module", "library", "fileName"],
                                 &strings,
                             )
-                            .unwrap_or_else(|| "<unknown>".to_owned()),
-                        module: table.first_string(
-                            row,
-                            &["resource", "module", "library", "fileName"],
-                            &strings,
-                        ),
-                        component: table.first_string(
-                            row,
-                            &["component", "componentName"],
-                            &strings,
-                        ),
+                        } else {
+                            table
+                                .u64_at(row_index, "resource")
+                                .and_then(|idx| usize::try_from(idx).ok())
+                                .and_then(|idx| resources.get(idx).and_then(Clone::clone))
+                                .or_else(|| {
+                                    table.first_string_at(
+                                        row_index,
+                                        &["module", "library", "fileName"],
+                                        &strings,
+                                    )
+                                })
+                        };
+                        FuncEntry {
+                            name: table
+                                .first_string_at(
+                                    row_index,
+                                    &["name", "functionName", "function", "symbol"],
+                                    &strings,
+                                )
+                                .unwrap_or_else(|| "<unknown>".to_owned()),
+                            module,
+                            component: table.first_string_at(
+                                row_index,
+                                &["component", "componentName"],
+                                &strings,
+                            ),
+                        }
                     })
                     .collect()
             })
@@ -694,18 +753,16 @@ impl FrameResolver {
         let frames = table_for(thread, root, "frameTable")
             .and_then(JsonTable::parse)
             .map(|table| {
-                table
-                    .rows
-                    .iter()
-                    .map(|row| FrameEntry {
+                (0..table.len)
+                    .map(|row_index| FrameEntry {
                         func: table
-                            .u64(row, "func")
-                            .or_else(|| table.u64(row, "function"))
+                            .u64_at(row_index, "func")
+                            .or_else(|| table.u64_at(row_index, "function"))
                             .and_then(|index| usize::try_from(index).ok()),
-                        name: table.first_string(row, &["name", "funcName"], &strings),
-                        module: table.first_string(row, &["module", "resource"], &strings),
-                        component: table.first_string(
-                            row,
+                        name: table.first_string_at(row_index, &["name", "funcName"], &strings),
+                        module: table.first_string_at(row_index, &["module", "resource"], &strings),
+                        component: table.first_string_at(
+                            row_index,
                             &["component", "componentName"],
                             &strings,
                         ),
@@ -713,27 +770,12 @@ impl FrameResolver {
                     .collect()
             })
             .unwrap_or_default();
-        let stacks = table_for(thread, root, "stackTable")
-            .and_then(JsonTable::parse)
-            .map(|table| {
-                table
-                    .rows
-                    .iter()
-                    .map(|row| StackEntry {
-                        frame: table
-                            .u64(row, "frame")
-                            .and_then(|index| usize::try_from(index).ok()),
-                        prefix: table
-                            .u64(row, "prefix")
-                            .and_then(|index| usize::try_from(index).ok()),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (stacks, uses_null_prefix) = parse_stack_table(table_for(thread, root, "stackTable"));
         Self {
             funcs,
             frames,
             stacks,
+            uses_null_prefix,
         }
     }
 
@@ -769,7 +811,11 @@ impl FrameResolver {
             {
                 frames.push(resolved);
             }
-            current = entry.prefix.filter(|prefix| *prefix != 0);
+            current = if self.uses_null_prefix {
+                entry.prefix
+            } else {
+                entry.prefix.filter(|prefix| *prefix != 0)
+            };
         }
         frames.reverse();
         frames
@@ -812,6 +858,32 @@ impl FrameResolver {
             component: func.component.clone(),
         })
     }
+}
+
+fn parse_stack_table(value: Option<&Value>) -> (Vec<StackEntry>, bool) {
+    let mut uses_null_prefix = false;
+    let stacks = value
+        .and_then(JsonTable::parse)
+        .map(|table| {
+            (0..table.len)
+                .map(|row_index| {
+                    let raw_prefix = table.value_at(row_index, "prefix");
+                    if raw_prefix.is_some_and(Value::is_null) {
+                        uses_null_prefix = true;
+                    }
+                    StackEntry {
+                        frame: table
+                            .u64_at(row_index, "frame")
+                            .and_then(|index| usize::try_from(index).ok()),
+                        prefix: raw_prefix
+                            .and_then(value_as_u64)
+                            .and_then(|index| usize::try_from(index).ok()),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (stacks, uses_null_prefix)
 }
 
 fn table_for<'a>(thread: &'a Value, root: &'a Value, key: &str) -> Option<&'a Value> {

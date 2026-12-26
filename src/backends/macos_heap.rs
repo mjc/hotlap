@@ -3,13 +3,10 @@ use std::ffi::OsStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::artifacts::ArtifactLayout;
+use crate::backends::capabilities::{MACOS_HEAP_CAPABILITIES, validate_request_controls};
 use crate::backends::{
     BackendResult, ProfileCompletion, ProfileRequest, ProfileResult, ProfilerBackend,
     WorkloadOutcome,
-};
-use crate::cli::{
-    DEFAULT_PROFILE_DURATION_SECS, DEFAULT_SAMPLE_FREQUENCY, PerfCallGraph, PerfEvent,
-    SymbolizerKind,
 };
 use crate::manifest::{BackendName, RunManifest};
 use crate::process::{CommandOutput, CommandRunner, CommandSpec};
@@ -36,7 +33,7 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
         let graph = layout.raw_profile("memgraph");
         let events = layout.raw_profile("malloc_history");
         let recorded = record_and_capture(self.0, request, &layout, &graph)?;
-        summarize_graph(
+        let heap_summary = summarize_graph(
             self.0,
             &layout,
             &graph,
@@ -51,7 +48,7 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
         artifacts.extend([graph, events, layout.raw_profile("leaks")]);
         let diagnostics =
             completion_diagnostics(recorded.workload_output.status_code, final_cancellation);
-        let manifest = RunManifest {
+        let mut manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
             cwd: std::env::current_dir()?,
@@ -71,20 +68,22 @@ impl<R: CommandRunner> ProfilerBackend for MacosHeapBackend<'_, R> {
             artifacts,
             diagnostics,
         };
-        std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
         let workload_outcome = match recorded.workload_output.status_code {
             Some(status) => WorkloadOutcome::Completed(status),
             None if final_cancellation.is_some() => WorkloadOutcome::Interrupted,
             None => WorkloadOutcome::Incomplete,
         };
+        let completion = ProfileCompletion {
+            recorder_status: recorded.capture_output.status_code,
+            workload: workload_outcome,
+            cancellation_signal: final_cancellation,
+        };
+        crate::capture::CaptureRecord::from_macos_heap(&manifest, &heap_summary, completion)
+            .publish_manifest_and_capture(&layout, &mut manifest)?;
         Ok(ProfileResult {
             layout,
             manifest,
-            completion: ProfileCompletion {
-                recorder_status: recorded.capture_output.status_code,
-                workload: workload_outcome,
-                cancellation_signal: final_cancellation,
-            },
+            completion,
         })
     }
 }
@@ -277,7 +276,7 @@ fn summarize_graph(
     graph: &std::path::Path,
     events: &std::path::Path,
     capture_stderr: &[u8],
-) -> BackendResult<()> {
+) -> BackendResult<HeapProfileSummary> {
     let history = runner.run(
         &CommandSpec::new("malloc_history")
             .finalization()
@@ -330,7 +329,7 @@ fn summarize_graph(
             "{totals}temporary memory allocations: {temporary} (process-wide adjacent ALLOC/FREE pairs)\nleaks reported: {leaked} bytes\n"
         ),
     )?;
-    Ok(())
+    Ok(summary)
 }
 
 fn leaked_bytes(report: &str, status: Option<i32>) -> BackendResult<u64> {
@@ -354,25 +353,7 @@ fn leaked_bytes(report: &str, status: Option<i32>) -> BackendResult<u64> {
 }
 
 fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {
-    let unsupported = if request.frequency != DEFAULT_SAMPLE_FREQUENCY {
-        Some("--frequency")
-    } else if request.event != PerfEvent::Default {
-        Some("--event")
-    } else if request.call_graph != PerfCallGraph::Dwarf {
-        Some("--call-graph")
-    } else if request.symbolizer != SymbolizerKind::RustAddr2line {
-        Some("--symbolizer")
-    } else if request.duration_secs != DEFAULT_PROFILE_DURATION_SECS {
-        Some("--duration-secs")
-    } else if request.offcpu_method.is_some() {
-        Some("--offcpu-method")
-    } else {
-        None
-    };
-    if let Some(control) = unsupported {
-        return Err(format!("macos_malloc_history does not support overriding {control}").into());
-    }
-    Ok(())
+    validate_request_controls(request, MACOS_HEAP_CAPABILITIES)
 }
 
 fn now_ms() -> u128 {
@@ -689,7 +670,7 @@ mod tests {
                 .profile(&request)
                 .unwrap_err();
             assert!(error.to_string().contains(expected), "{error}");
-            assert!(runner.0.into_inner().unwrap().is_empty());
+            assert_eq!(runner.0.into_inner().unwrap(), [] as [String; 0]);
             assert!(
                 stale.iter().all(|path| path.exists()),
                 "wiped existing output directory for {expected}"

@@ -6,7 +6,11 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 output=${1:?usage: generate-perf-parity OUTPUT_DIRECTORY}
 perf=${PERF_BIN:-perf}
 mkdir -p "$output"
+# Link with GNU BFD so PT_LOAD keeps p_vaddr == p_offset. rustc's default LLD
+# packs segments with p_vaddr != p_offset, which triggers a perf/libdwfl base
+# offset bug that Hotlap intentionally fixes (see src/perfdata/unwind.rs).
 rustc -C opt-level=2 -C debuginfo=2 -C force-frame-pointers=yes \
+    -C link-arg=-fuse-ld=bfd \
     "$repo/scripts/oracle/workload.rs" -o "$output/workload"
 for mode in dwarf fp; do
     callgraph=$mode

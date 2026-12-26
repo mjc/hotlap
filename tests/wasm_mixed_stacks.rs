@@ -232,7 +232,7 @@ fn embedded_engine_without_guest_hooks_reports_clean_fallback() {
     assert_eq!(summary.coverage.guest_weight, 0);
     assert_eq!(summary.coverage.host_native_weight, 3);
     assert_eq!(summary.coverage.runtime_weight, 3);
-    assert!(summary.guest_modules.is_empty());
+    assert_eq!(summary.guest_modules, []);
     assert!(
         summary
             .coverage
@@ -284,7 +284,7 @@ fn empty_input_is_empty_and_renderable() {
     assert_eq!(summary.malformed_lines, 0);
     assert_eq!(summary.exclusive, WasmDomainWeights::default());
     assert_eq!(summary.inclusive, WasmDomainWeights::default());
-    assert!(summary.guest_modules.is_empty());
+    assert_eq!(summary.guest_modules, []);
     assert_eq!(summary.transitions, WasmTransitionSummary::default());
     assert!(!summary.coverage.guest_hooks_detected);
 

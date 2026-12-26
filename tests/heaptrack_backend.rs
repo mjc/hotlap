@@ -150,7 +150,7 @@ fn heaptrack_backend_preflights_heaptrack_print_before_launch() {
         .expect_err("missing heaptrack_print");
 
     assert!(error.to_string().contains("heaptrack_print"));
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
     assert!(!root.path().join("heap/profile.raw.heaptrack").exists());
     assert_eq!(
         std::fs::read_to_string(out.join("run.json")).expect("preserved run.json"),
@@ -290,7 +290,7 @@ fn heaptrack_backend_rejects_unsupported_controls_and_preserves_existing_artifac
             "previous run"
         );
     }
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 struct NonzeroHeaptrackRunner {

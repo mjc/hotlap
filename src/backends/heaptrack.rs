@@ -1,12 +1,11 @@
+mod attach;
+
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::artifacts::ArtifactLayout;
+use crate::backends::capabilities::{HEAPTRACK_CAPABILITIES, validate_request_controls};
 use crate::backends::{BackendResult, ProfileRequest, ProfileResult, ProfilerBackend};
-use crate::cli::{
-    DEFAULT_PROFILE_DURATION_SECS, DEFAULT_SAMPLE_FREQUENCY, PerfCallGraph, PerfEvent,
-    SymbolizerKind,
-};
 use crate::manifest::{BackendName, RunManifest};
 use crate::parsers::heaptrack::{parse_heaptrack_summary, render_heaptrack_summary_text};
 use crate::process::CommandRunner;
@@ -53,6 +52,9 @@ where
         validate_controls(request)?;
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
+        if request.pid.is_some() {
+            return attach::profile_attach(self.runner, request, &layout, started_at_unix_ms);
+        }
         let tool_versions = resolve_required_tools(self.runner, &[HEAPTRACK, HEAPTRACK_PRINT])?;
         layout.prepare()?;
 
@@ -116,7 +118,7 @@ where
         )?;
         write_tool_errors(&layout, output.status_code, &output.stderr, recorder_failed)?;
 
-        let manifest = RunManifest {
+        let mut manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
             cwd: std::env::current_dir()?,
@@ -140,42 +142,23 @@ where
             },
             diagnostics: heaptrack_diagnostics(output.status_code, recorder_failed),
         };
-        std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+        let completion = super::ProfileCompletion::from_recorder(
+            output.status_code,
+            self.runner.cancellation_signal(),
+        );
+        crate::capture::CaptureRecord::from_heaptrack(&manifest, &heap_summary, completion)
+            .publish_manifest_and_capture(&layout, &mut manifest)?;
 
         Ok(ProfileResult {
-            completion: super::ProfileCompletion::from_recorder(
-                output.status_code,
-                self.runner.cancellation_signal(),
-            ),
             layout,
             manifest,
+            completion,
         })
     }
 }
 
 fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {
-    request.ensure_command_target("heaptrack")?;
-    let unsupported = if request.frequency != DEFAULT_SAMPLE_FREQUENCY {
-        Some("--frequency")
-    } else if request.event != PerfEvent::Default {
-        Some("--event")
-    } else if request.call_graph != PerfCallGraph::Dwarf {
-        Some("--call-graph")
-    } else if request.symbols {
-        Some("--symbols")
-    } else if request.symbolizer != SymbolizerKind::RustAddr2line {
-        Some("--symbolizer")
-    } else if request.duration_secs != DEFAULT_PROFILE_DURATION_SECS {
-        Some("--duration-secs")
-    } else if request.offcpu_method.is_some() {
-        Some("--offcpu-method")
-    } else {
-        None
-    };
-    if let Some(control) = unsupported {
-        return Err(format!("heaptrack does not support overriding {control}").into());
-    }
-    Ok(())
+    validate_request_controls(request, HEAPTRACK_CAPABILITIES)
 }
 
 fn write_tool_errors(

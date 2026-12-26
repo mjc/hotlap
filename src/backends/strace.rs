@@ -2,11 +2,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::artifacts::ArtifactLayout;
+use crate::backends::capabilities::{STRACE_CAPABILITIES, validate_request_controls};
 use crate::backends::{BackendResult, ProfileRequest, ProfileResult, ProfilerBackend};
-use crate::cli::{
-    DEFAULT_PROFILE_DURATION_SECS, DEFAULT_SAMPLE_FREQUENCY, PerfCallGraph, PerfEvent,
-    SymbolizerKind,
-};
 use crate::manifest::{BackendName, RunManifest};
 use crate::parsers::strace::{parse_strace_summary, render_strace_summary_text};
 use crate::process::CommandRunner;
@@ -118,7 +115,7 @@ where
             ));
         }
 
-        let manifest = RunManifest {
+        let mut manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
             cwd: std::env::current_dir()?,
@@ -142,42 +139,28 @@ where
             },
             diagnostics,
         };
-        std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+        let completion = super::ProfileCompletion::from_recorder(
+            output.status_code,
+            self.runner.cancellation_signal(),
+        );
+        crate::capture::CaptureRecord::from_strace(
+            &manifest,
+            summary.total_calls,
+            summary.total_seconds,
+            completion,
+        )
+        .publish_manifest_and_capture(&layout, &mut manifest)?;
 
         Ok(ProfileResult {
-            completion: super::ProfileCompletion::from_recorder(
-                output.status_code,
-                self.runner.cancellation_signal(),
-            ),
             layout,
             manifest,
+            completion,
         })
     }
 }
 
 fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {
-    request.ensure_command_target("strace")?;
-    let unsupported = if request.frequency != DEFAULT_SAMPLE_FREQUENCY {
-        Some("--frequency")
-    } else if request.event != PerfEvent::Default {
-        Some("--event")
-    } else if request.call_graph != PerfCallGraph::Dwarf {
-        Some("--call-graph")
-    } else if request.symbols {
-        Some("--symbols")
-    } else if request.symbolizer != SymbolizerKind::RustAddr2line {
-        Some("--symbolizer")
-    } else if request.duration_secs != DEFAULT_PROFILE_DURATION_SECS {
-        Some("--duration-secs")
-    } else if request.offcpu_method.is_some() {
-        Some("--offcpu-method")
-    } else {
-        None
-    };
-    if let Some(control) = unsupported {
-        return Err(format!("strace does not support overriding {control}").into());
-    }
-    Ok(())
+    validate_request_controls(request, STRACE_CAPABILITIES)
 }
 
 fn is_non_empty_file(path: &Path) -> bool {

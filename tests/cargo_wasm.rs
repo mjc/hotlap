@@ -350,7 +350,7 @@ fn ignores_non_custom_sections() {
     let sections = scan_wasm_sections(&bytes).expect("valid section framing");
 
     assert!(!sections.has_name);
-    assert!(sections.debug_sections.is_empty());
+    assert_eq!(sections.debug_sections, Vec::<String>::new());
 }
 
 #[test]
@@ -370,7 +370,7 @@ fn warns_for_stripped_modules_but_not_dev_builds() {
     assert_eq!(warnings.len(), 2, "{warnings:?}");
     assert!(warnings[0].contains("name"), "{warnings:?}");
     assert!(warnings[1].contains(".debug_"), "{warnings:?}");
-    assert!(wasm_section_warnings(&sections, true).is_empty());
+    assert_eq!(wasm_section_warnings(&sections, true), Vec::<String>::new());
 }
 
 #[test]
@@ -378,7 +378,10 @@ fn named_modules_with_debug_sections_have_no_warnings() {
     let sections = scan_wasm_sections(&wasm_with_custom_sections(&["name", ".debug_info"]))
         .expect("valid wasm");
 
-    assert!(wasm_section_warnings(&sections, false).is_empty());
+    assert_eq!(
+        wasm_section_warnings(&sections, false),
+        Vec::<String>::new()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -580,5 +583,5 @@ fn rejects_missing_wasm_debug_sidecar_before_building() {
         "{error}"
     );
     assert!(error.to_string().contains("does not exist"), "{error}");
-    assert!(runner.commands().is_empty());
+    assert_eq!(runner.commands(), []);
 }

@@ -54,7 +54,10 @@ fn profile_summary_does_not_invent_timing_and_rejects_zero_bucket_width() {
     };
     let summary = summarize_perf_summary(&input, 1_000, 1).unwrap();
     assert_eq!(summary.timeline.duration_ns, None);
-    assert!(summary.timeline.buckets.is_empty());
+    assert_eq!(
+        summary.timeline.buckets,
+        [] as [hotlap::summary::timeline::TimelineBucket; 0]
+    );
     assert_eq!(summary.timeline.untimed_samples, 1);
     assert!(summarize_perf_summary(&input, 0, 1).is_err());
 }

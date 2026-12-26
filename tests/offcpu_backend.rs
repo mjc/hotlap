@@ -297,7 +297,7 @@ fn offcpu_backend_rejects_cpu_clock_as_an_offcpu_measurement() {
         .profile(&request)
         .expect_err("CPU-clock cannot measure off-CPU waits");
     assert!(error.to_string().contains("on-CPU"));
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -333,7 +333,7 @@ fn offcpu_backend_rejects_attach_workflows() {
         error.to_string(),
         "offcpu currently supports command-driven workflows only"
     );
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
     assert!(!root.path().join("offcpu").exists());
 }
 
@@ -426,7 +426,7 @@ fn offcpu_backend_rejects_unsupported_controls_and_preserves_existing_artifacts(
             "previous run"
         );
     }
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 #[derive(Default)]

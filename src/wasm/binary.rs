@@ -9,6 +9,8 @@ use super::WasmSymbolizeError;
 
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
 const WASM_VERSION: u32 = 1;
+const WASM_COMPONENT_VERSION: u32 = 0x0001_000d;
+const COMPONENT_CORE_MODULE_SECTION_ID: u8 = 1;
 
 /// Upper bound on sections in one module.
 const MAX_SECTIONS: usize = 4096;
@@ -196,6 +198,18 @@ pub fn inspect_wasm_bytes(bytes: &[u8]) -> Result<WasmModuleInfo, WasmSymbolizeE
         return Err(WasmSymbolizeError::InvalidMagic);
     }
     let version = reader.read_u32_le()?;
+    if version == WASM_COMPONENT_VERSION {
+        let Some(core_module) = extract_largest_component_core_module(bytes)? else {
+            return Err(WasmSymbolizeError::InvalidSection {
+                id: COMPONENT_CORE_MODULE_SECTION_ID,
+                message: "WebAssembly component contains no embedded core module",
+            });
+        };
+        let mut info = inspect_wasm_bytes(core_module)?;
+        info.byte_len = bytes.len();
+        info.content_hash = blake3::hash(bytes).to_hex().to_string();
+        return Ok(info);
+    }
     if version != WASM_VERSION {
         return Err(WasmSymbolizeError::UnsupportedVersion { version });
     }
@@ -289,6 +303,41 @@ pub fn inspect_wasm_bytes(bytes: &[u8]) -> Result<WasmModuleInfo, WasmSymbolizeE
 /// is malformed.
 pub fn inspect_wasm_path(path: &Path) -> Result<WasmModuleInfo, WasmSymbolizeError> {
     inspect_wasm_bytes(&std::fs::read(path)?)
+}
+
+fn extract_largest_component_core_module(
+    bytes: &[u8],
+) -> Result<Option<&[u8]>, WasmSymbolizeError> {
+    let mut reader = Reader::new(bytes);
+    let _magic = reader.read_bytes(4)?;
+    let _version = reader.read_u32_le()?;
+    let mut best: Option<&[u8]> = None;
+    let mut section_count = 0_usize;
+    while reader.remaining() > 0 {
+        section_count += 1;
+        if section_count > MAX_SECTIONS {
+            return Err(WasmSymbolizeError::InvalidSection {
+                id: 0,
+                message: "too many component sections",
+            });
+        }
+        let id = reader.read_u8()?;
+        let size = reader.read_var_u32()?;
+        let len = usize::try_from(size).map_err(|_| WasmSymbolizeError::InvalidSection {
+            id,
+            message: "component section size does not fit in memory",
+        })?;
+        let payload = reader.read_bytes(len)?;
+        if id == COMPONENT_CORE_MODULE_SECTION_ID
+            && payload.len() >= 8
+            && &payload[..4] == WASM_MAGIC
+            && u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) == WASM_VERSION
+            && best.is_none_or(|prev| payload.len() > prev.len())
+        {
+            best = Some(payload);
+        }
+    }
+    Ok(best)
 }
 
 #[derive(Default)]

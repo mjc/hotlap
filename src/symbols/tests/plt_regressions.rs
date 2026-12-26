@@ -292,13 +292,13 @@ fn plt_relocations_with_empty_linked_strings_retain_header_without_entries() {
                 .any(|symbol| symbol.name() == Ok("regular_function")
                     && symbol.kind() == object::SymbolKind::Text)
         );
-        assert!(
-            !object
+        assert_ne!(
+            object
                 .section_by_name(".strtab")
                 .expect("regular strings")
                 .data()
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            [] as [u8; 0]
         );
         let plt = object.section_by_name(".plt").expect("PLT section");
         assert_eq!(plt.size(), 16);
@@ -362,7 +362,7 @@ fn nonempty_plt_without_accepted_symbol_rows_has_no_synthetic_header() {
         .0;
 
     let index = PerfObjectSymbolIndex::from_object_bytes(&bytes);
-    assert!(index.candidates.is_empty());
+    assert_eq!(index.candidates, [] as [super::PerfSymbolCandidate; 0]);
     assert_eq!(candidate_at_file_offset(&index, plt_offset), None);
 }
 

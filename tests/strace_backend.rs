@@ -197,7 +197,7 @@ fn strace_backend_rejects_unsupported_controls_and_preserves_existing_artifacts(
             "previous run"
         );
     }
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 struct NonzeroStraceRunner {

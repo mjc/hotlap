@@ -131,7 +131,7 @@ fn wasm_modules_have_valid_section_layouts() {
         wasm_module_memory_grow(),
     ] {
         let sections = wasm_sections(&module);
-        assert!(!sections.is_empty());
+        assert_ne!(sections, []);
         for pair in sections.windows(2) {
             if pair[0].id != 0 && pair[1].id != 0 {
                 assert!(
@@ -198,7 +198,7 @@ fn wasm_dwarf_sections_round_trip() {
 fn stripped_module_is_the_negative_control() {
     let stripped = wasm_module_stripped();
     assert!(is_stripped_control(&stripped));
-    assert!(wasm_custom_sections(&stripped).is_empty());
+    assert_eq!(wasm_custom_sections(&stripped), []);
     assert!(
         wasm_sections(&stripped)
             .iter()
@@ -217,7 +217,7 @@ fn memory_grow_module_exports_memory_and_uses_the_grow_opcode() {
         .map(|section| section.id)
         .collect();
     assert_eq!(ids, [1, 3, 5, 7, 10]);
-    assert!(wasm_custom_sections(&module).is_empty());
+    assert_eq!(wasm_custom_sections(&module), []);
     let body = &module[module
         .windows(9)
         .position(|window| window == [0x00, 0x41, 0x01, 0x40, 0x00, 0x1a, 0x3f, 0x00, 0x0b])

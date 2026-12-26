@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 
 pub const RUN_JSON: &str = "run.json";
+pub const CAPTURE_JSON: &str = "capture.json";
 pub const STDOUT_LOG: &str = "stdout.log";
 pub const STDERR_LOG: &str = "stderr.log";
 pub const COMMAND_TXT: &str = "command.txt";
@@ -47,6 +48,7 @@ impl ArtifactLayout {
                 && !matches!(
                     name,
                     RUN_JSON
+                        | CAPTURE_JSON
                         | STDOUT_LOG
                         | STDERR_LOG
                         | COMMAND_TXT
@@ -76,6 +78,11 @@ impl ArtifactLayout {
     #[must_use]
     pub fn run_json(&self) -> PathBuf {
         self.root.join(RUN_JSON)
+    }
+
+    #[must_use]
+    pub fn capture_json(&self) -> PathBuf {
+        self.root.join(CAPTURE_JSON)
     }
 
     #[must_use]

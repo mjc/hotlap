@@ -1,6 +1,8 @@
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 
+use crate::folded::deannotate;
+
 const DEFAULT_IMAGE_WIDTH: usize = 1200;
 const DEFAULT_FRAME_HEIGHT: usize = 16;
 const DEFAULT_FONT_SIZE: usize = 12;
@@ -777,7 +779,7 @@ var searchcolor = "{searchcolor_js}";
                 decoded = crate::folded::task_frame_text(frame.function);
                 &decoded
             } else {
-                deannotate(frame.function)
+                crate::folded::deannotate(frame.function)
             };
             let samples_txt = format_grouped_samples(samples, options.factor);
             title_buf.clear();
@@ -1353,15 +1355,6 @@ var searchcolor = "{searchcolor_js}";
     }
 
     writeln!(writer, "</svg>\n</svg>")
-}
-
-fn deannotate(function: &str) -> &str {
-    for suffix in ["_[k]", "_[w]", "_[i]", "_[j]"] {
-        if let Some(stripped) = function.strip_suffix(suffix) {
-            return stripped;
-        }
-    }
-    function
 }
 
 fn frame_color(

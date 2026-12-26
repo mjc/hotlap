@@ -6,10 +6,7 @@ use serde::Serialize;
 use crate::artifacts::ArtifactLayout;
 use crate::backends::linux_perf::{PerfRecordTarget, build_perf_record_command};
 use crate::backends::{BackendResult, ProfileRequest, ProfileResult, ProfilerBackend};
-use crate::cli::{
-    DEFAULT_PROFILE_DURATION_SECS, DEFAULT_SAMPLE_FREQUENCY, PerfCallGraph, PerfEvent, ProfileKind,
-    SymbolizerKind,
-};
+use crate::cli::{PerfEvent, ProfileKind};
 use crate::flamegraph::{BuiltinFlamegraphRenderer, FlamegraphRenderer, FlamegraphRequest};
 use crate::manifest::{BackendName, RunManifest};
 use crate::parsers::bpftrace::collapse_offcpu;
@@ -238,7 +235,7 @@ where
         }
         std::fs::write(layout.tool_errors_log(), "")?;
 
-        let manifest = RunManifest {
+        let mut manifest = RunManifest {
             name: request.name.clone(),
             command: request.command.clone(),
             cwd: std::env::current_dir()?,
@@ -266,25 +263,15 @@ where
                 }
                 artifacts
             },
-            diagnostics: {
-                let mut diagnostics = vec![format!("offcpu method: {}", method.summary_label())];
-                if request.kind == ProfileKind::Async {
-                    diagnostics.push(format!(
-                        "scope: {} ({})",
-                        super::ASYNC_OS_THREADS_SCOPE,
-                        super::ASYNC_OS_THREADS_SCOPE_NOTE
-                    ));
-                }
-                if run.completion.workload != super::WorkloadOutcome::Unobserved {
-                    diagnostics.push(format!(
-                        "workload outcome: {}",
-                        run.completion.workload.as_str()
-                    ));
-                }
-                diagnostics
-            },
+            diagnostics: offcpu_diagnostics(method, request.kind, run.completion.workload),
         };
-        std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+        crate::capture::CaptureRecord::from_offcpu(
+            &manifest,
+            method.summary_label(),
+            &run.summary_json,
+            run.completion,
+        )
+        .publish_manifest_and_capture(&layout, &mut manifest)?;
 
         Ok(ProfileResult {
             completion: run.completion,
@@ -292,6 +279,25 @@ where
             manifest,
         })
     }
+}
+
+fn offcpu_diagnostics(
+    method: OffcpuMethod,
+    kind: ProfileKind,
+    workload: super::WorkloadOutcome,
+) -> Vec<String> {
+    let mut diagnostics = vec![format!("offcpu method: {}", method.summary_label())];
+    if kind == ProfileKind::Async {
+        diagnostics.push(format!(
+            "scope: {} ({})",
+            super::ASYNC_OS_THREADS_SCOPE,
+            super::ASYNC_OS_THREADS_SCOPE_NOTE
+        ));
+    }
+    if workload != super::WorkloadOutcome::Unobserved {
+        diagnostics.push(format!("workload outcome: {}", workload.as_str()));
+    }
+    diagnostics
 }
 
 impl<R> OffcpuBackend<'_, R>
@@ -524,38 +530,17 @@ fn folded_offcpu_run(
 }
 
 fn validate_controls(request: &ProfileRequest) -> BackendResult<OffcpuMethod> {
-    ensure_command_workflow(request)?;
     let method = request.offcpu_method.unwrap_or(OffcpuMethod::PerfSched);
     if method == OffcpuMethod::PerfCpuClock {
+        ensure_command_workflow(request)?;
         return Err(
             "cpu-clock measures on-CPU execution; use perf-sched or bpftrace for off-CPU waits"
                 .into(),
         );
     }
-    let unsupported = if request.frequency != DEFAULT_SAMPLE_FREQUENCY {
-        Some("--frequency")
-    } else if request.event != PerfEvent::Default {
-        Some("--event")
-    } else if request.call_graph != PerfCallGraph::Dwarf {
-        Some("--call-graph")
-    } else if matches!(request.kind, ProfileKind::Offcpu | ProfileKind::Async) && !request.symbols {
-        Some("--no-symbols")
-    } else if request.symbolizer != SymbolizerKind::RustAddr2line {
-        Some("--symbolizer")
-    } else if method == OffcpuMethod::PerfSched
-        && request.duration_secs != DEFAULT_PROFILE_DURATION_SECS
-    {
-        Some("--duration-secs")
-    } else {
-        None
-    };
-    if let Some(control) = unsupported {
-        return Err(format!(
-            "offcpu ({}) does not support overriding {control}",
-            method.summary_label()
-        )
-        .into());
-    }
+    let mut caps = crate::backends::capabilities::linux_offcpu_capabilities(method);
+    caps.supports_no_symbols = !matches!(request.kind, ProfileKind::Offcpu | ProfileKind::Async);
+    crate::backends::capabilities::validate_request_controls(request, caps)?;
     Ok(method)
 }
 

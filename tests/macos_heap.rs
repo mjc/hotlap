@@ -833,7 +833,7 @@ int main(int argc, char **argv) {
         );
         // CliWriter suppresses terminal stdout after parent cancellation while
         // finalization still writes run.json, summary.json, and raw artifacts.
-        assert!(output.stdout.is_empty());
+        assert_eq!(output.stdout, [] as [u8; 0]);
         let cancel_run: serde_json::Value =
             serde_json::from_slice(&std::fs::read(out_cancel_graph.join("run.json")).unwrap())
                 .unwrap();

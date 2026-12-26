@@ -168,8 +168,34 @@ fn detects_tokio_unstable_in_rustflags_and_encoded_rustflags() {
     assert!(!env_enables_tokio_unstable(None, None));
 }
 
+const ISOLATED_CARGO_HOME_ENV: &str = "HOTLAP_TEST_ISOLATED_CARGO_HOME";
+
+fn in_isolated_cargo_home(test_name: &str) -> bool {
+    if std::env::var_os(ISOLATED_CARGO_HOME_ENV).is_some() {
+        return true;
+    }
+    let cargo_home = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(exe)
+        .args(["--exact", test_name])
+        .env(ISOLATED_CARGO_HOME_ENV, "1")
+        .env("CARGO_HOME", cargo_home.path())
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "isolated CARGO_HOME child test '{test_name}' failed: {status}"
+    );
+    false
+}
+
 #[test]
 fn cargo_config_rustflags_ignores_comments_and_other_targets_and_walks_ancestors() {
+    if !in_isolated_cargo_home(
+        "cargo_config_rustflags_ignores_comments_and_other_targets_and_walks_ancestors",
+    ) {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     let member = root.path().join("crates/app");
     std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
@@ -413,7 +439,7 @@ fn cli_accepts_async_backend_and_console_addr_without_command() {
         Some("http://127.0.0.1:6669")
     );
     assert!(invocation.symbols);
-    assert!(invocation.command.is_empty());
+    assert_eq!(invocation.command, [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -464,7 +490,7 @@ fn cli_rejects_async_flags_on_non_async_kind_and_conflicting_options() {
     let error = hotlap::run_parsed_cli_with_runner_on_platform(bad_uri, &runner, "linux")
         .expect_err("https attach must fail");
     assert!(error.to_string().contains("TLS"));
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 fn run_isolated_without_tokio_console_bind(test_name: &str) -> bool {
@@ -604,7 +630,7 @@ fn explicit_tokio_console_backend_explains_missing_feature() {
     let error = hotlap::run_parsed_cli_with_runner_on_platform(cli, &runner, "linux")
         .expect_err("explicit tokio-console must fail without feature");
     assert!(error.to_string().contains("--features tokio-console"));
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -766,12 +792,12 @@ fn cargo_async_tokio_console_addr_attaches_without_building() {
         .into_profile_invocation(&runner)
         .expect("attach invocation");
     assert_eq!(invocation.kind, ProfileKind::Async);
-    assert!(invocation.command.is_empty());
+    assert_eq!(invocation.command, [] as [std::string::String; 0]);
     assert_eq!(
         invocation.tokio_console_addr.as_deref(),
         Some("http://127.0.0.1:6669")
     );
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -806,10 +832,14 @@ fn async_endpoint_flag_aliases_tokio_console_addr() {
         Some("http://127.0.0.1:6669")
     );
     let collectors = hotlap::backends::async_collectors();
-    #[cfg(feature = "tokio-console")]
-    assert_eq!(collectors.len(), 1);
-    #[cfg(not(feature = "tokio-console"))]
-    assert!(collectors.is_empty());
+    let has_tokio_console = collectors
+        .iter()
+        .any(|c| c.backend_choice() == hotlap::cli::AsyncBackendChoice::TokioConsole);
+    let has_hstl = collectors
+        .iter()
+        .any(|c| c.backend_choice() == hotlap::cli::AsyncBackendChoice::Hstl);
+    assert!(has_hstl);
+    assert_eq!(has_tokio_console, cfg!(feature = "tokio-console"));
 }
 
 #[test]
@@ -830,7 +860,7 @@ fn with_os_threads_rejects_non_async_and_missing_command() {
     let err = hotlap::run_parsed_cli_with_runner_on_platform(attach, &runner, "linux")
         .expect_err("attach --with-os-threads must fail");
     assert!(err.to_string().contains("requires a workload command"));
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [std::string::String; 0]);
 }
 
 #[test]
@@ -850,12 +880,15 @@ fn cargo_async_with_target_and_tokio_console_addr_does_not_skip_build() {
     let err = cmd
         .into_profile_invocation(&runner)
         .expect_err("explicit --target must not silently attach without building");
-    assert!(!err.to_string().is_empty());
+    assert_ne!(err.to_string(), "");
 }
 
 #[test]
 fn quoted_target_rustflags_select_the_active_triple() {
     use hotlap::backends::async_runtime::config_enables_tokio_unstable_for_target;
+    if !in_isolated_cargo_home("quoted_target_rustflags_select_the_active_triple") {
+        return;
+    }
     let root = tempfile::tempdir().unwrap();
     std::fs::create_dir(root.path().join(".cargo")).unwrap();
     for quote in ["'", "\""] {
@@ -949,7 +982,7 @@ fn dual_linux_uses_bpftrace_by_default_and_accepts_an_explicit_override() {
                 .to_string();
         if method == Some("perf-sched") {
             assert!(error.contains("no folded stacks"), "{error}");
-            assert!(runner.programs().is_empty());
+            assert_eq!(runner.programs(), [] as [&str; 0]);
         } else {
             assert!(error.contains("nonzero"), "{error}");
             assert_eq!(runner.programs(), ["bpftrace"]);
@@ -979,7 +1012,7 @@ fn dual_rejects_an_occupied_hostname_before_starting_recorders() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("already"), "{error}");
-    assert!(runner.programs().is_empty());
+    assert_eq!(runner.programs(), [] as [&str; 0]);
 }
 
 #[cfg(feature = "tokio-console")]

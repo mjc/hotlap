@@ -51,7 +51,7 @@ fn installed_binary_version_flags_report_package_version() {
                 "{binary} {flag}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert!(output.stderr.is_empty());
+            assert_eq!(output.stderr, [] as [u8; 0]);
             let stdout = String::from_utf8(output.stdout).unwrap();
             assert_eq!(
                 stdout,
@@ -76,7 +76,7 @@ fn installed_binary_version_flags_report_package_version() {
             "cargo hotlap {flag}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(output.stderr.is_empty());
+        assert_eq!(output.stderr, [] as [u8; 0]);
         assert_eq!(
             String::from_utf8(output.stdout).unwrap(),
             format!("cargo-hotlap {}\n", env!("CARGO_PKG_VERSION"))
@@ -298,9 +298,9 @@ fn parses_profile_process_attach_options() {
     match cli.command {
         CliCommand::Profile(profile) => {
             assert_eq!(profile.pid, Some(99));
-            assert!(profile.tids.is_empty());
+            assert_eq!(profile.tids, [] as [u32; 0]);
             assert_eq!(profile.duration_secs, 15);
-            assert!(profile.command.is_empty());
+            assert_eq!(profile.command, [] as [std::string::String; 0]);
         }
         other => panic!("expected profile command, got {other:?}"),
     }
@@ -324,7 +324,7 @@ fn parses_profile_thread_attach_options() {
             assert_eq!(profile.pid, None);
             assert_eq!(profile.tids, vec![101, 102, 103]);
             assert_eq!(profile.duration_secs, 5);
-            assert!(profile.command.is_empty());
+            assert_eq!(profile.command, [] as [std::string::String; 0]);
         }
         other => panic!("expected profile command, got {other:?}"),
     }
@@ -345,9 +345,9 @@ fn parses_profile_threads_of_pid_option() {
         CliCommand::Profile(profile) => {
             assert_eq!(profile.pid, None);
             assert_eq!(profile.threads_of_pid, Some(99));
-            assert!(profile.tids.is_empty());
+            assert_eq!(profile.tids, [] as [u32; 0]);
             assert_eq!(profile.duration_secs, 10);
-            assert!(profile.command.is_empty());
+            assert_eq!(profile.command, [] as [std::string::String; 0]);
         }
         other => panic!("expected profile command, got {other:?}"),
     }
@@ -391,7 +391,7 @@ fn top_level_cpu_accepts_threads_of_pid() {
     assert_eq!(profile.kind, ProfileKind::Cpu);
     assert_eq!(profile.threads_of_pid, Some(99));
     assert_eq!(profile.duration_secs, 10);
-    assert!(profile.command.is_empty());
+    assert_eq!(profile.command, [] as [std::string::String; 0]);
 }
 
 #[test]

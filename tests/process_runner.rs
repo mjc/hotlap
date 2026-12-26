@@ -335,8 +335,8 @@ fn real_runner_can_run_interactive_commands_without_capturing_output() {
         .expect("interactive command");
 
     assert_eq!(output.status_code, Some(0));
-    assert!(output.stdout.is_empty());
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    assert_eq!(output.stderr, [] as [u8; 0]);
 }
 
 #[test]
@@ -351,7 +351,7 @@ fn real_runner_can_inherit_stderr_while_capturing_stdout() {
 
     assert_eq!(output.status_code, Some(0));
     assert_eq!(output.stdout, b"out");
-    assert!(output.stderr.is_empty());
+    assert_eq!(output.stderr, [] as [u8; 0]);
 }
 
 #[cfg(unix)]

@@ -122,7 +122,7 @@ fn assert_native_parity(data: &Path, home: &Path, expected: &[&str]) {
             "{}",
             String::from_utf8_lossy(&native_folded.stderr)
         );
-        assert!(!native_folded.stdout.is_empty());
+        assert_ne!(native_folded.stdout, [] as [u8; 0]);
         for symbolizer in ["rust-addr2line", "addr2line"] {
             for (command, reference) in [
                 ("perf-script", script.as_bytes()),

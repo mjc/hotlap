@@ -1,5 +1,5 @@
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use std::path::PathBuf;
 
@@ -11,6 +11,9 @@ pub const DEFAULT_PROFILE_DURATION_SECS: u32 = 3600;
 #[derive(Debug, Parser)]
 #[command(name = "hotlap", version)]
 #[command(about = "Profile any application with the appropriate native OS tools")]
+#[command(
+    after_help = "Supported platforms: Linux and macOS.\n\nExamples:\n  hotlap cpu -- ./target/release/app   Launch and profile a command\n  hotlap cpu --pid 4242                Attach to a running process\n  hotlap analyze hotlap-runs/latest     Inspect a recorded run\n\nRuns are written to hotlap-runs/latest unless --out is given."
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: CliCommand,
@@ -28,17 +31,25 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
+    /// Allocations, peak heap, and leaks (alias: heap); launch or attach by PID on Linux.
     #[command(alias = "heap")]
     Memory(RunArgs),
+    /// CPU hotspots and call paths; launch a command or attach by PID/TID.
     Cpu(RunArgs),
+    /// Blocked/waiting threads and scheduler delays (perf sched/bpftrace, System Trace).
     Offcpu(RunArgs),
+    /// Syscall counts and duration (alias: syscalls); strace or System Trace.
     #[command(alias = "syscalls")]
     Latency(RunArgs),
-    /// Profile async worker-thread scheduling (or task-level runtime metrics when enabled).
+    /// OS worker threads, tokio-console task lanes, or both (--with-os-threads).
     Async(RunArgs),
+    /// Unified entrypoint via --kind (cpu, memory/heap, offcpu, latency/syscalls, async).
     Profile(ProfileArgs),
-    /// Report hotspots and category coverage from an Inferno flamegraph SVG.
+    /// Report hotspots and category coverage from runs, folded stacks, or legacy SVGs.
+    ///
+    /// Modes: full report (default when omitted), top, search, syscalls, summary, diff.
     Analyze(FlamegraphReportArgs),
+    /// Low-level offline folding, rendering, parsing, and summarization commands.
     Plumbing {
         #[command(subcommand)]
         command: PlumbingCommand,
@@ -47,10 +58,15 @@ pub enum CliCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum PlumbingCommand {
+    /// Fold perf.data or perf script output into collapsed stacks.
     Fold(FoldArgs),
+    /// Dump raw perf script frames from perf.data.
     PerfScript(PerfScriptArgs),
+    /// Render folded stacks into an SVG flamegraph.
     Flamegraph(FlamegraphArgs),
+    /// Summarize a run directory or task-stitch log.
     Summarize(SummarizeArgs),
+    /// Parse recorded artifacts into structured reports.
     Parse {
         #[command(subcommand)]
         command: ParseCommand,
@@ -59,10 +75,12 @@ pub enum PlumbingCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum ParseCommand {
+    /// Parse perf.data reports.
     Perf {
         #[command(subcommand)]
         command: ParsePerfCommand,
     },
+    /// Parse folded stacks or SVG flamegraphs.
     Flamegraph {
         #[command(subcommand)]
         command: ParseFlamegraphCommand,
@@ -73,10 +91,33 @@ pub enum ParseCommand {
         #[command(subcommand)]
         command: ParseHstlCommand,
     },
+    /// Inspect and symbolize WebAssembly modules (`.wasm`).
+    Wasm {
+        #[command(subcommand)]
+        command: ParseWasmCommand,
+    },
+    /// Parse Chrome `.cpuprofile`, Chrome Trace JSON, or Firefox Profiler JSON.
+    #[command(
+        alias = "browser",
+        alias = "cpuprofile",
+        alias = "chrome-trace",
+        alias = "firefox-profile"
+    )]
+    BrowserProfile {
+        #[command(subcommand)]
+        command: ParseBrowserProfileCommand,
+    },
+    /// Parse Wasmtime `--profile=guest` JSON into folded stacks and summary.
+    #[command(alias = "wasmtime-guest")]
+    WasmGuest {
+        #[command(subcommand)]
+        command: ParseWasmGuestCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ParsePerfCommand {
+    /// Summarize samples, overhead, and top symbols from perf.data.
     Summary(ParsePerfSummaryArgs),
 }
 
@@ -87,23 +128,53 @@ pub enum ParseHstlCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ParseWasmCommand {
+    /// Summarize module metadata, hashes, `name` section, and embedded DWARF sections.
+    Summary(ParseWasmSummaryArgs),
+    /// Resolve a code-section-relative bytecode offset (hex or decimal) to source info.
+    Resolve(ParseWasmResolveArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ParseBrowserProfileCommand {
+    /// Summarize threads/workers, WASM phases, and unresolved WASM share; optionally write artifacts.
+    Summary(ParseBrowserProfileSummaryArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ParseWasmGuestCommand {
+    /// Summarize a Wasmtime guest profiler JSON file; optionally write folded stacks.
+    Summary(ParseWasmGuestSummaryArgs),
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ParseFlamegraphCommand {
+    /// Rank functions by inclusive or self coverage.
     Top(ParseFlamegraphTopArgs),
+    /// Find functions by case-insensitive substring.
     Search(ParseFlamegraphSearchArgs),
+    /// Show syscall frame coverage.
     Syscalls(ParseFlamegraphSyscallsArgs),
+    /// Show exclusive categories.
     Summary(ParseFlamegraphSummaryArgs),
+    /// Compare two recordings; deltas are percentage points, not speedups.
     Diff(ParseFlamegraphDiffArgs),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileKind {
+    /// CPU hotspots and call paths.
     Cpu,
+    /// Allocations, peak live heap, temporary allocations, and leaks (alias: heap).
     #[value(alias = "heap")]
     Memory,
+    /// Blocked/waiting threads and scheduler delays.
     Offcpu,
+    /// Syscall counts and cumulative duration (alias: syscalls).
     #[value(alias = "syscalls")]
     Latency,
+    /// Async runtime scheduling: OS worker threads or task-level lanes.
     Async,
 }
 
@@ -118,17 +189,18 @@ pub enum OffcpuChoice {
 pub enum AsyncBackendChoice {
     Auto,
     OsThreads,
+    Hstl,
     TokioConsole,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum PerfCallGraph {
     Fp,
     Dwarf,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum PerfEvent {
     Default,
@@ -162,55 +234,68 @@ pub struct RunArgs {
     /// Override automatic blocked-time recorder selection.
     #[arg(long, value_enum)]
     pub offcpu_method: Option<OffcpuChoice>,
-    /// Select async profiling backend (`auto`, `os-threads`, or `tokio-console`).
+    /// Select async profiling backend.
     #[arg(long, value_enum)]
     pub async_backend: Option<AsyncBackendChoice>,
-    /// Connect to an existing async runtime profiling endpoint (`http://...` or `file://localhost/...`).
+    /// Attach to an async profiling endpoint (`http://...` or `file://localhost/...`).
     #[arg(
         long = "async-endpoint",
         alias = "tokio-console-addr",
         conflicts_with_all = ["pid", "tids", "threads_of_pid"]
     )]
     pub tokio_console_addr: Option<String>,
-    /// Capture OS worker-thread scheduling alongside async task profiling into one multi-lane flamegraph.
+    /// Capture OS worker-thread scheduling alongside async task profiling (multi-lane).
     #[arg(long)]
     pub with_os_threads: bool,
+    /// Output directory for this run (default: `hotlap-runs/latest`).
     #[arg(long)]
     pub out: Option<PathBuf>,
 
+    /// Human-readable run name recorded in the run manifest.
     #[arg(long)]
     pub name: Option<String>,
 
+    /// Print the run manifest as JSON on stdout.
     #[arg(long)]
     pub json: bool,
 
+    /// Skip symbol resolution in the resulting flamegraph.
     #[arg(long = "no-symbols")]
     pub no_symbols: bool,
 
+    /// Symbolizer used to resolve addresses to function names.
     #[arg(long, value_enum, default_value_t = SymbolizerKind::RustAddr2line)]
     pub symbolizer: SymbolizerKind,
 
+    /// Sampling frequency in Hz.
     #[arg(long, default_value_t = DEFAULT_SAMPLE_FREQUENCY)]
     pub frequency: u32,
 
+    /// Linux perf event source.
     #[arg(long, value_enum, default_value_t = PerfEvent::Default)]
     pub event: PerfEvent,
 
+    /// Linux perf call-graph unwinding mode.
     #[arg(long, value_enum, default_value_t = PerfCallGraph::Dwarf)]
     pub call_graph: PerfCallGraph,
 
+    /// Attach to an existing process by PID (CPU profiling; Linux memory profiling).
     #[arg(long, conflicts_with_all = ["tids", "threads_of_pid"])]
     pub pid: Option<u32>,
 
+    /// Attach to specific thread IDs, comma-separated or repeated (CPU profiling).
     #[arg(long = "tid", value_delimiter = ',', conflicts_with_all = ["pid", "threads_of_pid"])]
     pub tids: Vec<u32>,
 
+    /// Attach to every thread of a process (CPU profiling).
     #[arg(long, conflicts_with_all = ["pid", "tids"])]
     pub threads_of_pid: Option<u32>,
 
+    /// Attach duration in seconds (attach targets only).
     #[arg(long, default_value_t = DEFAULT_PROFILE_DURATION_SECS)]
     pub duration_secs: u32,
 
+    /// Command to launch and profile; place it after `--`. Not needed with an attach target.
     #[arg(last = true, required_unless_present_any = ["pid", "tids", "threads_of_pid", "tokio_console_addr"])]
     pub command: Vec<String>,
 }
@@ -289,6 +374,16 @@ impl CliCommand {
                     ParseCommand::Hstl {
                         command: ParseHstlCommand::Summary(args),
                     } => args.json,
+                    ParseCommand::Wasm { command } => match command {
+                        ParseWasmCommand::Summary(args) => args.json,
+                        ParseWasmCommand::Resolve(args) => args.json,
+                    },
+                    ParseCommand::BrowserProfile {
+                        command: ParseBrowserProfileCommand::Summary(args),
+                    } => args.json,
+                    ParseCommand::WasmGuest {
+                        command: ParseWasmGuestCommand::Summary(args),
+                    } => args.json,
                     ParseCommand::Flamegraph { command } => match command {
                         ParseFlamegraphCommand::Top(args) => args.json,
                         ParseFlamegraphCommand::Search(args) => args.json,
@@ -343,58 +438,72 @@ pub struct ProfileArgs {
     /// Override automatic blocked-time recorder selection.
     #[arg(long, value_enum)]
     pub offcpu_method: Option<OffcpuChoice>,
-    /// Select async profiling backend (`auto`, `os-threads`, or `tokio-console`).
+    /// Select async profiling backend.
     #[arg(long, value_enum)]
     pub async_backend: Option<AsyncBackendChoice>,
-    /// Connect to an existing async runtime profiling endpoint (`http://...` or `file://localhost/...`).
+    /// Attach to an async profiling endpoint (`http://...` or `file://localhost/...`).
     #[arg(
         long = "async-endpoint",
         alias = "tokio-console-addr",
         conflicts_with_all = ["pid", "tids", "threads_of_pid"]
     )]
     pub tokio_console_addr: Option<String>,
-    /// Capture OS worker-thread scheduling alongside async task profiling into one multi-lane flamegraph.
+    /// Capture OS worker-thread scheduling alongside async task profiling (multi-lane).
     #[arg(long)]
     pub with_os_threads: bool,
+    /// Measurement to record: `cpu`, `memory`/`heap`, `offcpu`, `latency`/`syscalls`, or `async`.
     #[arg(long, value_enum, default_value_t = ProfileKind::Cpu)]
     pub kind: ProfileKind,
 
+    /// Output directory for this run (default: `hotlap-runs/latest`).
     #[arg(long)]
     pub out: Option<PathBuf>,
 
+    /// Human-readable run name recorded in the run manifest.
     #[arg(long)]
     pub name: Option<String>,
 
+    /// Print the run manifest as JSON on stdout.
     #[arg(long)]
     pub json: bool,
 
+    /// Skip symbol resolution in the resulting flamegraph.
     #[arg(long = "no-symbols")]
     pub no_symbols: bool,
 
+    /// Symbolizer used to resolve addresses to function names.
     #[arg(long, value_enum, default_value_t = SymbolizerKind::RustAddr2line)]
     pub symbolizer: SymbolizerKind,
 
+    /// Sampling frequency in Hz.
     #[arg(long, default_value_t = DEFAULT_SAMPLE_FREQUENCY)]
     pub frequency: u32,
 
+    /// Linux perf event source.
     #[arg(long, value_enum, default_value_t = PerfEvent::Default)]
     pub event: PerfEvent,
 
+    /// Linux perf call-graph unwinding mode.
     #[arg(long, value_enum, default_value_t = PerfCallGraph::Dwarf)]
     pub call_graph: PerfCallGraph,
 
+    /// Attach to an existing process by PID (CPU profiling; Linux memory profiling).
     #[arg(long, conflicts_with_all = ["tids", "threads_of_pid"])]
     pub pid: Option<u32>,
 
+    /// Attach to specific thread IDs, comma-separated or repeated (CPU profiling).
     #[arg(long = "tid", value_delimiter = ',', conflicts_with_all = ["pid", "threads_of_pid"])]
     pub tids: Vec<u32>,
 
+    /// Attach to every thread of a process (CPU profiling).
     #[arg(long, conflicts_with_all = ["pid", "tids"])]
     pub threads_of_pid: Option<u32>,
 
+    /// Attach duration in seconds (attach targets only).
     #[arg(long, default_value_t = DEFAULT_PROFILE_DURATION_SECS)]
     pub duration_secs: u32,
 
+    /// Command to launch and profile; place it after `--`. Not needed with an attach target.
     #[arg(last = true, required_unless_present_any = ["pid", "tids", "threads_of_pid", "tokio_console_addr"])]
     pub command: Vec<String>,
 }
@@ -450,6 +559,18 @@ pub struct FoldArgs {
     #[arg(long, value_enum, default_value_t = SymbolizerKind::RustAddr2line)]
     pub symbolizer: SymbolizerKind,
 
+    /// Optional Linux `perf-<pid>.map` file for unmapped JIT/WASM frames (repeatable).
+    #[arg(long = "perf-map", value_name = "PATH")]
+    pub perf_maps: Vec<PathBuf>,
+
+    /// Optional Linux `jit-<pid>.dump` file for timestamp-aware JIT/WASM frames (repeatable).
+    #[arg(long = "jitdump", value_name = "PATH")]
+    pub jitdumps: Vec<PathBuf>,
+
+    /// Directory containing `perf-<pid>.map` and/or `jit-<pid>.dump` files.
+    #[arg(long = "jit-dir", value_name = "DIR")]
+    pub jit_dir: Option<PathBuf>,
+
     pub input: PathBuf,
 }
 
@@ -471,6 +592,18 @@ pub struct PerfScriptArgs {
     #[arg(long, value_enum, default_value_t = SymbolizerKind::RustAddr2line)]
     pub symbolizer: SymbolizerKind,
 
+    /// Optional Linux `perf-<pid>.map` file for unmapped JIT/WASM frames (repeatable).
+    #[arg(long = "perf-map", value_name = "PATH")]
+    pub perf_maps: Vec<PathBuf>,
+
+    /// Optional Linux `jit-<pid>.dump` file for timestamp-aware JIT/WASM frames (repeatable).
+    #[arg(long = "jitdump", value_name = "PATH")]
+    pub jitdumps: Vec<PathBuf>,
+
+    /// Directory containing `perf-<pid>.map` and/or `jit-<pid>.dump` files.
+    #[arg(long = "jit-dir", value_name = "DIR")]
+    pub jit_dir: Option<PathBuf>,
+
     pub input: PathBuf,
 }
 
@@ -479,18 +612,20 @@ pub struct SummarizeArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Artifact directory or `.hstl`/`.jsonl` task stitch log file.
+    /// Artifact directory, `.hstl`/`.jsonl` task stitch log, `.wasm` module, or browser profile JSON.
     pub artifact_dir: PathBuf,
 }
 
 #[derive(Debug, Args)]
 pub struct FlamegraphReportArgs {
-    /// Select one measurement in a multi-lane SVG (for example, `tasks_busy`).
+    /// Select one measurement lane in a multi-lane recording or SVG (for example, `tasks_busy`).
     #[arg(long, global = true)]
     pub lane: Option<String>,
 
+    /// Run directory, folded stacks file, or legacy SVG to analyze.
     pub input: PathBuf,
 
+    /// Print the report as JSON.
     #[arg(long, global = true)]
     pub json: bool,
 
@@ -637,6 +772,62 @@ pub struct ParseHstlSummaryArgs {
     /// defaults to 1ms, 5ms, and 10ms).
     #[arg(long = "threshold-ns", value_delimiter = ',')]
     pub thresholds_ns: Vec<u64>,
+
+    pub input: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ParseWasmSummaryArgs {
+    #[arg(long)]
+    pub json: bool,
+
+    pub input: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ParseWasmResolveArgs {
+    #[arg(long)]
+    pub json: bool,
+
+    /// Optional unstripped `.wasm` debug sidecar verified by `build_id` or code-section hash.
+    #[arg(long = "wasm-debug", value_name = "PATH")]
+    pub wasm_debug: Option<PathBuf>,
+
+    /// Optional Source Map v3 (`.wasm.map`) fallback when DWARF is absent.
+    #[arg(long = "source-map", value_name = "PATH")]
+    pub source_map: Option<PathBuf>,
+
+    /// Path to the `.wasm` module.
+    pub input: PathBuf,
+
+    /// Code-section-relative bytecode offset (decimal or `0x` hex).
+    pub offset: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ParseBrowserProfileSummaryArgs {
+    #[arg(long)]
+    pub json: bool,
+
+    /// Local `.wasm` modules used to symbolize `wasm://wasm/<hash>` frames (repeatable).
+    #[arg(long = "wasm-debug", value_name = "PATH")]
+    pub wasm_debug: Vec<PathBuf>,
+
+    /// Optional directory where `summary.json`, `summary.txt`, and folded stacks are written.
+    #[arg(short = 'o', long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
+
+    pub input: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ParseWasmGuestSummaryArgs {
+    #[arg(long)]
+    pub json: bool,
+
+    /// Optional directory where `stacks.wasm.guest.folded` and `summary.json` are written.
+    #[arg(short = 'o', long, value_name = "DIR")]
+    pub out: Option<PathBuf>,
 
     pub input: PathBuf,
 }

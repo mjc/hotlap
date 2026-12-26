@@ -96,7 +96,7 @@ fn node_planner_preserves_user_inspector_flags() {
         &NodeLaunchOptions::default(),
     );
     assert_eq!(explicit.args, args(&["--inspect=9229", "app.js"]));
-    assert!(explicit.injected_args.is_empty());
+    assert_eq!(explicit.injected_args, Vec::<String>::new());
     assert_eq!(
         explicit.endpoint,
         InspectorEndpoint::Existing("127.0.0.1:9229".to_string())
@@ -231,7 +231,7 @@ fn deno_planner_only_adds_a_missing_inspector() {
     assert_eq!(plan.runtime, JsWasmRuntimeKind::Deno);
 
     let explicit = plan_deno_launch(&args(&["deno", "--inspect=1234", "run"]));
-    assert!(explicit.injected_args.is_empty());
+    assert_eq!(explicit.injected_args, Vec::<String>::new());
     assert_eq!(
         explicit.endpoint,
         InspectorEndpoint::Existing("127.0.0.1:1234".to_string())
@@ -241,10 +241,10 @@ fn deno_planner_only_adds_a_missing_inspector() {
 #[test]
 fn ardia_planner_never_injects_browser_flags() {
     let plan = plan_ardia_launch(&args(&["ardia", "browse", "profiler", "start"]));
-    assert!(plan.injected_args.is_empty());
+    assert_eq!(plan.injected_args, Vec::<String>::new());
     assert_eq!(plan.args, args(&["browse", "profiler", "start"]));
     assert_eq!(plan.endpoint, InspectorEndpoint::NotConfigured);
-    assert!(!plan.diagnostics.is_empty());
+    assert_ne!(plan.diagnostics, Vec::<String>::new());
 
     let explicit = plan_ardia_launch(&args(&[
         "ardia",
@@ -256,7 +256,7 @@ fn ardia_planner_never_injects_browser_flags() {
         explicit.endpoint,
         InspectorEndpoint::Existing("ws://127.0.0.1:9222/devtools/browser/abc".to_string())
     );
-    assert!(explicit.diagnostics.is_empty());
+    assert_eq!(explicit.diagnostics, Vec::<String>::new());
     assert!(
         !explicit
             .args
@@ -291,7 +291,7 @@ fn chromium_planner_adds_managed_flags_only_when_missing() {
         ]),
         &options,
     );
-    assert!(explicit.injected_args.is_empty());
+    assert_eq!(explicit.injected_args, Vec::<String>::new());
     assert_eq!(
         explicit.endpoint,
         InspectorEndpoint::Existing("http://127.0.0.1:9333".to_string())
@@ -311,7 +311,7 @@ fn launch_dispatcher_selects_the_detected_runtime() {
 
     let plan = plan_launch(&args(&["mystery"]), &LaunchOptions::default());
     assert_eq!(plan.runtime, JsWasmRuntimeKind::Unknown);
-    assert!(!plan.diagnostics.is_empty());
+    assert_ne!(plan.diagnostics, Vec::<String>::new());
 }
 
 // ---------------------------------------------------------------------------
@@ -617,7 +617,7 @@ fn ws_incomplete_frames_wait_for_more_bytes() {
     );
     assert_eq!(WsFrame::decode(&encoded[..1]).unwrap(), None);
     let (frames, consumed) = WsFrame::decode_all(&encoded[..encoded.len() - 1]).unwrap();
-    assert!(frames.is_empty());
+    assert_eq!(frames, []);
     assert_eq!(consumed, 0);
 }
 
@@ -1063,7 +1063,7 @@ fn discover_targets_collects_targets_and_version() {
             .map(|version| version.browser.as_str()),
         Some("Ardia/1.0")
     );
-    assert!(inventory.diagnostics.is_empty());
+    assert_eq!(inventory.diagnostics, Vec::<String>::new());
     server.join().unwrap();
 }
 

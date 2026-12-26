@@ -384,7 +384,7 @@ fn parses_sections_names_and_function_ranges() {
     assert!(info.has_name_section);
     assert!(!info.has_dwarf);
     assert!(info.stripped);
-    assert!(!info.content_hash.is_empty());
+    assert_ne!(info.content_hash, "");
     assert_eq!(
         info.code_section_hash,
         blake3::hash(&bytes[code_range(&bytes)])
@@ -496,7 +496,7 @@ fn resolves_inline_chain_and_source_location_from_dwarf() {
     // A probe outside the inlined range still resolves the containing function.
     let outer = index.symbolize(function.instructions_offset + 5);
     assert_eq!(outer.function.as_deref(), Some("demo::outer"));
-    assert!(outer.inline_chain.is_empty());
+    assert_eq!(outer.inline_chain, []);
     assert_eq!(outer.location.as_ref().and_then(|loc| loc.line), Some(11));
 }
 
@@ -720,8 +720,32 @@ fn stripped_module_keeps_raw_frames() {
     assert_eq!(frame.function_index, Some(0));
     assert!(frame.function.is_none());
     assert!(frame.demangled.is_none());
-    assert!(frame.inline_chain.is_empty());
+    assert_eq!(frame.inline_chain, []);
     assert!(frame.location.is_none());
     assert_eq!(frame.source, WasmSymbolSource::None);
     assert_eq!(frame.render(), "func[0]+0x2");
+}
+
+#[test]
+fn component_model_unwraps_largest_embedded_core_module() {
+    let small_core = Fixture::default().build();
+    let large_core = Fixture {
+        module_name: Some("component_core".to_owned()),
+        function_names: vec![(0, "comp::hot".to_owned())],
+        ..Fixture::default()
+    }
+    .build();
+    assert!(large_core.len() > small_core.len());
+
+    let mut component = b"\0asm\x0d\x00\x01\x00".to_vec();
+    for core in [&small_core, &large_core] {
+        component.push(1); // core:module section
+        push_leb(&mut component, core.len() as u64);
+        component.extend_from_slice(core);
+    }
+
+    let info = inspect_wasm_bytes(&component).expect("component inspects");
+    assert_eq!(info.byte_len, component.len());
+    assert_eq!(info.module_name.as_deref(), Some("component_core"));
+    assert_eq!(info.function_name(0), Some("comp::hot"));
 }

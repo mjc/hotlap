@@ -940,7 +940,7 @@ fn write_capture_result(
         ),
     ];
     diagnostics.extend(summary.diagnostics.clone());
-    let manifest = RunManifest {
+    let mut manifest = RunManifest {
         name: request.name.clone(),
         command: request.command.clone(),
         cwd: std::env::current_dir()?,
@@ -967,7 +967,8 @@ fn write_capture_result(
         artifacts,
         diagnostics,
     };
-    std::fs::write(layout.run_json(), serde_json::to_string_pretty(&manifest)?)?;
+    crate::capture::CaptureRecord::from_tokio_console(&manifest, &summary, completion)
+        .publish_manifest_and_capture(&layout, &mut manifest)?;
     Ok(ProfileResult {
         layout,
         manifest,
@@ -1209,10 +1210,10 @@ fn parse_proc_net_ip_port(field: &str) -> Option<(std::net::IpAddr, u16)> {
         }
         32 => {
             let mut bytes = [0u8; 16];
-            for (chunk_idx, chunk) in bytes.chunks_exact_mut(4).enumerate() {
+            for (chunk_idx, chunk) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let start = chunk_idx * 8;
                 let word = u32::from_str_radix(&ip_hex[start..start + 8], 16).ok()?;
-                chunk.copy_from_slice(&word.to_le_bytes());
+                *chunk = word.to_le_bytes();
             }
             std::net::IpAddr::V6(std::net::Ipv6Addr::from(bytes))
         }
@@ -2400,11 +2401,11 @@ mod tests {
 
         assert_eq!(result.manifest.exit_status, None);
         assert_eq!(result.completion.exit_code().unwrap(), 1);
-        assert!(
-            !std::fs::read_to_string(result.layout.tool_errors_log())
+        assert_ne!(
+            std::fs::read_to_string(result.layout.tool_errors_log())
                 .unwrap()
-                .trim()
-                .is_empty()
+                .trim(),
+            ""
         );
     }
 

@@ -486,7 +486,10 @@ fn loader_dsym_callback_requires_matching_uuid() {
             (wrong_path.clone(), Arc::clone(&wrong)),
         ]);
         let loader = retained_loader::Loader::new(&main_path, &arena).unwrap();
-        assert!(frame_names(&loader, BASE + 1).is_empty());
+        assert_eq!(
+            frame_names(&loader, BASE + 1),
+            [] as [std::string::String; 0]
+        );
         assert!(opened.lock().unwrap().contains(&wrong_path));
     }
     std::fs::write(&right_path, b"not an object either").unwrap();

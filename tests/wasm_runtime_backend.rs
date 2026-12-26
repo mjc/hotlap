@@ -82,7 +82,7 @@ fn detects_component_model_metadata() {
 fn non_wasm_command_is_a_negative_control() {
     let detection = detect_wasm_runtime(&args(&["python3", "app.py"]));
     assert_eq!(detection.kind, WasmRuntimeKind::Unknown);
-    assert!(detection.modules.is_empty());
+    assert_eq!(detection.modules, Vec::<String>::new());
     assert!(!detection.precompiled);
     assert!(!detection.is_wasm());
 }
@@ -302,4 +302,30 @@ fn dual_lane_summary_keeps_guest_and_host_denominators_separate() {
     assert_eq!(json["guest_wasm"]["total_samples"], 4);
     assert_eq!(json["host_cpu"]["samples"], 99);
     assert!(json.get("total").is_none());
+}
+
+#[test]
+fn wasmtime_columnar_v55_profile_resolves_resource_table_and_root_stack() {
+    let json = r#"{
+      "meta": {"interval": 1.0, "preprocessedProfileVersion": 55},
+      "threads": [{
+        "name": "main",
+        "stringArray": ["hostcall", "app.wasm", "_start", "hot_fn"],
+        "resourceTable": {"length": 1, "name": [1]},
+        "funcTable": {"length": 2, "name": [2, 3], "resource": [0, 0]},
+        "frameTable": {"length": 2, "func": [0, 1]},
+        "stackTable": {"length": 2, "prefix": [null, 0], "frame": [0, 1]},
+        "samples": {"length": 1, "stack": [1], "time": [0.0]}
+      }]
+    }"#;
+    let profile = parse_wasmtime_guest_profile(json).expect("v55 profile parses");
+    assert_eq!(profile.summary.total_samples, 1);
+    assert_eq!(profile.summary.attributed_samples, 1);
+    assert_eq!(profile.summary.modules, vec!["app.wasm"]);
+    assert!(
+        profile
+            .folded
+            .contains("app.wasm::_start;app.wasm::hot_fn 1")
+    );
+    assert!(!profile.folded.contains("hostcall"));
 }

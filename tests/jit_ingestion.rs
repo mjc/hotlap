@@ -88,25 +88,25 @@ fn load_payload(
     endian: JitDumpEndian,
     pid: u32,
     address: u64,
-    size: u64,
-    code_index: Option<u64>,
+    code_index: u64,
+    name: &str,
     code: &[u8],
 ) -> Vec<u8> {
+    // Real Linux `tools/perf/util/jitdump.h` `struct jr_code_load` layout:
+    // pid, tid, vma, code_addr, code_size, code_index, NUL-terminated name, code bytes.
     let mut out = Vec::new();
     push_u32(&mut out, pid, endian);
     push_u32(&mut out, pid, endian);
     push_u64(&mut out, address, endian);
-    push_u64(&mut out, address, endian);
-    push_u64(&mut out, size, endian);
     push_u64(&mut out, address, endian);
     push_u64(
         &mut out,
         u64::try_from(code.len()).expect("code size"),
         endian,
     );
-    if let Some(index) = code_index {
-        push_u64(&mut out, index, endian);
-    }
+    push_u64(&mut out, code_index, endian);
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
     out.extend_from_slice(code);
     out
 }
@@ -192,12 +192,13 @@ fn jitdump_big_endian_records_stream_in_their_declared_order() {
         endian,
         0,
         100,
-        &load_payload(endian, 11, 0x4000, 0x20, Some(3), &[]),
+        &load_payload(endian, 11, 0x4000, 3, "big_fn", &[0x90; 0x20]),
     ));
     let dump = JitDump::parse(Cursor::new(bytes)).expect("big-endian dump");
     assert_eq!(dump.entries.len(), 1);
     assert_eq!(dump.entries[0].address, 0x4000);
     assert_eq!(dump.entries[0].code_index, Some(3));
+    assert_eq!(dump.entries[0].name.as_deref(), Some("big_fn"));
 }
 
 #[test]
@@ -208,7 +209,7 @@ fn jitdump_load_move_and_address_reuse_are_timestamp_sensitive() {
         endian,
         0,
         100,
-        &load_payload(endian, 42, 0x1000, 0x100, Some(7), &[0xAA; 16]),
+        &load_payload(endian, 42, 0x1000, 7, "wasm_hot", &[0xAA; 0x100]),
     ));
     bytes.extend(record(
         endian,
@@ -220,7 +221,7 @@ fn jitdump_load_move_and_address_reuse_are_timestamp_sensitive() {
         endian,
         0,
         300,
-        &load_payload(endian, 42, 0x1000, 0x100, Some(9), &[]),
+        &load_payload(endian, 42, 0x1000, 9, "wasm_reused", &[0xBB; 0x100]),
     ));
     bytes.extend(record(endian, 3, 400, &[]));
 
@@ -245,7 +246,12 @@ fn jitdump_load_move_and_address_reuse_are_timestamp_sensitive() {
     index.add_dump(dump);
     assert_eq!(
         index.resolve(42, 150, 0x1000).map(|symbol| symbol.name),
-        Some("jit_7".into())
+        Some("wasm_hot".into())
+    );
+    assert_eq!(
+        index.resolve(42, 250, 0x2000).map(|symbol| symbol.name),
+        Some("wasm_hot".into()),
+        "move inherits the symbol name"
     );
     let map = perf_map("1000 100 from-map\n2000 100 moved-map\n");
     index.add_perf_map(42, map);
@@ -260,6 +266,18 @@ fn jitdump_load_move_and_address_reuse_are_timestamp_sensitive() {
 }
 
 #[test]
+fn jit_index_resolves_perf_map_without_jitdump() {
+    let mut index = JitSymbolIndex::new();
+    index.add_perf_map(77, perf_map("5000 40 standalone_jit_fn\n"));
+    let hit = index
+        .resolve(77, 100, 0x5010)
+        .expect("perf map resolves without jitdump");
+    assert!(hit.entry.is_none());
+    assert_eq!(hit.name, "standalone_jit_fn");
+    assert!(index.resolve(77, 100, 0x6000).is_none());
+}
+
+#[test]
 fn jitdump_code_bytes_are_retained_only_within_the_bound() {
     let endian = JitDumpEndian::Little;
     let mut bytes = dump_header(42, 0, endian);
@@ -267,7 +285,7 @@ fn jitdump_code_bytes_are_retained_only_within_the_bound() {
         endian,
         0,
         100,
-        &load_payload(endian, 42, 0x1000, 0x100, None, &[1, 2, 3, 4, 5, 6]),
+        &load_payload(endian, 42, 0x1000, 0, "bounded", &[1, 2, 3, 4, 5, 6]),
     ));
     let dump = JitDump::parse_with_options(
         Cursor::new(bytes),
@@ -290,7 +308,7 @@ fn jitdump_debug_info_is_retained_and_resolved() {
         endian,
         0,
         100,
-        &load_payload(endian, 42, 0x1000, 0x100, None, &[]),
+        &load_payload(endian, 42, 0x1000, 1, "", &[0x90; 0x100]),
     ));
     bytes.extend(record(
         endian,
@@ -366,13 +384,13 @@ fn jitdump_tolerates_eof_truncated_trailing_records() {
         endian,
         0,
         100,
-        &load_payload(endian, 42, 0x1000, 0x100, None, &[]),
+        &load_payload(endian, 42, 0x1000, 1, "first", &[0x90; 0x100]),
     ));
     bytes.extend(record(
         endian,
         0,
         200,
-        &load_payload(endian, 42, 0x2000, 0x100, None, &[]),
+        &load_payload(endian, 42, 0x2000, 2, "second", &[0x90; 0x100]),
     ));
     bytes.truncate(bytes.len() - 20);
     let dump = JitDump::parse(Cursor::new(bytes)).expect("truncated tail is tolerated");
@@ -383,7 +401,7 @@ fn jitdump_tolerates_eof_truncated_trailing_records() {
     bytes.extend_from_slice(&[1, 0, 0, 0, 32, 0]);
     let dump = JitDump::parse(Cursor::new(bytes)).expect("truncated header is tolerated");
     assert!(dump.truncated_tail);
-    assert!(dump.entries.is_empty());
+    assert_eq!(dump.entries, []);
 }
 
 #[test]

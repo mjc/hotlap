@@ -172,6 +172,8 @@ pub struct JitCodeEntry {
     pub code_size: u64,
     /// Optional jitdump code index.
     pub code_index: Option<u64>,
+    /// Optional symbol name recorded by `JIT_CODE_LOAD` (inherited across `JIT_CODE_MOVE`).
+    pub name: Option<String>,
     /// Monotonic order of this entry within its dump.
     pub sequence: u64,
     /// Retained code bytes, only when requested with a bounded option.
@@ -408,36 +410,34 @@ impl JitDump {
         timestamp: u64,
         options: JitDumpOptions,
     ) -> Result<RecordStatus, String> {
-        const FIXED: u64 = 8 + 5 * 8;
+        // Matches Linux `tools/perf/util/jitdump.h` `struct jr_code_load`
+        // after the 16-byte `jr_prefix`:
+        // pid (u32), tid (u32), vma (u64), code_addr (u64), code_size (u64),
+        // code_index (u64), followed by NUL-terminated symbol name and code bytes.
+        const FIXED: u64 = 8 + 4 * 8;
         if payload_len < FIXED {
             return Ok(RecordStatus::Malformed);
         }
         let endian = self.header.endian;
-        let mut fixed = [0_u8; 48];
+        let mut fixed = [0_u8; 40];
         if !read_full(payload, &mut fixed)? {
             return Ok(RecordStatus::Truncated);
         }
         let pid = endian.read_u32(&fixed, 0)?;
         let tid = endian.read_u32(&fixed, 4)?;
         let vma = endian.read_u64(&fixed, 8)?;
-        let addr = endian.read_u64(&fixed, 16)?;
-        let size = endian.read_u64(&fixed, 24)?;
-        let code_addr = endian.read_u64(&fixed, 32)?;
-        let code_size = endian.read_u64(&fixed, 40)?;
+        let code_addr = endian.read_u64(&fixed, 16)?;
+        let code_size = endian.read_u64(&fixed, 24)?;
+        let code_index = Some(endian.read_u64(&fixed, 32)?);
         let pid = if pid == 0 { self.header.pid } else { pid };
-        let mut remaining = payload_len - FIXED;
-        let mut code_index = None;
-        let mut code_available = remaining;
-        if remaining >= code_size.saturating_add(8) {
-            let mut index = [0_u8; 8];
-            if !read_full(payload, &mut index)? {
-                return Ok(RecordStatus::Truncated);
-            }
-            code_index = Some(endian.read_u64(&index, 0)?);
-            remaining -= 8;
-            code_available = remaining;
+        let remaining = payload_len - FIXED;
+        let (raw_name, terminated, name_consumed) = read_c_string(payload, MAX_DEBUG_FILENAME)?;
+        if !terminated {
+            return Ok(RecordStatus::Truncated);
         }
-        let to_read = code_size.min(code_available);
+        let name = (!raw_name.is_empty()).then_some(raw_name);
+        let after_name = remaining.saturating_sub(name_consumed);
+        let to_read = code_size.min(after_name);
         let code = if options.retain_code_bytes && to_read > 0 {
             let (bytes, complete) = read_bounded(payload, to_read, options.max_retained_bytes)?;
             if !complete {
@@ -450,24 +450,23 @@ impl JitDump {
             }
             None
         };
-        let consumed = to_read;
-        if remaining > consumed && !skip_exact(payload, remaining - consumed)? {
+        if after_name > to_read && !skip_exact(payload, after_name - to_read)? {
             return Ok(RecordStatus::Truncated);
         }
-        let code_size = code_size.min(code_available);
+        let address = if code_addr == 0 { vma } else { code_addr };
+        let size = code_size.min(after_name);
         let sequence = self.next_sequence();
         self.entries.push(JitCodeEntry {
             pid,
             tid,
             timestamp,
             end_timestamp: None,
-            address: if addr == 0 { vma } else { addr },
-            size: if size == 0 { code_size } else { size },
-            // `vma` and `addr` are both reported by producers; `addr` is the
-            // runtime mapping address and `vma` is its historical fallback.
+            address,
+            size,
             code_address: code_addr,
-            code_size,
+            code_size: size,
             code_index,
+            name,
             sequence,
             code,
         });
@@ -504,7 +503,7 @@ impl JitDump {
             }
             code_index = Some(endian.read_u64(&index, 0)?);
         }
-        let inherited = self
+        let prior = self
             .entries
             .iter()
             .filter(|entry| {
@@ -513,8 +512,9 @@ impl JitDump {
                     && entry.timestamp <= timestamp
                     && entry.end_timestamp.is_none_or(|end| timestamp < end)
             })
-            .max_by_key(|entry| (entry.timestamp, entry.sequence))
-            .and_then(|entry| entry.code_index);
+            .max_by_key(|entry| (entry.timestamp, entry.sequence));
+        let inherited = prior.and_then(|entry| entry.code_index);
+        let inherited_name = prior.and_then(|entry| entry.name.clone());
         for entry in &mut self.entries {
             if entry.pid == pid
                 && entry.contains(old_code_addr)
@@ -539,6 +539,7 @@ impl JitDump {
             code_address: new_code_addr,
             code_size: size,
             code_index: code_index.or(inherited),
+            name: inherited_name,
             sequence,
             code: None,
         });
@@ -959,10 +960,10 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Resu
     }
 }
 
-/// A symbol resolved from a JIT code entry.
+/// A symbol resolved from a JIT code entry or `perf-<pid>.map`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JitResolvedSymbol<'a> {
-    pub entry: &'a JitCodeEntry,
+    pub entry: Option<&'a JitCodeEntry>,
     pub name: Cow<'a, str>,
     pub debug: Option<&'a JitDebugEntry>,
 }
@@ -980,6 +981,12 @@ impl JitSymbolIndex {
         Self::default()
     }
 
+    /// Returns whether the index holds any jitdump or perf-map data.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.dumps.is_empty() && self.perf_maps.is_empty()
+    }
+
     /// Adds a parsed jitdump.
     pub fn add_dump(&mut self, dump: JitDump) {
         self.dumps.push(dump);
@@ -993,24 +1000,34 @@ impl JitSymbolIndex {
     /// Resolves `address` at `timestamp` for `pid`.
     ///
     /// The newest code entry active at the timestamp wins, so address reuse and
-    /// `JIT_CODE_MOVE` are both handled chronologically.
+    /// `JIT_CODE_MOVE` are both handled chronologically. When no jitdump covers
+    /// the address, `perf-<pid>.map` is still consulted directly.
     #[must_use]
     pub fn resolve(&self, pid: u32, timestamp: u64, address: u64) -> Option<JitResolvedSymbol<'_>> {
         let entry = self
             .dumps
             .iter()
             .filter_map(|dump| dump.resolve_entry(pid, timestamp, address))
-            .max_by_key(|entry| (entry.timestamp, entry.sequence))?;
+            .max_by_key(|entry| (entry.timestamp, entry.sequence));
+        let map_name = self
+            .perf_maps
+            .get(&pid)
+            .and_then(|map| map.resolve(address));
+        let Some(entry) = entry else {
+            return map_name.map(|symbol| JitResolvedSymbol {
+                entry: None,
+                name: Cow::Borrowed(symbol),
+                debug: None,
+            });
+        };
         let debug = self
             .dumps
             .iter()
             .filter_map(|dump| dump.debug_info(pid, address))
             .max_by_key(|entry| (entry.effective_address(), entry.sequence));
-        let name = if let Some(symbol) = self
-            .perf_maps
-            .get(&pid)
-            .and_then(|map| map.resolve(address))
-        {
+        let name = if let Some(symbol) = map_name {
+            Cow::Borrowed(symbol)
+        } else if let Some(symbol) = entry.name.as_deref() {
             Cow::Borrowed(symbol)
         } else if let Some(debug) = debug {
             Cow::Owned(format!("{}:{}", debug.filename, debug.lineno))
@@ -1019,7 +1036,11 @@ impl JitSymbolIndex {
         } else {
             Cow::Owned(format!("jit_{:x}", entry.address))
         };
-        Some(JitResolvedSymbol { entry, name, debug })
+        Some(JitResolvedSymbol {
+            entry: Some(entry),
+            name,
+            debug,
+        })
     }
 
     /// Debug line entries retained for `pid`.
