@@ -10,6 +10,7 @@ pub const STACKS_STITCHED_FOLDED: &str = "stacks.stitched.folded";
 pub const STACKS_TASKS_BUSY_FOLDED: &str = "stacks.tasks.busy.folded";
 pub const STACKS_TASKS_SCHEDULED_FOLDED: &str = "stacks.tasks.scheduled.folded";
 pub const FLAMEGRAPH_SVG: &str = "flamegraph.svg";
+pub const FLAMEGRAPH_HTML: &str = "flamegraph.html";
 pub const SUMMARY_TXT: &str = "summary.txt";
 pub const SUMMARY_JSON: &str = "summary.json";
 pub const TOOL_ERRORS_LOG: &str = "tool-errors.log";
@@ -57,6 +58,7 @@ impl ArtifactLayout {
                         | STACKS_TASKS_BUSY_FOLDED
                         | STACKS_TASKS_SCHEDULED_FOLDED
                         | FLAMEGRAPH_SVG
+                        | FLAMEGRAPH_HTML
                         | SUMMARY_TXT
                         | SUMMARY_JSON
                         | TOOL_ERRORS_LOG
@@ -128,6 +130,11 @@ impl ArtifactLayout {
     #[must_use]
     pub fn flamegraph_svg(&self) -> PathBuf {
         self.root.join(FLAMEGRAPH_SVG)
+    }
+
+    #[must_use]
+    pub fn flamegraph_html(&self) -> PathBuf {
+        self.root.join(FLAMEGRAPH_HTML)
     }
 
     #[must_use]
