@@ -427,6 +427,17 @@ fn beam_replay_requires_verified_join_status_and_matching_provenance_for_diffs()
     )
     .unwrap();
     assert!(analyze(root, "beam_samples").is_err());
+    for bad_status in [
+        "BEAM sidecar joined to native PID ",
+        "BEAM sidecar joined to native PID abc.\n",
+        "BEAM sidecar joined to native PID 9999.\n",
+    ] {
+        std::fs::write(beam.join("join-status.txt"), bad_status).unwrap();
+        assert!(
+            analyze(root, "beam_samples").is_err(),
+            "expected rejection for {bad_status:?}"
+        );
+    }
     std::fs::write(
         beam.join("join-status.txt"),
         "BEAM sidecar joined to native PID 4242.\n",
@@ -512,4 +523,5 @@ fn publish_preserves_token_redacted_command_txt_and_validates_beam_metadata() {
     ));
     assert_eq!(parse_err.exit_code, 2);
     assert!(!parse_err.stderr.contains("cli-canary"));
+    assert!(parse_err.stderr.ends_with('\n'));
 }

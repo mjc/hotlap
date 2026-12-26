@@ -63,6 +63,12 @@ where
 {
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
         validate_controls(request)?;
+        if crate::beam::detect::redact_argv(&request.command) != request.command {
+            return Err(
+                "refusing to launch cookie-bearing command via strace because execve arguments are recorded into the raw trace"
+                    .into(),
+            );
+        }
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
         let tool_versions = resolve_required_tools(self.runner, &[STRACE])?;

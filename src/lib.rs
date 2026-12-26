@@ -115,7 +115,7 @@ pub fn cli_parse_output(error: &clap::Error) -> CliOutput {
     if error.use_stderr() {
         // Clap's documented usage-error status is 2; help and version use 0.
         CliOutput {
-            stderr: beam::detect::redact_diagnostic(&text),
+            stderr: beam::detect::redact_lines(&text),
             exit_code: 2,
             ..CliOutput::default()
         }
@@ -656,9 +656,9 @@ fn record_runtime_scope(
             }
         };
         let label = if beam::detect::classify_launch_hint(&request.command).is_some() {
-            "Launch command matches a BEAM launcher hint (unconfirmed; no emulator image verified)."
+            "BEAM launcher hint matched (unconfirmed; no emulator image verified)."
         } else {
-            "Command matches a BEAM emulator image name (unconfirmed unless runtime identity is verified)."
+            "BEAM emulator image name matched (unconfirmed unless runtime identity is verified)."
         };
         format!("{label} {scope} Use a consenting local exporter for logical process evidence.")
     } else {
@@ -1719,7 +1719,10 @@ fn run_parse_beam_command(command: ParseBeamCommand) -> backends::BackendResult<
                     let _ = writeln!(
                         text,
                         "  {} calls={} {}={}",
-                        entry.symbol.display, entry.calls, entry.unit, entry.measurement
+                        beam::symbols::escape_terminal(&entry.symbol.display),
+                        entry.calls,
+                        entry.unit,
+                        entry.measurement
                     );
                 }
                 text
@@ -1741,7 +1744,7 @@ fn run_parse_beam_command(command: ParseBeamCommand) -> backends::BackendResult<
                     let _ = writeln!(
                         text,
                         "  {} tries={} collisions={} ratio={:.4} wait_us={}",
-                        lock.lock,
+                        beam::symbols::escape_terminal(&lock.lock),
                         lock.tries,
                         lock.collisions,
                         lock.collision_ratio,

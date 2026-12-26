@@ -1443,14 +1443,14 @@ fn build_dir_metadata(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum JoinStatusState {
-    Verified,
+    Verified(u32),
     Missing,
     Invalid,
 }
 
 fn beam_lane_join_ok(dir: &Path, has_run_json: bool) -> bool {
-    match read_join_status_state(dir) {
-        JoinStatusState::Verified => true,
+    match read_join_status_file(&dir.join("beam/join-status.txt")) {
+        JoinStatusState::Verified(_) => true,
         JoinStatusState::Missing => !has_run_json,
         JoinStatusState::Invalid => false,
     }
@@ -1460,27 +1460,47 @@ fn is_beam_sidecar_capture(dir: &Path) -> io::Result<bool> {
     Ok(read_capture_record(dir)?.is_some_and(|(_, record)| record.record_target == "beam_sidecar"))
 }
 
-fn read_join_status_state(dir: &Path) -> JoinStatusState {
+fn read_join_status_file(path: &Path) -> JoinStatusState {
     use std::io::Read as _;
 
-    let path = dir.join("beam/join-status.txt");
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+    const PREFIX: &[u8] = b"BEAM sidecar joined to native PID ";
+
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return JoinStatusState::Missing;
     };
     if !meta.file_type().is_file() {
         return JoinStatusState::Invalid;
     }
-    let Ok(file) = std::fs::File::open(&path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return JoinStatusState::Invalid;
     };
-    let mut prefix = String::new();
-    if file.take(256).read_to_string(&mut prefix).is_err() {
+    let mut limited = file.take(256);
+    let mut buf = [0_u8; 256];
+    let mut read = 0_usize;
+    while read < buf.len() {
+        match limited.read(&mut buf[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(_) => return JoinStatusState::Invalid,
+        }
+    }
+    let Some(rest) = buf[..read].strip_prefix(PREFIX) else {
+        return JoinStatusState::Invalid;
+    };
+    let digit_len = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if digit_len == 0 {
         return JoinStatusState::Invalid;
     }
-    if prefix.starts_with("BEAM sidecar joined to native PID ") {
-        JoinStatusState::Verified
-    } else {
-        JoinStatusState::Invalid
+    let tail = &rest[digit_len..];
+    if !tail.is_empty() && !matches!(tail[0], b'.' | b'\n' | b'\r') {
+        return JoinStatusState::Invalid;
+    }
+    let Ok(digits) = std::str::from_utf8(&rest[..digit_len]) else {
+        return JoinStatusState::Invalid;
+    };
+    match digits.parse::<u32>() {
+        Ok(pid) if pid > 0 => JoinStatusState::Verified(pid),
+        _ => JoinStatusState::Invalid,
     }
 }
 
@@ -1546,6 +1566,7 @@ fn build_beam_lane_metadata(
             "BEAM lane '{lane_id}' rejects relabeled JIT provenance"
         )));
     }
+    verify_joined_beam_pid(dir, path, lane_id, series, meta)?;
     capabilities.has_loss_metadata = series.coverage.dropped_records.is_some();
     if series.coverage.status != crate::capture::CoverageStatus::Complete {
         warnings.push(format!(
@@ -1572,6 +1593,42 @@ fn build_beam_lane_metadata(
         capabilities,
         warnings,
     ))
+}
+
+fn verify_joined_beam_pid(
+    dir: &Path,
+    path: &Path,
+    lane_id: &str,
+    series: &crate::capture::MeasurementSeries,
+    meta: &crate::beam::capture::BeamSeriesMeta,
+) -> io::Result<()> {
+    let join_path = if path.parent().is_some_and(|parent| parent == dir) {
+        dir.join("join-status.txt")
+    } else {
+        dir.join("beam/join-status.txt")
+    };
+    if let JoinStatusState::Verified(joined_pid) = read_join_status_file(&join_path) {
+        if series.process.pid != Some(joined_pid) || meta.node.os_pid != Some(joined_pid) {
+            return Err(invalid_data(format!(
+                "BEAM lane '{lane_id}' joined PID {joined_pid} does not match capture identity"
+            )));
+        }
+        if join_path.parent().is_some_and(|p| p != dir)
+            && let Some((_, parent_capture)) = read_capture_record(dir)?
+        {
+            let parent_pids: BTreeSet<u32> = parent_capture
+                .series
+                .iter()
+                .filter_map(|s| s.process.pid)
+                .collect();
+            if parent_pids.len() == 1 && !parent_pids.contains(&joined_pid) {
+                return Err(invalid_data(format!(
+                    "BEAM lane '{lane_id}' joined PID {joined_pid} does not match parent capture PID"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_beam_diff(before: &AnalysisSource, after: &AnalysisSource) -> io::Result<()> {

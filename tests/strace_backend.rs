@@ -66,6 +66,44 @@ fn strace_backend_writes_syscall_summary_artifacts() {
 }
 
 #[test]
+fn strace_backend_rejects_cookie_bearing_launch_before_tracing() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let out = root.path().join("latency");
+    let runner = RecordingStraceRunner::default();
+    let request = ProfileRequest {
+        kind: ProfileKind::Latency,
+        command: vec![
+            "erl".to_string(),
+            "-setcookie".to_string(),
+            "strace-execve-canary".to_string(),
+            "-noshell".to_string(),
+        ],
+        out_dir: out.clone(),
+        name: None,
+        json: false,
+        symbols: false,
+        symbolizer: SymbolizerKind::RustAddr2line,
+        frequency: 997,
+        event: PerfEvent::Default,
+        call_graph: PerfCallGraph::Dwarf,
+        pid: None,
+        tids: Vec::new(),
+        threads_of_pid: None,
+        duration_secs: 3600,
+        offcpu_method: None,
+        async_backend: None,
+        tokio_console_addr: None,
+    };
+
+    let err = StraceBackend::new(&runner)
+        .profile(&request)
+        .expect_err("cookie-bearing strace launch must fail before tracing");
+    assert!(!err.to_string().contains("strace-execve-canary"));
+    assert_eq!(runner.programs(), [] as [String; 0]);
+    assert!(!out.join("profile.raw.strace").exists());
+}
+
+#[test]
 fn strace_backend_preserves_artifacts_and_exit_status_on_nonzero_with_trace() {
     let root = tempfile::tempdir().expect("tempdir");
     let out = root.path().join("latency");
