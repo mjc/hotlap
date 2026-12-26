@@ -195,3 +195,81 @@ fn folded_stacks_preserve_distinct_quoted_mfas_and_code_versions() {
         );
     }
 }
+
+#[test]
+fn refc_binary_candidates_track_sharing_gc_churn_and_incomplete_coverage() {
+    let entry = |id, pid| serde_json::json!({"id": id, "pid": pid, "bytes": 4096});
+    let a = entry("a", "<0.1.0>");
+    let shared = entry("a", "<0.2.0>");
+    let b = entry("b", "<0.1.0>");
+    let c = entry("c", "<0.1.0>");
+    let snapshot = |total, gc, entries, skipped, truncated, omitted| {
+        serde_json::json!({
+            "schema_version": 1, "kind": "memory_snapshot", "total": total,
+            "gc_count": gc, "gc_words": gc,
+            "refc_binary_holders": {
+                "entries": entries, "skipped_processes": skipped,
+                "truncated_processes": truncated, "truncated_entries": omitted
+            }
+        })
+    };
+    let first = snapshot(10000, 1, vec![a.clone(), a.clone(), shared], 0, 0, 0);
+    let report =
+        analyze_beam_sidecar_reader(first.to_string().as_bytes(), &[], SidecarLimits::default())
+            .unwrap();
+    let evidence = report.memory.refc_binary_holders.as_ref().unwrap();
+    assert_eq!(evidence.latest_binaries.len(), 1);
+    assert_eq!(evidence.latest_binaries[0].holders.len(), 2);
+    assert_eq!(evidence.latest_unique_bytes, 4096);
+    assert_eq!(evidence.latest_holder_reference_bytes, 8192);
+    assert_eq!(report.memory.latest_total_bytes, 10000);
+
+    let input = [
+        first,
+        snapshot(12000, 1, vec![a, b], 0, 0, 0),
+        snapshot(14000, 2, vec![c], 0, 0, 0),
+        snapshot(16000, 2, vec![entry("d", "<0.3.0>")], 0, 0, 0),
+        snapshot(18000, 3, vec![], 2, 1, 4),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n");
+    let report =
+        analyze_beam_sidecar_reader(input.as_bytes(), &[], SidecarLimits::default()).unwrap();
+    let evidence = report.memory.refc_binary_holders.as_ref().unwrap();
+    assert_eq!(evidence.snapshots, 5);
+    assert_eq!(evidence.repeated_candidates, 1);
+    assert_eq!(evidence.newly_observed_candidates, 3);
+    assert_eq!(evidence.no_longer_observed_after_gc, 2);
+    assert_eq!(evidence.no_longer_observed_without_gc, 1);
+    assert_eq!(evidence.no_longer_observed_unknown, 1);
+    assert_eq!(evidence.skipped_processes, 2);
+    assert_eq!(evidence.truncated_processes, 1);
+    assert_eq!(evidence.truncated_entries, 4);
+    assert_eq!(report.memory.latest_total_bytes, 18000);
+    assert_eq!(report.memory.peak_total_bytes, 18000);
+    assert!(report.text().contains("absent after GC=2"));
+    assert!(!report.text().to_lowercase().contains("leak"));
+}
+
+#[test]
+fn sidecar_boundaries_and_unknown_fields() {
+    let header = r#"{"schema_version":1,"kind":"header","exec_incarnation":"vm","os_pid":7,"monotonic_ns":1}"#;
+    let row = r#"{"schema_version":1,"kind":"memory_snapshot","exec_incarnation":"vm","monotonic_ns":2,"total":100,"future_evidence":true}"#;
+    let footer = r#"{"schema_version":1,"kind":"footer","exec_incarnation":"vm","os_pid":7,"monotonic_ns":3}"#;
+    let parse =
+        |input: &str| analyze_beam_sidecar_reader(input.as_bytes(), &[], SidecarLimits::default());
+    let report = parse(&format!("{row}\n{footer}")).unwrap();
+    assert!(!report.has_header);
+    assert!(report.has_footer);
+    assert_eq!(report.degraded_unknown_fields, ["future_evidence"]);
+    assert!(report.memory.refc_binary_holders.is_none());
+    let report = parse(&format!("{header}\n{row}")).unwrap();
+    assert!(report.has_header);
+    assert!(!report.has_footer);
+    assert!(parse(&format!("{header}\n{header}")).is_err());
+    let foreign = row.replace(r#""vm""#, r#""other-vm""#);
+    assert!(parse(&format!("{header}\n{foreign}")).is_err());
+    assert!(parse(&format!("{row}\n{foreign}")).is_err());
+}

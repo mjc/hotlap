@@ -33,16 +33,27 @@ struct SyscallProfileSummary<'a> {
     #[serde(flatten)]
     totals: &'a crate::parsers::strace::StraceSummary,
     syscalls: Vec<SyscallLatency>,
+    collector_clarity: &'a crate::beam::diagnostics::CollectorAvailabilitySummary,
 }
 
 pub(super) fn write_syscalls(
     layout: &ArtifactLayout,
     totals: &crate::parsers::strace::StraceSummary,
 ) -> BackendResult<()> {
+    let clarity = crate::beam::diagnostics::CollectorAvailabilitySummary::strace_syscalls();
+    write_syscalls_with_clarity(layout, totals, &clarity)
+}
+
+pub(super) fn write_syscalls_with_clarity(
+    layout: &ArtifactLayout,
+    totals: &crate::parsers::strace::StraceSummary,
+    collector_clarity: &crate::beam::diagnostics::CollectorAvailabilitySummary,
+) -> BackendResult<()> {
     std::fs::write(layout.summary_txt(), render_strace_summary_text(totals))?;
     let summary = SyscallProfileSummary {
         totals,
         syscalls: rank_syscalls(totals, 20).syscalls,
+        collector_clarity,
     };
     std::fs::write(
         layout.summary_json(),
@@ -116,13 +127,7 @@ where
             crate::beam::detect::write_log(layout.tool_errors_log(), "")?;
         }
 
-        let mut diagnostics = vec!["strace executed".to_string()];
-        if recorder_failed {
-            diagnostics.push(format!(
-                "strace exited with {:?}; raw trace artifacts were preserved",
-                output.status_code
-            ));
-        }
+        let diagnostics = strace_diagnostics(recorder_failed, output.status_code);
 
         let mut manifest = RunManifest {
             name: request.name.clone(),
@@ -166,6 +171,19 @@ where
             completion,
         })
     }
+}
+
+fn strace_diagnostics(recorder_failed: bool, status_code: Option<i32>) -> Vec<String> {
+    let mut diagnostics = vec![
+        "strace executed".to_string(),
+        crate::beam::diagnostics::CollectorAvailabilitySummary::strace_syscalls().diagnostic_note,
+    ];
+    if recorder_failed {
+        diagnostics.push(format!(
+            "strace exited with {status_code:?}; raw trace artifacts were preserved"
+        ));
+    }
+    diagnostics
 }
 
 fn validate_controls(request: &ProfileRequest) -> BackendResult<()> {

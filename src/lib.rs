@@ -1974,6 +1974,33 @@ fn resolve_flamegraph_input_path(
 }
 
 fn analyze_report_for_cli(command: &FlamegraphReportArgs) -> backends::BackendResult<CliOutput> {
+    if let Some(FlamegraphReportCommand::Callers {
+        pattern,
+        self_samples,
+    }) = &command.mode
+    {
+        let min_percent = command.min_percent.unwrap_or(0.0);
+        let callers = analysis::analyze_callers_input(
+            &command.input,
+            command.lane.as_deref(),
+            pattern,
+            *self_samples,
+            command.limit,
+            min_percent,
+        )?;
+        let mut stderr = String::new();
+        if !command.json {
+            for warning in &callers.warnings {
+                use std::fmt::Write as _;
+                let _ = writeln!(stderr, "Warning: {}", folded::printable_field(warning));
+            }
+        }
+        return Ok(CliOutput {
+            stdout: analysis::render_callers_report(&callers, command.json)?,
+            stderr,
+            exit_code: 0,
+        });
+    }
     let mut report = analysis::analyze_input(&command.input, command.lane.as_deref())?;
     let min_percent = command.min_percent.unwrap_or(match command.mode {
         Some(FlamegraphReportCommand::Search { .. }) => 0.0,
@@ -2063,6 +2090,9 @@ fn dispatch_report_mode(
                 ));
             }
             render_flamegraph_entries(&selected, json)
+        }
+        FlamegraphReportCommand::Callers { .. } => {
+            unreachable!("callers mode handled before profile analysis")
         }
         FlamegraphReportCommand::Syscalls => {
             let selected = top_entries(&report.syscalls, limit, min_percent);

@@ -247,6 +247,15 @@ fn observed_native_pids(result: &ProfileResult) -> BackendResult<std::collection
             .ok_or("allocation history does not identify a BEAM VM")?;
         pids.insert(pid);
     }
+    if result.manifest.actual_backend == crate::manifest::BackendName::Heaptrack
+        && result.manifest.artifacts.iter().any(|p| {
+            p.file_name().and_then(|n| n.to_str())
+                == Some(crate::backends::heaptrack::TARGET_PID_FILE)
+        })
+    {
+        let pid_path = root.join(crate::backends::heaptrack::TARGET_PID_FILE);
+        pids.insert(read_verified_heaptrack_pid(&pid_path)?);
+    }
     let summary_path = root.join("summary.json");
     if summary_path.is_file() {
         let value: Value = serde_json::from_slice(&std::fs::read(summary_path)?)?;
@@ -264,6 +273,35 @@ fn observed_native_pids(result: &ProfileResult) -> BackendResult<std::collection
         }
     }
     Ok(pids)
+}
+
+fn read_verified_heaptrack_pid(path: &Path) -> BackendResult<u32> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err("heaptrack target PID artifact is not a regular file".into());
+    }
+    let mut raw = Vec::new();
+    file.take(32).read_to_end(&mut raw)?;
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| "heaptrack target PID artifact is not valid UTF-8")?;
+    let digits = text
+        .strip_suffix('\n')
+        .ok_or("heaptrack target PID artifact missing trailing newline")?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("heaptrack target PID artifact is invalid".into());
+    }
+    let pid = digits.parse::<u32>()?;
+    if pid == 0 {
+        return Err("heaptrack target PID must be positive".into());
+    }
+    Ok(pid)
 }
 
 fn heap_vm_pid(header: &str) -> Option<u32> {
@@ -458,6 +496,46 @@ mod tests {
                 .unwrap()
                 .contains("did not create its file")
         );
+        std::fs::remove_dir_all(out).unwrap();
+    }
+
+    #[test]
+    fn heaptrack_pid_requires_manifest_artifact_and_strict_format() {
+        let out = private_dir();
+        let mut res = result(out.join("run"));
+        std::fs::create_dir_all(res.layout.root()).unwrap();
+        res.manifest.actual_backend = BackendName::Heaptrack;
+        let pid_path = res
+            .layout
+            .root()
+            .join(crate::backends::heaptrack::TARGET_PID_FILE);
+        std::fs::write(&pid_path, b"4242\n").unwrap();
+
+        // Unlisted file is ignored (never trusted without backend artifact provenance).
+        assert!(observed_native_pids(&res).unwrap().is_empty());
+
+        res.manifest.artifacts.push(pid_path.clone());
+        let pids = observed_native_pids(&res).unwrap();
+        assert_eq!(pids.into_iter().collect::<Vec<_>>(), vec![4242]);
+
+        for invalid in [
+            b"04242\n".as_slice(),
+            b"4242".as_slice(),
+            b"4242 extra\n".as_slice(),
+            b"0\n".as_slice(),
+        ] {
+            std::fs::write(&pid_path, invalid).unwrap();
+            assert!(observed_native_pids(&res).is_err());
+        }
+
+        #[cfg(unix)]
+        {
+            let target = out.join("real.pid");
+            std::fs::write(&target, b"4242\n").unwrap();
+            std::fs::remove_file(&pid_path).unwrap();
+            std::os::unix::fs::symlink(&target, &pid_path).unwrap();
+            assert!(observed_native_pids(&res).is_err());
+        }
         std::fs::remove_dir_all(out).unwrap();
     }
 }

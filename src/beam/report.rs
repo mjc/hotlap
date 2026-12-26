@@ -83,6 +83,8 @@ pub struct BeamMemorySummary {
     pub block_bytes: Option<u64>,
     #[serde(default)]
     pub binary_holders: Vec<BeamBinaryHolderSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refc_binary_holders: Option<BeamRefcBinarySummary>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -91,6 +93,45 @@ pub struct BeamBinaryHolderSummary {
     pub bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shared_owner_group: Option<String>,
+}
+
+/// Candidate metadata scoped to a VM incarnation. An allocation ID can be reused.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BeamRefcBinarySummary {
+    pub snapshots: u64,
+    pub skipped_processes: u64,
+    pub truncated_processes: u64,
+    pub truncated_entries: u64,
+    pub latest_binaries: Vec<BeamRefcBinary>,
+    pub latest_unique_bytes: u64,
+    pub latest_holder_reference_bytes: u64,
+    pub repeated_candidates: u64,
+    pub newly_observed_candidates: u64,
+    pub no_longer_observed_after_gc: u64,
+    pub no_longer_observed_without_gc: u64,
+    pub no_longer_observed_unknown: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BeamRefcBinary {
+    pub id: String,
+    pub bytes: u64,
+    pub holders: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+struct RefcBinarySnapshot {
+    entries: Vec<RefcBinaryEntry>,
+    skipped_processes: u64,
+    truncated_processes: u64,
+    truncated_entries: u64,
+}
+
+#[derive(Deserialize)]
+struct RefcBinaryEntry {
+    id: String,
+    pid: String,
+    bytes: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -275,6 +316,30 @@ impl BeamReport {
                 out,
                 "  GC deltas unavailable. No comparable intervals. Resets={}",
                 m.gc_counter_resets
+            );
+        }
+        if let Some(holders) = &m.refc_binary_holders {
+            let _ = writeln!(
+                out,
+                "  Refc binary candidates ({} snapshots): latest {} distinct ID/size pairs, {}B unique, {}B across holder references. ERTS total comes from VM memory snapshots.",
+                holders.snapshots,
+                holders.latest_binaries.len(),
+                holders.latest_unique_bytes,
+                holders.latest_holder_reference_bytes
+            );
+            let _ = writeln!(
+                out,
+                "  Candidate observations: repeated={}, newly observed={}, absent after GC={}, absent without GC={}, absent with uncertain coverage or GC={}",
+                holders.repeated_candidates,
+                holders.newly_observed_candidates,
+                holders.no_longer_observed_after_gc,
+                holders.no_longer_observed_without_gc,
+                holders.no_longer_observed_unknown
+            );
+            let _ = writeln!(
+                out,
+                "  Holder collection skipped {} process inspections and truncated {} entries across {} process inspections.",
+                holders.skipped_processes, holders.truncated_entries, holders.truncated_processes
             );
         }
         if !self.ets_tables.is_empty() {
@@ -564,6 +629,7 @@ const KNOWN_KEYS: &[&str] = &[
     "block_bytes",
     "bytes",
     "shared_owner_group",
+    "refc_binary_holders",
     "monotonic_ns",
     "pid",
     "registered_name",
@@ -618,6 +684,7 @@ struct IngestState {
     scheds: BTreeMap<String, SchedAccum>,
     memory: BeamMemorySummary,
     previous_gc: Option<(u64, u64)>,
+    previous_holder_coverage: Option<bool>,
     ets: BTreeMap<String, (u64, u64)>,
     stacks: BTreeMap<String, u64>,
     busy_stacks: BTreeMap<String, u64>,
@@ -1011,7 +1078,77 @@ fn ingest_memory(state: &mut IngestState, map: &serde_json::Map<String, Value>) 
                 .saturating_add(words - last_words);
         }
     }
+    let gc_advanced = current
+        .zip(state.previous_gc)
+        .filter(|((count, words), (last_count, last_words))| {
+            count >= last_count && words >= last_words
+        })
+        .map(|((count, _), (last_count, _))| count > last_count);
+    ingest_refc_binary_holders(state, map.get("refc_binary_holders"), gc_advanced);
     state.previous_gc = current;
+}
+
+fn ingest_refc_binary_holders(
+    state: &mut IngestState,
+    value: Option<&Value>,
+    gc_advanced: Option<bool>,
+) {
+    let previous_complete = state.previous_holder_coverage.take();
+    let Some(snapshot) = value.and_then(|v| RefcBinarySnapshot::deserialize(v).ok()) else {
+        return;
+    };
+    let complete = snapshot.skipped_processes == 0
+        && snapshot.truncated_processes == 0
+        && snapshot.truncated_entries == 0;
+    state.previous_holder_coverage = Some(complete);
+    let summary = state.memory.refc_binary_holders.get_or_insert_default();
+    summary.snapshots += 1;
+    summary.skipped_processes = summary
+        .skipped_processes
+        .saturating_add(snapshot.skipped_processes);
+    summary.truncated_processes = summary
+        .truncated_processes
+        .saturating_add(snapshot.truncated_processes);
+    summary.truncated_entries = summary
+        .truncated_entries
+        .saturating_add(snapshot.truncated_entries);
+    let mut binaries = BTreeMap::<_, BTreeSet<_>>::new();
+    for entry in snapshot.entries {
+        binaries
+            .entry((entry.id, entry.bytes))
+            .or_default()
+            .insert(entry.pid);
+    }
+    if let Some(previous_complete) = previous_complete {
+        let mut repeated = 0;
+        for binary in &summary.latest_binaries {
+            if binaries.contains_key(&(binary.id.clone(), binary.bytes)) {
+                repeated += 1;
+            } else {
+                match (complete, gc_advanced) {
+                    (true, Some(true)) => summary.no_longer_observed_after_gc += 1,
+                    (true, Some(false)) => summary.no_longer_observed_without_gc += 1,
+                    _ => summary.no_longer_observed_unknown += 1,
+                }
+            }
+        }
+        summary.repeated_candidates += repeated;
+        if previous_complete {
+            summary.newly_observed_candidates += binaries.len() as u64 - repeated;
+        }
+    }
+    summary.latest_binaries = binaries
+        .into_iter()
+        .map(|((id, bytes), holders)| BeamRefcBinary { id, bytes, holders })
+        .collect();
+    summary.latest_unique_bytes = 0;
+    summary.latest_holder_reference_bytes = 0;
+    for binary in &summary.latest_binaries {
+        summary.latest_unique_bytes = summary.latest_unique_bytes.saturating_add(binary.bytes);
+        summary.latest_holder_reference_bytes = summary
+            .latest_holder_reference_bytes
+            .saturating_add(binary.bytes.saturating_mul(binary.holders.len() as u64));
+    }
 }
 
 fn ingest_binary_holder(state: &mut IngestState, map: &serde_json::Map<String, Value>) {
@@ -1278,4 +1415,38 @@ pub fn write_beam_artifacts(
         }
     }
     Ok(layout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IngestState, ingest_memory};
+
+    #[test]
+    fn holder_disappearance_after_gc_counter_reset_has_unknown_cause() {
+        let mut state = IngestState::default();
+        let mut observe = |count, entries| {
+            let row = serde_json::json!({
+                "total": 10_000,
+                "gc_count": count,
+                "gc_words": count,
+                "refc_binary_holders": {
+                    "entries": entries,
+                    "skipped_processes": 0,
+                    "truncated_processes": 0,
+                    "truncated_entries": 0
+                }
+            });
+            ingest_memory(&mut state, row.as_object().unwrap());
+        };
+        observe(
+            40,
+            serde_json::json!([{"id": "a", "pid": "<0.1.0>", "bytes": 4096}]),
+        );
+        observe(1, serde_json::json!([]));
+        assert_eq!(state.memory.gc_counter_resets, 1);
+        let holders = state.memory.refc_binary_holders.unwrap();
+        assert_eq!(holders.no_longer_observed_unknown, 1);
+        assert_eq!(holders.no_longer_observed_after_gc, 0);
+        assert_eq!(holders.no_longer_observed_without_gc, 0);
+    }
 }

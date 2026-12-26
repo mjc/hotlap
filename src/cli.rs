@@ -47,7 +47,7 @@ pub enum CliCommand {
     Profile(ProfileArgs),
     /// Report hotspots and category coverage from runs, folded stacks, or legacy SVGs.
     ///
-    /// Modes: full report (default when omitted), top, search, syscalls, summary, diff.
+    /// Modes: full report (default when omitted), top, search, callers, syscalls, summary, diff.
     Analyze(FlamegraphReportArgs),
     /// Low-level offline folding, rendering, parsing, and summarization commands.
     Plumbing {
@@ -637,6 +637,12 @@ pub enum FlamegraphReportCommand {
         #[arg(long = "self")]
         self_samples: bool,
     },
+    /// Show callers and call paths matching a case-insensitive substring.
+    Callers {
+        pattern: String,
+        #[arg(long = "self")]
+        self_samples: bool,
+    },
     /// Show syscall frame coverage.
     Syscalls,
     /// Show exclusive categories.
@@ -656,6 +662,10 @@ impl FlamegraphReportCommand {
             self,
             Self::Top { self_samples: true }
                 | Self::Search {
+                    self_samples: true,
+                    ..
+                }
+                | Self::Callers {
                     self_samples: true,
                     ..
                 }

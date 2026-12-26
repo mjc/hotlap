@@ -53,6 +53,7 @@ pub fn evaluate_jpperf_gate(argv: &[String], env_flags: &[(&str, &str)]) -> JpPe
                 "+JPperf" => match iter.next() {
                     Some("true" | "dump" | "map" | "all") => enabled = true,
                     Some("false") => disabled = true,
+                    Some("fp" | "no_fp") => {}
                     _ => unknown = true,
                 },
                 "+JMsingle" => match iter.next() {
@@ -65,6 +66,7 @@ pub fn evaluate_jpperf_gate(argv: &[String], env_flags: &[(&str, &str)]) -> JpPe
                         match rest {
                             "true" | "dump" | "map" | "all" => enabled = true,
                             "false" => disabled = true,
+                            "fp" | "no_fp" => {}
                             _ => unknown = true,
                         }
                     } else if let Some(rest) = tok.strip_prefix("+JMsingle=") {
@@ -126,6 +128,33 @@ pub fn evaluate_jpperf_gate(argv: &[String], env_flags: &[(&str, &str)]) -> JpPe
         warnings,
         remediation,
     }
+}
+
+/// Returns the explicit perf artifact directory, or `/tmp` when no override was supplied.
+/// Ambiguous and relative settings need a recorded dump path to establish the directory.
+pub(crate) fn jpperf_directory(
+    argv: &[String],
+    env_flags: &[(&str, &str)],
+) -> Option<std::path::PathBuf> {
+    fn directories<'a>(tokens: impl IntoIterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
+        let mut tokens = tokens.into_iter();
+        std::iter::from_fn(move || {
+            for token in tokens.by_ref() {
+                if token == "+JPperfdirectory" {
+                    return Some(tokens.next().unwrap_or_default());
+                }
+            }
+            None
+        })
+    }
+
+    let mut dirs = directories(argv.iter().map(String::as_str)).chain(
+        env_flags
+            .iter()
+            .flat_map(|(_, flags)| directories(flags.split_whitespace())),
+    );
+    let first = Path::new(dirs.next().unwrap_or("/tmp"));
+    (first.is_absolute() && dirs.all(|dir| Path::new(dir) == first)).then(|| first.to_owned())
 }
 
 /// One symbol entry parsed from a Linux `perf-<pid>.map` file written by `BeamAsm`.
@@ -322,27 +351,17 @@ pub fn read_beam_perf_map_reader<R: Read>(
 }
 
 fn parse_perf_map_line(line: &str, app_prefixes: &[&str]) -> Option<BeamPerfMapEntry> {
-    let trimmed = line.trim();
-    let (addr_tok, rest) = trimmed.split_once(char::is_whitespace)?;
-    let (size_tok, raw_sym) = rest.trim_start().split_once(char::is_whitespace)?;
-    let addr_hex = addr_tok.trim_start_matches("0x");
-    let size_hex = size_tok.trim_start_matches("0x");
-    let raw_sym = raw_sym.trim();
-    if raw_sym.is_empty() {
-        return None;
-    }
-    let start_addr = u64::from_str_radix(addr_hex, 16).ok()?;
-    let size = u64::from_str_radix(size_hex, 16).ok()?;
-    if size == 0 {
-        return None;
-    }
-    // Strip optional `BeamAsm` `$` prefix emitted by OTP `+JPperf true` only after preserving raw.
-    let normalized = raw_sym.strip_prefix('$').unwrap_or(raw_sym);
-    Some(BeamPerfMapEntry {
+    let (start_addr, size, raw_sym) = crate::perfdata::jit::perf_map_fields(line)?;
+    let normalized = normalize_beam_jit_name(raw_sym);
+    (!normalized.is_empty()).then(|| BeamPerfMapEntry {
         start_addr,
         size,
         symbol: parse_beam_symbol(normalized, app_prefixes),
     })
+}
+
+pub(crate) fn normalize_beam_jit_name(name: &str) -> &str {
+    name.strip_prefix('$').unwrap_or(name)
 }
 
 /// Coverage summary for frame-pointer unwinding across observed native samples.

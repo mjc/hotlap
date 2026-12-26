@@ -3,6 +3,107 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Guidance shared by native heap backends. The args probe is for the OTP
+/// launcher invocation, not an arbitrary application script.
+pub(crate) const DIRECT_EMULATOR_HINT: &str = concat!(
+    "Inspect the equivalent OTP launcher invocation with `erl -emu_args_exit` locally. ",
+    "It may print cookies. Preserve the full emulator arguments and launcher environment. ",
+    "Set BINDIR, ROOTDIR, PROGNAME and EMU=beam in the environment before running ",
+    "`hotlap memory -- <bindir>/beam.smp <emu_args>`."
+);
+
+pub(crate) struct HeapCookieRedaction {
+    argv_values: Vec<String>,
+    sensitive: bool,
+}
+
+impl HeapCookieRedaction {
+    pub(crate) fn new(argv: &[String]) -> Self {
+        use super::detect::{redact_argv, redact_lines};
+        let redacted = redact_argv(argv);
+        let mut argv_values: Vec<_> = argv
+            .iter()
+            .zip(&redacted)
+            .filter_map(|(original, safe)| cookie_value(original, safe).map(str::to_owned))
+            .collect();
+        for key in ["ERL_COOKIE", "RELEASE_COOKIE"] {
+            if let Ok(value) = std::env::var(key)
+                && !value.is_empty()
+            {
+                argv_values.push(value);
+            }
+        }
+        let mut nested_cookie = false;
+        for value in [
+            "ERL_AFLAGS",
+            "ERL_FLAGS",
+            "ERL_ZFLAGS",
+            "ELIXIR_ERL_OPTIONS",
+        ]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        {
+            for line in value.to_string_lossy().lines() {
+                let safe = redact_lines(line);
+                if safe != line {
+                    nested_cookie = true;
+                    argv_values.extend(cookie_value(line, &safe).map(str::to_owned));
+                }
+            }
+        }
+        let sensitive = argv != redacted
+            || !argv_values.is_empty()
+            || nested_cookie
+            || ["ERL_COOKIE", "RELEASE_COOKIE"]
+                .into_iter()
+                .any(|key| std::env::var_os(key).is_some());
+        argv_values.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+        argv_values.dedup();
+        Self {
+            argv_values,
+            sensitive,
+        }
+    }
+
+    pub(crate) fn sensitive(&self) -> bool {
+        self.sensitive
+    }
+
+    pub(crate) fn text(&self, text: &str) -> String {
+        self.argv_values
+            .iter()
+            .fold(super::detect::redact_lines(text), |safe, value| {
+                safe.replace(value, super::detect::REDACTED_VALUE)
+            })
+    }
+
+    pub(crate) fn write_log(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        bytes: &[u8],
+    ) -> std::io::Result<()> {
+        if self.sensitive {
+            std::fs::write(path, self.text(&String::from_utf8_lossy(bytes)))
+        } else {
+            super::detect::write_log(path, bytes)
+        }
+    }
+}
+
+fn cookie_value<'a>(original: &'a str, safe: &str) -> Option<&'a str> {
+    if safe == super::detect::REDACTED_VALUE {
+        return (!original.is_empty()).then_some(original);
+    }
+    let prefix = safe.strip_suffix("=[REDACTED]")?;
+    let suffix = original
+        .strip_prefix(prefix)?
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '=' | ':' | '\'' | '"'));
+    let value = suffix
+        .split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ';'))
+        .next()?;
+    (!value.is_empty()).then_some(value)
+}
+
 /// ERTS memory categories from `erlang:memory/0`, kept separate from native heap bytes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ErtsMemoryBreakdown {
@@ -174,5 +275,47 @@ pub fn classify_gc_behavior(
         gc_words_delta: Some(words_delta),
         live_bytes_delta: Some(live_delta),
         note,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CarrierUtilization, ErtsMemoryBreakdown};
+
+    #[test]
+    fn carrier_utilization_withholds_an_inconsistent_ratio() {
+        for (allocated, carriers) in [(0, 0), (1, 0), (101, 100), (u64::MAX, u64::MAX - 1)] {
+            let snapshot = CarrierUtilization::new("binary_alloc", allocated, carriers);
+            assert_eq!(snapshot.allocated_bytes, allocated);
+            assert_eq!(snapshot.carriers_size_bytes, carriers);
+            assert_eq!(snapshot.utilization, None);
+        }
+        assert_eq!(
+            CarrierUtilization::new("binary_alloc", 0, 100).utilization,
+            Some(0.0)
+        );
+        assert_eq!(
+            CarrierUtilization::new("binary_alloc", 100, 100).utilization,
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn erts_subcategories_are_bounded_by_their_parents() {
+        let mut memory = ErtsMemoryBreakdown {
+            total_bytes: 100,
+            system_bytes: 60,
+            processes_bytes: 40,
+            atom_bytes: 10,
+            binary_bytes: 15,
+            code_bytes: 20,
+            ets_bytes: 15,
+            separated_from_native_heap: true,
+        };
+        assert!(memory.subcategories_fit_total());
+        memory.ets_bytes += 1;
+        assert!(!memory.subcategories_fit_total());
+        memory.ets_bytes = u64::MAX;
+        assert!(!memory.subcategories_fit_total());
     }
 }

@@ -11,7 +11,8 @@
 %%
 %% Safety guarantees:
 %%   - No global tracing, no fprof, no distribution, no cookie discovery.
-%%   - Never dumps unbounded process_info(Pid, binary) by default.
+%%   - Refc-binary metadata is opt-in. OTP returns a full metadata list per BIF
+%%     call. The number of calls and the retained entries are capped.
 %%   - Bounded by max_procs, max_stack_depth, max_ets, max_samples, and duration_ms.
 
 -export([
@@ -34,7 +35,11 @@ default_opts() ->
         max_stack_depth => 24,
         max_ets => 32,
         max_bytes => 64 * 1024 * 1024,
-        enable_msacc => false
+        enable_msacc => false,
+        enable_refc_binary_holders => false,
+        max_refc_binary_processes => 16,
+        max_refc_binary_entries_per_process => 32,
+        max_refc_binary_entries_per_tick => 256
     }.
 
 start(OutPath) ->
@@ -68,7 +73,7 @@ start(OutPath, OptOverrides) when is_map(OptOverrides) ->
 
 collect(OutPath, Opts, Parent, Ref) ->
     {ok, File} = file:open(OutPath, [write, raw, binary, exclusive, {mode, 8#600}]),
-    try
+    with_close(fun() ->
         ok = file:change_mode(OutPath, 8#600),
         MaxBytes = min(maps:get(max_bytes, Opts), 64 * 1024 * 1024),
         Io = {File, counters:new(2, []), MaxBytes},
@@ -76,6 +81,7 @@ collect(OutPath, Opts, Parent, Ref) ->
         ok = write_header(Io, ExecInc),
         State = #{
             io => Io, exec_inc => ExecInc, opts => Opts,
+            holder_mask => holder_mask(Opts),
             interval_ms => max(1, maps:get(interval_ms, Opts)),
             deadline_ms => erlang:monotonic_time(millisecond) + max(1, maps:get(duration_ms, Opts)),
             max_samples => max(1, maps:get(max_samples, Opts)),
@@ -92,11 +98,17 @@ collect(OutPath, Opts, Parent, Ref) ->
         Summary = maps:with([samples, dropped_procs], Final),
         ok = write_footer(Io, Summary#{exec_inc => ExecInc}),
         ok = file:sync(File),
-        ok = file:close(File),
         {ok, Summary}
+    end, fun() -> file:close(File) end).
+
+with_close(Work, Close) ->
+    try Work() of
+        Result ->
+            ok = Close(),
+            Result
     catch
         Class:Reason:Stack ->
-            _ = file:close(File),
+            _ = try Close() catch _:_ -> ok end,
             erlang:raise(Class, Reason, Stack)
     end.
 
@@ -172,14 +184,17 @@ emit_tick(State = #{
     exec_inc := ExecInc,
     opts := Opts,
     samples := Samples,
-    dropped_procs := Dropped
+    dropped_procs := Dropped,
+    holder_mask := HolderMask
 }) ->
     MonoNs = erlang:monotonic_time(nanosecond),
     MaxProcs = max(1, maps:get(max_procs, Opts)),
     MaxDepth = max(1, maps:get(max_stack_depth, Opts)),
     MaxEts = max(1, maps:get(max_ets, Opts)),
-    NewDropped = emit_processes(Io, ExecInc, MonoNs, MaxProcs, MaxDepth, Samples),
-    emit_memory(Io, ExecInc, MonoNs),
+    {NewDropped, Selected, Total} =
+        emit_processes(Io, ExecInc, MonoNs, MaxProcs, MaxDepth, Samples),
+    Holders = binary_holders(HolderMask, Selected, Total, Opts),
+    emit_memory(Io, ExecInc, MonoNs, Holders),
     emit_ets(Io, ExecInc, MonoNs, MaxEts),
     case maps:get(enable_msacc, Opts, false) of
         true -> emit_msacc(Io, ExecInc, MonoNs);
@@ -283,7 +298,7 @@ emit_processes(Io, ExecInc, MonoNs, MaxProcs, MaxDepth, Samples) ->
     {Prefix, Rest} = lists:split(Offset, AllProcs),
     Selected = lists:sublist(Rest ++ Prefix, MaxProcs),
     Dropped = max(0, Total - length(Selected)),
-    lists:foldl(
+    LostProcs = lists:foldl(
         fun(Pid, Lost) ->
             case process_info(Pid, [
                 registered_name,
@@ -303,7 +318,8 @@ emit_processes(Io, ExecInc, MonoNs, MaxProcs, MaxDepth, Samples) ->
             end
         end,
         Dropped, Selected
-    ).
+    ),
+    {LostProcs, Selected, Total}.
 
 emit_one_process(Io, ExecInc, MonoNs, Pid, Info, MaxDepth) ->
     RegName =
@@ -345,7 +361,44 @@ emit_one_process(Io, ExecInc, MonoNs, Pid, Info, MaxDepth) ->
     _ = write_row(Io, Line),
     ok.
 
-emit_memory(Io, ExecInc, MonoNs) ->
+holder_mask(#{enable_refc_binary_holders := false}) -> disabled;
+holder_mask(#{enable_refc_binary_holders := true}) -> rand:uniform(1 bsl 64) - 1.
+
+binary_holders(disabled, _Selected, _Total, _Opts) -> "";
+binary_holders(Mask, Selected, Total, Opts) ->
+    ProcessCap = max(0, min(64, maps:get(max_refc_binary_processes, Opts))),
+    PerProcess = max(0, min(128, maps:get(max_refc_binary_entries_per_process, Opts))),
+    PerTick = max(0, min(512, maps:get(max_refc_binary_entries_per_tick, Opts))),
+    Pids = lists:sublist(Selected, ProcessCap),
+    {Entries, Skipped, Truncated, Omitted, _Left} = lists:foldl(
+        fun
+            (_, {Rows, Skip, Trim, Drop, 0}) -> {Rows, Skip + 1, Trim, Drop, 0};
+            (_, {Rows, Skip, Trim, Drop, Left}) when PerProcess =:= 0 ->
+                {Rows, Skip + 1, Trim, Drop, Left};
+            (Pid, {Rows, Skip, Trim, Drop, Left}) ->
+                case process_info(Pid, binary) of
+                    undefined -> {Rows, Skip + 1, Trim, Drop, Left};
+                    {binary, Binaries} ->
+                        Kept = lists:sublist(Binaries, min(PerProcess, Left)),
+                        Count = length(Kept),
+                        Missing = length(Binaries) - Count,
+                        PidStr = pid_to_list(Pid),
+                        NewRows = [
+                            io_lib:format("{\"id\":\"~B\",\"pid\":\"~s\",\"bytes\":~B}",
+                                [Id bxor Mask, PidStr, Size])
+                            || {Id, Size, _RefCount} <- Kept
+                        ],
+                        {Rows ++ NewRows, Skip, Trim + min(1, Missing), Drop + Missing, Left - Count}
+                end
+        end,
+        {[], Total - length(Pids), 0, 0, PerTick},
+        Pids
+    ),
+    io_lib:format(",\"refc_binary_holders\":{\"entries\":[~s],"
+        "\"skipped_processes\":~B,\"truncated_processes\":~B,\"truncated_entries\":~B}",
+        [lists:join(",", Entries), Skipped, Truncated, Omitted]).
+
+emit_memory(Io, ExecInc, MonoNs, Holders) ->
     Mem = erlang:memory(),
     AllocatorEvidence = allocator_evidence(),
     {GcCount, GcWords, _} = erlang:statistics(garbage_collection),
@@ -360,7 +413,7 @@ emit_memory(Io, ExecInc, MonoNs) ->
         "{\"schema_version\":~B,\"kind\":\"memory_snapshot\",\"exec_incarnation\":\"~s\","
         "\"monotonic_ns\":~B,\"total\":~B,\"processes\":~B,\"system\":~B,"
         "\"atom\":~B,\"binary\":~B,\"code\":~B,\"ets\":~B,"
-        "\"gc_count\":~B,\"gc_words\":~B~s}\n",
+        "\"gc_count\":~B,\"gc_words\":~B~s~s}\n",
         [
             ?SCHEMA_VERSION,
             esc(ExecInc),
@@ -374,7 +427,8 @@ emit_memory(Io, ExecInc, MonoNs) ->
             Ets,
             GcCount,
             GcWords,
-            AllocatorEvidence
+            AllocatorEvidence,
+            Holders
         ]
     ),
     _ = write_row(Io, Line),
@@ -513,3 +567,78 @@ esc(Value) when is_list(Value) ->
         end,
         Value
     ).
+
+-ifdef(TEST).
+-include_lib("eunit/include/eunit.hrl").
+
+close_preserves_first_io_error_test() ->
+    lists:foreach(fun(Error) ->
+        ?assertError({badmatch, {error, Error}},
+            with_close(fun() -> erlang:error({badmatch, {error, Error}}) end,
+                fun() -> self() ! closed, {error, eio} end)),
+        receive closed -> ok after 0 -> ?assert(false) end
+    end, [enospc, einval]),
+    ?assertError({badmatch, {error, eio}},
+        with_close(fun() -> ok end, fun() -> {error, eio} end)).
+shared_binary_metadata_and_release_test() ->
+    PidA = spawn(fun test_holder/0),
+    PidB = spawn(fun test_holder/0),
+    Parent = self(),
+    try
+        share_test_binary(PidA, PidB, Parent),
+        {binary, [{Id, 4096, _}]} = process_info(PidA, binary),
+        {binary, [{Id, 4096, _}]} = process_info(PidB, binary),
+        Opts = default_opts(),
+        Pair = iolist_to_binary(binary_holders(0, [PidA, PidB], 2, Opts)),
+        IdField = iolist_to_binary(io_lib:format("\"id\":\"~B\"", [Id])),
+        ?assertEqual(2, length(binary:matches(Pair, IdField))),
+        Bounded = iolist_to_binary(binary_holders(0, [PidA, PidB], 2,
+            Opts#{max_refc_binary_entries_per_tick => 1})),
+        ?assertEqual(1, length(binary:matches(Bounded, IdField))),
+        ?assertMatch({_, _}, binary:match(Bounded, <<"\"skipped_processes\":1">>)),
+        PidA ! {release, Parent},
+        receive {released, PidA} -> ok after 1000 -> error(release_timeout) end,
+        After = iolist_to_binary(binary_holders(0, [PidA, PidB], 2, Opts)),
+        ?assertEqual(1, length(binary:matches(After, IdField))),
+        PidB ! {release, Parent},
+        receive {released, PidB} -> ok after 1000 -> error(release_timeout) end,
+        ?assertEqual(nomatch, binary:match(
+            iolist_to_binary(binary_holders(0, [PidA, PidB], 2, Opts)), IdField)),
+        PidA ! {hold, Parent, {binary:copy(<<2>>, 2048), binary:copy(<<3>>, 4096)}},
+        receive {held, PidA} -> ok after 1000 -> error(hold_timeout) end,
+        Truncated = iolist_to_binary(binary_holders(0, [PidA], 1,
+            Opts#{max_refc_binary_entries_per_process => 1})),
+        ?assertEqual(1, length(binary:matches(Truncated, <<"\"id\":">>))),
+        ?assertMatch({_, _}, binary:match(Truncated,
+            <<"\"truncated_processes\":1,\"truncated_entries\":1">>))
+    after
+        PidA ! stop,
+        PidB ! stop
+    end.
+
+share_test_binary(PidA, PidB, Parent) ->
+    Bin = binary:copy(<<1>>, 4096),
+    lists:foreach(fun(Pid) -> Pid ! {hold, Parent, Bin} end, [PidA, PidB]),
+    lists:foreach(fun(Pid) ->
+        receive {held, Pid} -> ok after 1000 -> error(hold_timeout) end
+    end, [PidA, PidB]).
+
+test_holder() ->
+    receive
+        {hold, From, Bin} -> From ! {held, self()}, test_hold(Bin);
+        {release, From} ->
+            true = erlang:garbage_collect(),
+            From ! {released, self()},
+            test_holder();
+        stop -> ok
+    end.
+
+test_hold(Bin) ->
+    receive
+        Message = {release, _} when is_binary(Bin); is_tuple(Bin) ->
+            self() ! Message,
+            test_holder();
+        stop -> ok
+    end.
+
+-endif.
