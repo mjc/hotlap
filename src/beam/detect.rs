@@ -98,8 +98,11 @@ impl AttachIdentity {
         let row = std::str::from_utf8(&output.stdout).ok()?.trim();
         let (start, image) = row.split_at_checked(24)?;
         let image = image.trim();
+        if !is_beam_image(image) {
+            return None;
+        }
         let (file, meta) = open_regular_nonblock(Path::new(image))?;
-        if !is_beam_image(image) || !is_verified_beam_reader(file) {
+        if !is_verified_beam_reader(file) {
             return None;
         }
         Some(Self {
@@ -920,6 +923,15 @@ mod attach_scope {
             before
                 .evidence(Some(&before))
                 .contains("both attach boundaries")
+        );
+        let unbound = AttachIdentity {
+            bound_to_process: false,
+            ..identity("111")
+        };
+        assert!(
+            unbound
+                .evidence(Some(&unbound))
+                .contains("could not be bound directly to the running process")
         );
         assert!(
             before

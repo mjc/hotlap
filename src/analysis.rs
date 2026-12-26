@@ -1465,15 +1465,31 @@ fn read_join_status_file(path: &Path) -> JoinStatusState {
 
     const PREFIX: &[u8] = b"BEAM sidecar joined to native PID ";
 
-    let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return JoinStatusState::Missing;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(not(unix))]
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return JoinStatusState::Invalid,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return JoinStatusState::Missing,
+        Err(_) => return JoinStatusState::Invalid,
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return JoinStatusState::Missing,
+        Err(_) => return JoinStatusState::Invalid,
+    };
+    let Ok(meta) = file.metadata() else {
+        return JoinStatusState::Invalid;
     };
     if !meta.file_type().is_file() {
         return JoinStatusState::Invalid;
     }
-    let Ok(file) = std::fs::File::open(path) else {
-        return JoinStatusState::Invalid;
-    };
     let mut limited = file.take(257);
     let mut buf = [0_u8; 257];
     let mut read = 0_usize;
