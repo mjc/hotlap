@@ -546,6 +546,30 @@ fn beam_join_status_rejects_fifo_and_symlink_without_blocking() {
     assert!(!root.join("run.json").exists());
     assert!(hotlap::analysis::analyze_input(root, Some("beam_samples")).is_err());
     assert!(hotlap::analysis::analyze_input(&beam, Some("beam_samples")).is_err());
+
+    // prepare() must replace a FIFO without blocking and replace a hard link via a new inode.
+    std::fs::remove_file(&status_path).unwrap();
+    let mkfifo2 = std::process::Command::new("mkfifo")
+        .arg(&status_path)
+        .status()
+        .unwrap();
+    assert!(mkfifo2.success());
+    hotlap::artifacts::ArtifactLayout::new(root.to_path_buf())
+        .prepare()
+        .unwrap();
+    assert!(std::fs::symlink_metadata(&status_path).unwrap().is_file());
+
+    let unrelated = root.join("unrelated-keep.txt");
+    std::fs::write(&unrelated, "do not overwrite\n").unwrap();
+    std::fs::remove_file(&status_path).unwrap();
+    std::fs::hard_link(&unrelated, &status_path).unwrap();
+    hotlap::artifacts::ArtifactLayout::new(root.to_path_buf())
+        .prepare()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&unrelated).unwrap(),
+        "do not overwrite\n"
+    );
 }
 
 #[test]

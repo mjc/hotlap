@@ -631,6 +631,8 @@ fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
 fn offcpu_backend_rejects_cookie_bearing_bpftrace_launch_without_writing_script() {
     let root = tempfile::tempdir().expect("tempdir");
     let out = root.path().join("offcpu");
+    std::fs::create_dir_all(&out).expect("out dir");
+    std::fs::write(out.join("run.json"), "previous capture").expect("previous run.json");
     let runner = RecordingOffcpuRunner::default();
     let request = ProfileRequest {
         kind: ProfileKind::Offcpu,
@@ -640,7 +642,7 @@ fn offcpu_backend_rejects_cookie_bearing_bpftrace_launch_without_writing_script(
             "offcpu-script-canary".into(),
             "-noshell".into(),
         ],
-        out_dir: out,
+        out_dir: out.clone(),
         name: None,
         json: false,
         symbols: true,
@@ -662,6 +664,10 @@ fn offcpu_backend_rejects_cookie_bearing_bpftrace_launch_without_writing_script(
         .expect_err("cookie-bearing bpftrace launch must fail before script creation");
     assert!(!err.to_string().contains("offcpu-script-canary"));
     assert_eq!(runner.programs(), [] as [String; 0]);
+    assert_eq!(
+        std::fs::read_to_string(out.join("run.json")).expect("preserved run.json"),
+        "previous capture"
+    );
 }
 
 fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {

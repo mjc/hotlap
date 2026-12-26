@@ -311,10 +311,119 @@ fn split_func_and_arity(input: &str) -> (&str, Option<u32>) {
 }
 
 fn unquote_atom(input: &str) -> String {
-    if let Some(inner) = input.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-        inner.replace("\\'", "'").replace("\\\\", "\\")
+    let Some(inner) = input.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
+        return input.to_owned();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            out.push('\\');
+            break;
+        };
+        match esc {
+            'b' => out.push('\x08'),
+            'd' => out.push('\x7f'),
+            'e' => out.push('\x1b'),
+            'f' => out.push('\x0c'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            's' => out.push(' '),
+            't' => out.push('\t'),
+            'v' => out.push('\x0b'),
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '^' => {
+                if let Some(ctrl) = chars.next() {
+                    let b = ctrl as u32;
+                    if ctrl == '?' {
+                        out.push('\x7f');
+                    } else if let Ok(byte) = u8::try_from(b)
+                        && ctrl.is_ascii()
+                    {
+                        out.push(char::from(byte & 0x1f));
+                    } else {
+                        out.push(ctrl);
+                    }
+                } else {
+                    out.push('^');
+                }
+            }
+            'x' => decode_hex_atom_escape(&mut chars, &mut out),
+            '0'..='7' => decode_octal_atom_escape(esc, &mut chars, &mut out),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn decode_hex_atom_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String) {
+    if chars.peek() == Some(&'{') {
+        chars.next();
+        let mut hex = String::new();
+        while let Some(&c) = chars.peek() {
+            chars.next();
+            if c == '}' {
+                break;
+            }
+            hex.push(c);
+        }
+        if let Ok(code) = u32::from_str_radix(&hex, 16)
+            && let Some(decoded) = char::from_u32(code)
+        {
+            out.push(decoded);
+        } else {
+            out.push_str("\\x{");
+            out.push_str(&hex);
+            out.push('}');
+        }
+        return;
+    }
+    let mut hex = String::with_capacity(2);
+    for _ in 0..2 {
+        if let Some(&c) = chars.peek()
+            && c.is_ascii_hexdigit()
+        {
+            hex.push(c);
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if hex.len() == 2
+        && let Ok(code) = u32::from_str_radix(&hex, 16)
+        && let Some(decoded) = char::from_u32(code)
+    {
+        out.push(decoded);
     } else {
-        input.to_owned()
+        out.push_str("\\x");
+        out.push_str(&hex);
+    }
+}
+
+fn decode_octal_atom_escape(
+    first: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+) {
+    let mut value = u32::from(first as u8 - b'0');
+    for _ in 0..2 {
+        if let Some(&c) = chars.peek()
+            && ('0'..='7').contains(&c)
+        {
+            value = value * 8 + u32::from(c as u8 - b'0');
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if let Some(decoded) = char::from_u32(value) {
+        out.push(decoded);
     }
 }
 
@@ -441,6 +550,12 @@ mod tests {
         let quoted_elixir = parse_beam_symbol("'Elixir.Foo':bar/1", &[]);
         let unquoted_elixir = parse_beam_symbol("Elixir.Foo:bar/1", &[]);
         assert_eq!(quoted_elixir.group_key, unquoted_elixir.group_key);
+
+        let newline_atom = parse_beam_symbol("m:'a\\n'/1", &[]);
+        let backslash_n_atom = parse_beam_symbol("m:'a\\\\n'/1", &[]);
+        assert_ne!(newline_atom.group_key, backslash_n_atom.group_key);
+        assert_eq!(newline_atom.function_raw.as_deref(), Some("a\n"));
+        assert_eq!(backslash_n_atom.function_raw.as_deref(), Some("a\\n"));
 
         let off_a = parse_beam_symbol("erts_garbage_collect+0x10", &[]);
         let off_b = parse_beam_symbol("erts_garbage_collect+0x20", &[]);

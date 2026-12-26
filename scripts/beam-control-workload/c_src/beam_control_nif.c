@@ -75,8 +75,19 @@ static ERL_NIF_TERM beam_control_nif_dirty_io_sleep(
     req.tv_sec = (time_t)(millis / 1000ULL);
     req.tv_nsec = (long)((millis % 1000ULL) * 1000000ULL);
     struct timespec rem = {0, 0};
-    while (nanosleep(&req, &rem) == -1 && errno == EINTR) {
+    int rc = 0;
+    while ((rc = nanosleep(&req, &rem)) == -1 && errno == EINTR) {
         req = rem;
+    }
+    if (rc == -1) {
+        return enif_raise_exception(
+            env,
+            enif_make_tuple2(
+                env,
+                enif_make_atom(env, "nanosleep_failed"),
+                enif_make_int(env, errno)
+            )
+        );
     }
     return enif_make_uint64(env, millis);
 }

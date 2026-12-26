@@ -552,9 +552,50 @@ pub fn safe_command_line(argv: &[String]) -> String {
     redact_argv(argv).join(" ")
 }
 
+/// Returns `true` when argv carries a supported cookie-bearing CLI flag, `-env`
+/// binding, env assignment, or embedded cookie option that would expose a secret
+/// if persisted into a launch script or raw trace.
+#[must_use]
+pub(crate) fn command_contains_cookie_argument(argv: &[String]) -> bool {
+    let mut remaining = argv.iter().peekable();
+    while let Some(arg) = remaining.next() {
+        if arg == "-env"
+            && remaining
+                .next_if(|s| matches!(s.as_str(), "RELEASE_COOKIE" | "ERL_COOKIE"))
+                .is_some()
+        {
+            return true;
+        }
+        if is_cookie_flag(arg) {
+            return true;
+        }
+        if let Some((key, _)) = arg.split_once('=')
+            && (is_cookie_flag(key) || matches!(key, "RELEASE_COOKIE" | "ERL_COOKIE"))
+        {
+            return true;
+        }
+        if cookie_prefix(arg).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn preceded_by_env_flag(before: &str) -> bool {
+    let trimmed =
+        before.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ','));
+    let Some(prefix) = trimmed.strip_suffix("-env") else {
+        return false;
+    };
+    prefix
+        .chars()
+        .next_back()
+        .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+}
+
 // Once a command has been flattened into text, nested quotes and token
 // boundaries cannot be recovered reliably. Omit the remainder of that field.
-fn cookie_prefix(text: &str) -> Option<&str> {
+fn cookie_match(text: &str) -> Option<(&str, usize)> {
     [
         "-setcookie",
         "--cookie",
@@ -565,21 +606,123 @@ fn cookie_prefix(text: &str) -> Option<&str> {
     .into_iter()
     .flat_map(|key| text.match_indices(key))
     .filter_map(|(pos, key)| {
-        let left_ok = text[..pos]
+        let before = &text[..pos];
+        let left_ok = before
             .chars()
             .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric());
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        if !left_ok {
+            return None;
+        }
         let end = pos + key.len();
-        let right_ok = text[end..].starts_with(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '=' | '\'' | '"' | ':' | ',' | ';' | '\\' | ')' | ']' | '}'
-                )
-        });
-        (left_ok && right_ok).then_some(&text[..end])
+        let after = &text[end..];
+        let is_env_key = matches!(key, "RELEASE_COOKIE" | "ERL_COOKIE");
+        let right_ok = if is_env_key {
+            let after_closing_quote = after
+                .strip_prefix('"')
+                .or_else(|| after.strip_prefix('\''))
+                .unwrap_or(after);
+            let structured_binding = after.starts_with('=')
+                || after.starts_with(':')
+                || after_closing_quote.starts_with(':')
+                || after_closing_quote.starts_with(',')
+                || after_closing_quote.starts_with('=');
+            let env_flag_value = preceded_by_env_flag(before)
+                && after.starts_with(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '=' | '\'' | '"' | ':' | ',' | ';' | '\\' | ')' | ']' | '}'
+                        )
+                });
+            structured_binding || env_flag_value
+        } else {
+            after.starts_with(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '=' | '\'' | '"' | ':' | ',' | ';' | '\\' | ')' | ']' | '}'
+                    )
+            })
+        };
+        right_ok.then_some((&text[..end], key.len()))
     })
-    .min_by_key(|prefix| prefix.len())
+    .min_by_key(|(prefix, _)| prefix.len())
+}
+
+fn cookie_prefix(text: &str) -> Option<&str> {
+    cookie_match(text).map(|(prefix, _)| prefix)
+}
+
+#[derive(Default)]
+struct MultilineRedactionState {
+    open_quote: Option<char>,
+    continue_next_line: bool,
+}
+
+impl MultilineRedactionState {
+    fn update_from_match(&mut self, prefix: &str, key_len: usize, tail: &str) {
+        let key_start = prefix.len().saturating_sub(key_len);
+        let value_tail = match prefix[..key_start].chars().next_back() {
+            Some(q @ ('\'' | '"')) => tail.strip_prefix(q).unwrap_or(tail),
+            _ => tail,
+        };
+        self.update_from_tail(value_tail);
+    }
+
+    fn update_from_tail(&mut self, tail: &str) {
+        let mut active: Option<char> = None;
+        let mut escaped = false;
+        for ch in tail.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && active.is_some() {
+                escaped = true;
+                continue;
+            }
+            match active {
+                Some(q) if ch == q => active = None,
+                None if ch == '\'' || ch == '"' => active = Some(ch),
+                Some(_) | None => {}
+            }
+        }
+        self.open_quote = active;
+        let trimmed = tail.trim();
+        self.continue_next_line =
+            active.is_none() && (trimmed.is_empty() || trimmed == "=" || trimmed.ends_with('\\'));
+    }
+
+    fn consume_continuation(&mut self, body: &str) -> bool {
+        if let Some(quote) = self.open_quote {
+            let mut escaped = false;
+            for ch in body.chars() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if ch == quote {
+                    self.open_quote = None;
+                    break;
+                }
+            }
+            return true;
+        }
+        if self.continue_next_line {
+            self.continue_next_line = false;
+            self.update_from_tail(body);
+            if self.open_quote.is_none() && !body.trim_end().ends_with('\\') {
+                self.continue_next_line = false;
+            }
+            return true;
+        }
+        false
+    }
 }
 
 /// Masks cookie-bearing command fragments in nested options and diagnostics.
@@ -591,17 +734,21 @@ pub fn redact_diagnostic(text: &str) -> String {
     }
 }
 
-/// Scrubs cookie-bearing fragments independently on each line, preserving line endings
-/// and leaving unrelated lines intact.
+/// Scrubs cookie-bearing fragments line-by-line while tracking multiline quoted
+/// or line-continued cookie values so continuation lines cannot leak secrets.
 #[must_use]
 pub fn redact_lines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut state = MultilineRedactionState::default();
     for line in text.split_inclusive('\n') {
         let (body, newline) = match line.strip_suffix('\n') {
             Some(rest) => (rest, "\n"),
             None => (line, ""),
         };
-        if let Some(prefix) = cookie_prefix(body) {
+        if state.consume_continuation(body) {
+            out.push_str(REDACTED_VALUE);
+        } else if let Some((prefix, key_len)) = cookie_match(body) {
+            state.update_from_match(prefix, key_len, &body[prefix.len()..]);
             out.push_str(prefix);
             out.push('=');
             out.push_str(REDACTED_VALUE);
@@ -613,13 +760,22 @@ pub fn redact_lines(text: &str) -> String {
     out
 }
 
-/// Preserve opaque output byte-for-byte except for lines containing cookie options.
+/// Preserve opaque output byte-for-byte except for lines containing cookie options
+/// or their multiline continuations.
 pub(crate) fn write_log(path: impl AsRef<Path>, output: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut writer = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut state = MultilineRedactionState::default();
     for line in output.as_ref().split_inclusive(|byte| *byte == b'\n') {
         let text = String::from_utf8_lossy(line);
-        if let Some(prefix) = cookie_prefix(&text) {
+        let body = text.strip_suffix('\n').unwrap_or(&text);
+        if state.consume_continuation(body) {
+            writer.write_all(REDACTED_VALUE.as_bytes())?;
+            if line.ends_with(b"\n") {
+                writer.write_all(b"\n")?;
+            }
+        } else if let Some((prefix, key_len)) = cookie_match(body) {
+            state.update_from_match(prefix, key_len, &body[prefix.len()..]);
             write!(writer, "{prefix}={REDACTED_VALUE}")?;
             if line.ends_with(b"\n") {
                 writer.write_all(b"\n")?;
@@ -807,7 +963,8 @@ mod tests {
 #[cfg(test)]
 mod persistence_tests {
     use super::{
-        BeamDetectError, ProcessSnapshot, detect_beam_vms, redact_argv, redact_diagnostic,
+        BeamDetectError, ProcessSnapshot, command_contains_cookie_argument, detect_beam_vms,
+        redact_argv, redact_diagnostic, redact_lines, write_log,
     };
 
     #[test]
@@ -856,6 +1013,60 @@ mod persistence_tests {
             redact_diagnostic("foo-cookie=keep-me ERL_COOKIE_FILE=/etc/keep"),
             "foo-cookie=keep-me ERL_COOKIE_FILE=/etc/keep"
         );
+        assert_eq!(
+            redact_diagnostic("ERL_COOKIE is not configured; fallback enabled"),
+            "ERL_COOKIE is not configured; fallback enabled"
+        );
+        assert_eq!(
+            redact_diagnostic("cat ./MY_RELEASE_COOKIE=notes.txt"),
+            "cat ./MY_RELEASE_COOKIE=notes.txt"
+        );
+        assert!(!command_contains_cookie_argument(&[
+            "cat".to_owned(),
+            "./MY_RELEASE_COOKIE=notes.txt".to_owned(),
+        ]));
+        assert!(!command_contains_cookie_argument(&[
+            "echo".to_owned(),
+            "ERL_COOKIE is not configured; fallback enabled".to_owned(),
+        ]));
+        assert!(command_contains_cookie_argument(&[
+            "erl".to_owned(),
+            "-setcookie".to_owned(),
+            "secret".to_owned(),
+        ]));
+        assert!(command_contains_cookie_argument(&[
+            "env".to_owned(),
+            "RELEASE_COOKIE=secret".to_owned(),
+            "erl".to_owned(),
+        ]));
+
+        let multiline = "--cookie='line1\nsecret-canary'\nnext-safe-line\n";
+        let redacted_multi = redact_lines(multiline);
+        assert!(!redacted_multi.contains("secret-canary"));
+        assert!(redacted_multi.contains("next-safe-line\n"));
+
+        let quoted_flag_single_line =
+            "reading file for 'erl' '-setcookie' 'secret-canary'\ntotal allocations: 42\n";
+        let redacted_single = redact_lines(quoted_flag_single_line);
+        assert!(!redacted_single.contains("secret-canary"));
+        assert!(redacted_single.contains("total allocations: 42\n"));
+
+        let quoted_flag_multi = "'-setcookie' 'line1\nsecret-canary'\nnext-safe-line\n";
+        let scrubbed_quoted = redact_lines(quoted_flag_multi);
+        assert!(!scrubbed_quoted.contains("secret-canary"));
+        assert!(scrubbed_quoted.contains("next-safe-line\n"));
+
+        let continued = "erl -setcookie \\\nsecret-canary\nstill-safe\n";
+        let redacted_cont = redact_lines(continued);
+        assert!(!redacted_cont.contains("secret-canary"));
+        assert!(redacted_cont.contains("still-safe\n"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("multi.log");
+        write_log(&log_path, multiline.as_bytes()).unwrap();
+        let written = std::fs::read_to_string(&log_path).unwrap();
+        assert!(!written.contains("secret-canary"));
+        assert!(written.contains("next-safe-line\n"));
     }
 
     #[test]

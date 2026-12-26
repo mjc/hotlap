@@ -192,6 +192,14 @@ where
 {
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
         let method = validate_controls(request)?;
+        if method == OffcpuMethod::Bpftrace
+            && crate::beam::detect::command_contains_cookie_argument(&request.command)
+        {
+            return Err(
+                "refusing to launch cookie-bearing command via bpftrace temporary launch script; use --offcpu-method perf-sched instead"
+                    .into(),
+            );
+        }
         let started_at_unix_ms = unix_ms_now();
         let layout = ArtifactLayout::new(request.out_dir.clone());
         let tool_versions = resolve_required_tools(self.runner, &offcpu_tool_specs(method))?;
@@ -408,7 +416,7 @@ where
         use super::WorkloadOutcome;
         use std::io::Write;
 
-        if crate::beam::detect::redact_argv(&request.command) != request.command {
+        if crate::beam::detect::command_contains_cookie_argument(&request.command) {
             return Err(
                 "refusing to launch cookie-bearing command via bpftrace temporary launch script; use --offcpu-method perf-sched instead"
                     .into(),

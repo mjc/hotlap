@@ -101,6 +101,16 @@ fn strace_backend_rejects_cookie_bearing_launch_before_tracing() {
     assert!(!err.to_string().contains("strace-execve-canary"));
     assert_eq!(runner.programs(), [] as [String; 0]);
     assert!(!out.join("profile.raw.strace").exists());
+
+    // Non-BEAM filename containing a substring like MY_RELEASE_COOKIE= must not be refused.
+    let safe_request = ProfileRequest {
+        command: vec![
+            "cat".to_string(),
+            "./MY_RELEASE_COOKIE=notes.txt".to_string(),
+        ],
+        ..request
+    };
+    assert!(StraceBackend::new(&runner).profile(&safe_request).is_ok());
 }
 
 #[test]

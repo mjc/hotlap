@@ -74,7 +74,7 @@ where
 {
     fn profile(&self, request: &ProfileRequest) -> BackendResult<ProfileResult> {
         validate_controls(request)?;
-        if crate::beam::detect::redact_argv(&request.command) != request.command {
+        if crate::beam::detect::command_contains_cookie_argument(&request.command) {
             return Err(
                 "refusing to launch cookie-bearing command via strace because execve arguments are recorded into the raw trace"
                     .into(),
