@@ -37,6 +37,10 @@
         { pkgs, ... }:
         {
           default = import ./nix/hotlap.nix { inherit pkgs crane; };
+          hotlap-wrapped = import ./nix/hotlap.nix {
+            inherit pkgs crane;
+            withRuntimeTools = true;
+          };
         }
         // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isLinux || pkgs.stdenv.hostPlatform.isDarwin) {
           hotlap-addr2line = pkgs.callPackage ./nix/binutils-provider.nix { };
