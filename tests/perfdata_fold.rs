@@ -8628,19 +8628,25 @@ fn native_kcore_replaces_module_dso_names_only_when_recorded_addresses_match() {
     );
     let summary = summarize_perfdata(&bytes).unwrap();
     let mapping = summary.mmap_table.resolve_ref(11, MODULE_IP).unwrap();
-    let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
-        StaticSymbolResolver,
-        &root.path().join("perf.data"),
-        root.path(),
-        [],
-        &root.path().join("kallsyms"),
-    )
-    .with_kallsyms_fixup_mode(native_perf_kallsyms_fixup_mode());
+    let make_resolver = || {
+        let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
+            StaticSymbolResolver,
+            &root.path().join("perf.data"),
+            root.path(),
+            [],
+            &root.path().join("kallsyms"),
+        )
+        .with_kallsyms_fixup_mode(native_perf_kallsyms_fixup_mode());
+        let current =
+            summarize_perfdata(&std::fs::read(root.path().join("perf.data")).unwrap()).unwrap();
+        resolver.initialize_kernel_maps(&current.mmap_table);
+        resolver
+    };
+    let resolver = make_resolver();
     let core = summary
         .mmap_table
         .resolve_ref(11, 0xffff_ffff_8100_0010)
         .unwrap();
-    resolver.initialize_kernel_maps(&summary.mmap_table);
     assert_eq!(resolved_kernel_dso(&resolver, &core), "[kernel.kallsyms]");
     assert_eq!(
         resolved_kernel_dso(&resolver, &mapping),
@@ -8676,19 +8682,6 @@ fn native_kcore_replaces_module_dso_names_only_when_recorded_addresses_match() {
         let (_, _, native) = query_native_module_kallsyms(root.path(), &[]);
         assert_eq!(actual.as_bytes(), native);
     }
-    let new_resolver = || {
-        let resolver = perf_symbol_resolver_for_perfdata_file_with_object_and_system_sources(
-            StaticSymbolResolver,
-            &root.path().join("perf.data"),
-            root.path(),
-            [],
-            &root.path().join("kallsyms"),
-        );
-        let current =
-            summarize_perfdata(&std::fs::read(root.path().join("perf.data")).unwrap()).unwrap();
-        resolver.initialize_kernel_maps(&current.mmap_table);
-        resolver
-    };
     // Matching kernel identity alone cannot validate a module loaded elsewhere.
     std::fs::write(
         root.path().join("modules"),
@@ -8697,7 +8690,7 @@ fn native_kcore_replaces_module_dso_names_only_when_recorded_addresses_match() {
     .unwrap();
     let (script, _, _) = query_native_module_kallsyms(root.path(), &[]);
     assert!(script.contains("first+0x10 ([a])"), "{script}");
-    assert_eq!(resolved_kernel_dso(&new_resolver(), &mapping), "[a]");
+    assert_eq!(resolved_kernel_dso(&make_resolver(), &mapping), "[a]");
     std::fs::write(
         root.path().join("modules"),
         "a 16384 0 - Live 0xffffffffc1000000\nb 16384 0 - Live 0xffffffffc1010000\n",
@@ -8714,10 +8707,10 @@ fn native_kcore_replaces_module_dso_names_only_when_recorded_addresses_match() {
     std::fs::write(root.path().join("perf.data"), &relocated).unwrap();
     let (script, _, _) = query_native_module_kallsyms(root.path(), &[]);
     assert!(script.contains("first+0x10 ([a])"), "{script}");
-    assert_eq!(resolved_kernel_dso(&new_resolver(), &mapping), "[a]");
+    assert_eq!(resolved_kernel_dso(&make_resolver(), &mapping), "[a]");
     std::fs::write(root.path().join("perf.data"), &bytes).unwrap();
     std::fs::write(root.path().join("kcore"), b"truncated").unwrap();
-    assert_eq!(resolved_kernel_dso(&new_resolver(), &mapping), "[a]");
+    assert_eq!(resolved_kernel_dso(&make_resolver(), &mapping), "[a]");
 }
 
 #[cfg(target_os = "linux")]
@@ -10284,7 +10277,19 @@ fn module_kallsyms_three_overlapping_rows_return_native_middle_root_not_lowest_s
         .iter()
         .map(|(name, end)| (name.as_str(), *end))
         .collect::<Vec<_>>();
-    assert_native_module_kallsyms_parity(&text, 0xffff_ffff_c100_0f80, "row_01", &expected_ends);
+    let expected_frame = if native_perf_kallsyms_fixup_mode()
+        == hotlap::symbols::KallsymsFixupMode::ClampedToNextStart
+    {
+        "[[a]]"
+    } else {
+        "row_01"
+    };
+    assert_native_module_kallsyms_parity(
+        &text,
+        0xffff_ffff_c100_0f80,
+        expected_frame,
+        &expected_ends,
+    );
     assert_native_overlapping_module_tree_parity(3);
 }
 
