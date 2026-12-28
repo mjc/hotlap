@@ -1131,6 +1131,47 @@ struct ObjectSymbolCandidates {
     user_eligible: Vec<bool>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum KallsymsFixupMode {
+    /// Matches `perf < 7.4` (including Linux 6.x and `7.2.9`), where
+    /// page-rounded module/core boundary extents can extend past a subsequent
+    /// symbol on the same page.
+    #[default]
+    Legacy,
+    /// Matches `perf >= 7.4` (`tools/perf/util/symbol.c:305-307`), which clamps
+    /// `prev->end` to `curr->start` whenever a page-rounded boundary extent
+    /// would extend past the next symbol.
+    ClampedToNextStart,
+}
+
+impl KallsymsFixupMode {
+    #[must_use]
+    pub const fn for_perf_version(major: u64, minor: u64) -> Self {
+        if major > 7 || (major == 7 && minor >= 4) {
+            Self::ClampedToNextStart
+        } else {
+            Self::Legacy
+        }
+    }
+
+    #[must_use]
+    pub fn from_perf_version_output(output: &str) -> Option<Self> {
+        let token = output
+            .split_whitespace()
+            .find(|part| part.as_bytes().first().is_some_and(u8::is_ascii_digit))?;
+        let mut parts = token.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts
+            .next()
+            .and_then(|part| {
+                let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse::<u64>().ok()
+            })
+            .unwrap_or(0);
+        Some(Self::for_perf_version(major, minor))
+    }
+}
+
 pub struct PerfSymbolResolver<O> {
     object_resolver: O,
     address_cache: Mutex<ObjectAddressCache>,
@@ -1139,6 +1180,7 @@ pub struct PerfSymbolResolver<O> {
     recorded_kernel_build_id: Option<String>,
     file_kernel_cache: Option<FileKernelCache>,
     cached_kernel_symbols: Option<CachedKernelSymbols>,
+    kallsyms_fixup_mode: KallsymsFixupMode,
     kallsyms: Option<Kallsyms>,
     live_kallsyms: Option<Kallsyms>,
     live_kallsyms_path: Option<PathBuf>,
@@ -1264,7 +1306,12 @@ enum NativeDestination<'a> {
 }
 
 impl NativePrepared {
+    #[cfg(test)]
     fn new(source: &str) -> Self {
+        Self::new_with_mode(source, KallsymsFixupMode::default())
+    }
+
+    fn new_with_mode(source: &str, fixup_mode: KallsymsFixupMode) -> Self {
         #[cfg(test)]
         MODULE_KALLSYMS_TREE_BUILDS.with(|count| count.set(count.get() + 1));
         let mut rows = Vec::new();
@@ -1308,6 +1355,9 @@ impl NativePrepared {
             } else {
                 previous.address.wrapping_add(4096).wrapping_add(4095) & !4095
             };
+            if fixup_mode == KallsymsFixupMode::ClampedToNextStart && previous.end > next_address {
+                previous.end = next_address;
+            }
         }
         if let Some(&last) = order.last() {
             rows[last].end = rows[last]
@@ -1515,9 +1565,14 @@ impl KallsymsReferenceSource {
 }
 
 impl LiveKallsymsSnapshot {
+    #[cfg(test)]
     fn load(path: &Path) -> Option<Self> {
+        Self::load_with_mode(path, KallsymsFixupMode::default())
+    }
+
+    fn load_with_mode(path: &Path, fixup_mode: KallsymsFixupMode) -> Option<Self> {
         let text = std::fs::read_to_string(path).ok()?.into_boxed_str();
-        let prepared = NativePrepared::new(&text);
+        let prepared = NativePrepared::new_with_mode(&text, fixup_mode);
         Some(Self {
             physical: Arc::new(KallsymsReferenceSource::new(text)),
             prepared: Mutex::new(Some(prepared)),
@@ -1526,9 +1581,17 @@ impl LiveKallsymsSnapshot {
     }
 
     fn load_cache(debug_dir: &Path, build_id: &str) -> Option<Self> {
+        Self::load_cache_with_mode(debug_dir, build_id, KallsymsFixupMode::default())
+    }
+
+    fn load_cache_with_mode(
+        debug_dir: &Path,
+        build_id: &str,
+        fixup_mode: KallsymsFixupMode,
+    ) -> Option<Self> {
         perf_build_id_kallsyms_paths(debug_dir, build_id)
             .into_iter()
-            .filter_map(|path| Self::load(&path))
+            .filter_map(|path| Self::load_with_mode(&path, fixup_mode))
             .find(|source| {
                 !source
                     .prepared
@@ -1609,6 +1672,7 @@ impl LiveKallsymsSnapshot {
 struct FileKernelCache {
     perfdata: PathBuf,
     debug_dir: PathBuf,
+    kallsyms_fixup_mode: KallsymsFixupMode,
     loaded: OnceLock<CachedKernelSymbols>,
     arch: OnceLock<Option<crate::perfdata::unwind::PerfArch>>,
 }
@@ -1617,6 +1681,7 @@ struct FileKernelCache {
 struct CachedKernelSymbols {
     build_id: Option<String>,
     debug_dir: PathBuf,
+    kallsyms_fixup_mode: KallsymsFixupMode,
     kallsyms: OnceLock<Option<LiveKallsymsSnapshot>>,
     elf: Option<PathBuf>,
 }
@@ -1625,7 +1690,11 @@ impl CachedKernelSymbols {
     fn kallsyms(&self) -> Option<&LiveKallsymsSnapshot> {
         self.kallsyms
             .get_or_init(|| {
-                LiveKallsymsSnapshot::load_cache(&self.debug_dir, self.build_id.as_deref()?)
+                LiveKallsymsSnapshot::load_cache_with_mode(
+                    &self.debug_dir,
+                    self.build_id.as_deref()?,
+                    self.kallsyms_fixup_mode,
+                )
             })
             .as_ref()
     }
@@ -1648,6 +1717,7 @@ impl FileKernelCache {
             let elf = perf_build_id_elf_path(&self.debug_dir, &build_id);
             CachedKernelSymbols {
                 debug_dir: self.debug_dir.clone(),
+                kallsyms_fixup_mode: self.kallsyms_fixup_mode,
                 kallsyms: OnceLock::new(),
                 elf: elf.exists().then_some(elf),
                 build_id: Some(build_id),
@@ -2364,6 +2434,7 @@ where
             recorded_kernel_build_id: None,
             file_kernel_cache: None,
             cached_kernel_symbols: None,
+            kallsyms_fixup_mode: KallsymsFixupMode::default(),
             kallsyms: None,
             live_kallsyms: None,
             live_kallsyms_path: None,
@@ -2388,6 +2459,18 @@ where
     #[must_use]
     pub fn with_debug_dir(mut self, path: PathBuf) -> Self {
         self.debug_dir = Some(path);
+        self
+    }
+
+    #[must_use]
+    pub fn with_kallsyms_fixup_mode(mut self, mode: KallsymsFixupMode) -> Self {
+        self.kallsyms_fixup_mode = mode;
+        if let Some(cache) = &mut self.file_kernel_cache {
+            cache.kallsyms_fixup_mode = mode;
+        }
+        if let Some(cache) = &mut self.cached_kernel_symbols {
+            cache.kallsyms_fixup_mode = mode;
+        }
         self
     }
 
@@ -2452,6 +2535,7 @@ where
         self.file_kernel_cache = Some(FileKernelCache {
             perfdata: perfdata.to_path_buf(),
             debug_dir: debug_dir.to_path_buf(),
+            kallsyms_fixup_mode: self.kallsyms_fixup_mode,
             loaded: OnceLock::new(),
             arch: OnceLock::new(),
         });
@@ -2470,6 +2554,7 @@ where
         self_with_debug_dir.cached_kernel_symbols = Some(CachedKernelSymbols {
             build_id: Some(build_id.to_owned()),
             debug_dir: debug_dir.to_owned(),
+            kallsyms_fixup_mode: self_with_debug_dir.kallsyms_fixup_mode,
             kallsyms: OnceLock::new(),
             elf: kernel_elf.exists().then_some(kernel_elf),
         });
@@ -2649,7 +2734,21 @@ impl Kallsyms {
     ///
     /// Returns an error when no valid module symbols are present for that module.
     pub fn parse_modules_for_path(text: &str, module_path: &str) -> Result<Self, String> {
-        let symbols = Self::parse_module_symbols(text)
+        Self::parse_modules_for_path_with_mode(text, module_path, KallsymsFixupMode::default())
+    }
+
+    /// Parses symbols for `module_path` using the specified `perf`
+    /// `symbols__fixup_end` boundary semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `module_path` has no surviving symbols in `text`.
+    pub fn parse_modules_for_path_with_mode(
+        text: &str,
+        module_path: &str,
+        fixup_mode: KallsymsFixupMode,
+    ) -> Result<Self, String> {
+        let symbols = Self::parse_module_symbols_with_mode(text, fixup_mode)
             .into_iter()
             .filter(|row| row.module == Some(module_path))
             .map(|row| (row.address, row.into_module_symbol(module_path)))
@@ -2677,10 +2776,20 @@ impl Kallsyms {
     }
 
     fn parse_module_symbols(text: &str) -> Vec<BorrowedKallsymsRow<'_>> {
-        Self::parse_global_kallsyms(text)
+        Self::parse_module_symbols_with_mode(text, KallsymsFixupMode::default())
     }
 
-    fn parse_global_kallsyms(text: &str) -> Vec<BorrowedKallsymsRow<'_>> {
+    fn parse_module_symbols_with_mode(
+        text: &str,
+        fixup_mode: KallsymsFixupMode,
+    ) -> Vec<BorrowedKallsymsRow<'_>> {
+        Self::parse_global_kallsyms(text, fixup_mode)
+    }
+
+    fn parse_global_kallsyms(
+        text: &str,
+        fixup_mode: KallsymsFixupMode,
+    ) -> Vec<BorrowedKallsymsRow<'_>> {
         #[cfg(test)]
         MODULE_KALLSYMS_TREE_BUILDS.with(|count| count.set(count.get() + 1));
         let mut symbols = Vec::new();
@@ -2715,7 +2824,7 @@ impl Kallsyms {
         // to the right in __symbols__insert (361). Own only module survivors.
         symbols.sort_by_key(|row| row.address);
         if !symbols.is_empty() {
-            fixup_kallsyms_symbol_ends_like_perf(&mut symbols);
+            fixup_kallsyms_symbol_ends_like_perf(&mut symbols, fixup_mode);
         }
         symbols.dedup_by(|next, current| {
             if next.address != current.address {
@@ -4390,7 +4499,12 @@ where
 
     fn live_kallsyms_snapshot(&self) -> Option<&LiveKallsymsSnapshot> {
         self.live_kallsyms_cache
-            .get_or_init(|| LiveKallsymsSnapshot::load(self.live_kallsyms_path.as_deref()?))
+            .get_or_init(|| {
+                LiveKallsymsSnapshot::load_with_mode(
+                    self.live_kallsyms_path.as_deref()?,
+                    self.kallsyms_fixup_mode,
+                )
+            })
             .as_ref()
     }
 
@@ -8754,7 +8868,10 @@ fn insert_kallsyms_symbol(
     symbols.insert(address, symbol);
 }
 
-fn fixup_kallsyms_symbol_ends_like_perf(symbols: &mut [BorrowedKallsymsRow<'_>]) {
+fn fixup_kallsyms_symbol_ends_like_perf(
+    symbols: &mut [BorrowedKallsymsRow<'_>],
+    fixup_mode: KallsymsFixupMode,
+) {
     #[cfg(test)]
     MODULE_KALLSYMS_END_FIXUP_PASSES.with(|count| count.set(count.get() + 1));
     for index in 1..symbols.len() {
@@ -8772,6 +8889,9 @@ fn fixup_kallsyms_symbol_ends_like_perf(symbols: &mut [BorrowedKallsymsRow<'_>])
         } else {
             round_up_to_page(previous.address.saturating_add(4096))
         };
+        if fixup_mode == KallsymsFixupMode::ClampedToNextStart && previous.end > current.address {
+            previous.end = current.address;
+        }
     }
     if let Some(last) = symbols.last_mut() {
         last.end = round_up_to_page(last.address.saturating_add(4096));
@@ -13027,6 +13147,7 @@ mod tests {
         resolver.cached_kernel_symbols = Some(super::CachedKernelSymbols {
             build_id: Some(id),
             debug_dir: root.path().into(),
+            kallsyms_fixup_mode: super::KallsymsFixupMode::default(),
             kallsyms: std::sync::OnceLock::new(),
             elf: None,
         });
@@ -20958,5 +21079,197 @@ mod tests {
             }
             Ok(self.response.clone())
         }
+    }
+
+    #[test]
+    fn kallsyms_fixup_mode_parses_linux_perf_versions() {
+        use super::KallsymsFixupMode;
+
+        for (raw, expected) in [
+            ("perf version 6.1.0", Some(KallsymsFixupMode::Legacy)),
+            ("perf version 6.12.15", Some(KallsymsFixupMode::Legacy)),
+            ("perf version 7.2.9", Some(KallsymsFixupMode::Legacy)),
+            ("perf version 7.3.1", Some(KallsymsFixupMode::Legacy)),
+            (
+                "perf version 7.4",
+                Some(KallsymsFixupMode::ClampedToNextStart),
+            ),
+            (
+                "perf version 7.4.0",
+                Some(KallsymsFixupMode::ClampedToNextStart),
+            ),
+            (
+                "perf version 7.4.g1234",
+                Some(KallsymsFixupMode::ClampedToNextStart),
+            ),
+            (
+                "perf version 8.0.0",
+                Some(KallsymsFixupMode::ClampedToNextStart),
+            ),
+            ("perf version unknown", None),
+        ] {
+            assert_eq!(
+                KallsymsFixupMode::from_perf_version_output(raw),
+                expected,
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn kallsyms_fixup_mode_matches_perf_7_2_9_and_7_4_boundary_and_alias_semantics() {
+        use super::{Kallsyms, KallsymsFixupMode};
+
+        // Module-to-core boundary on the same page.
+        let boundary = "ffffffff81000000 T _stext\n\
+                        ffffffff81000100 T _etext\n\
+                        ffffffffc1000000 T first\t[a]\n\
+                        ffffffffc1000100 T core_boundary\n\
+                        ffffffffc1002000 T next\t[a]\n\
+                        ffffffffc1010000 T sentinel\t[b]\n";
+        let legacy_mod =
+            Kallsyms::parse_modules_for_path_with_mode(boundary, "[a]", KallsymsFixupMode::Legacy)
+                .unwrap();
+        let clamped_mod = Kallsyms::parse_modules_for_path_with_mode(
+            boundary,
+            "[a]",
+            KallsymsFixupMode::ClampedToNextStart,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_mod.symbols[&0xffff_ffff_c100_0000].end,
+            Some(0xffff_ffff_c100_1000)
+        );
+        assert_eq!(
+            clamped_mod.symbols[&0xffff_ffff_c100_0000].end,
+            Some(0xffff_ffff_c100_0100)
+        );
+        // Terminal symbol remains roundup(start, 4096) + 4096 in both modes.
+        assert_eq!(
+            legacy_mod.symbols[&0xffff_ffff_c100_2000].end,
+            Some(0xffff_ffff_c100_3000)
+        );
+        assert_eq!(
+            clamped_mod.symbols[&0xffff_ffff_c100_2000].end,
+            Some(0xffff_ffff_c100_3000)
+        );
+
+        // Equal-address tie between strong [a] and weak [b]: perf 7.4 clamps
+        // strong's end to 0 length before duplicate removal, so weak [b] wins.
+        let mod_tie = "ffffffff81000000 T _stext\n\
+                       ffffffff81000100 T _etext\n\
+                       ffffffffc1000000 T strong\t[a]\n\
+                       ffffffffc1000000 W weak\t[b]\n\
+                       ffffffffc1000100 T next\t[a]\n\
+                       ffffffffc1010000 T sentinel\t[b]\n";
+        let legacy_a =
+            Kallsyms::parse_modules_for_path_with_mode(mod_tie, "[a]", KallsymsFixupMode::Legacy)
+                .unwrap();
+        assert_eq!(
+            legacy_a.symbols[&0xffff_ffff_c100_0000].name.as_ref(),
+            "strong"
+        );
+        let clamped_a = Kallsyms::parse_modules_for_path_with_mode(
+            mod_tie,
+            "[a]",
+            KallsymsFixupMode::ClampedToNextStart,
+        )
+        .unwrap();
+        assert!(!clamped_a.symbols.contains_key(&0xffff_ffff_c100_0000));
+        let clamped_b = Kallsyms::parse_modules_for_path_with_mode(
+            mod_tie,
+            "[b]",
+            KallsymsFixupMode::ClampedToNextStart,
+        )
+        .unwrap();
+        assert_eq!(
+            clamped_b.symbols[&0xffff_ffff_c100_0000].name.as_ref(),
+            "weak"
+        );
+
+        // Core alias tie with bracketed marker name.
+        assert_core_kallsyms_fixup_modes();
+    }
+
+    fn assert_core_kallsyms_fixup_modes() {
+        use super::{Kallsyms, KallsymsFixupMode, NativePrepared};
+
+        let core_tie = "ffffffff81000000 T _stext\n\
+                        ffffffff81000010 T strong\n\
+                        ffffffff81000010 W weak[marker]\n\
+                        ffffffff81000100 T next\n";
+        let legacy_core = NativePrepared::new_with_mode(core_tie, KallsymsFixupMode::Legacy)
+            .finish_ordinary(core_tie, None);
+        let clamped_core =
+            NativePrepared::new_with_mode(core_tie, KallsymsFixupMode::ClampedToNextStart)
+                .finish_ordinary(core_tie, None);
+        assert_eq!(
+            legacy_core
+                .core
+                .resolve_relocated(core_tie, 0xffff_ffff_8100_0010, 0)
+                .as_deref(),
+            Some("strong+0x0")
+        );
+        assert_eq!(
+            clamped_core
+                .core
+                .resolve_relocated(core_tie, 0xffff_ffff_8100_0010, 0)
+                .as_deref(),
+            Some("weak[marker]+0x0")
+        );
+
+        // Non-overlapping bracketed core symbol after clamp.
+        let core_pair = "ffffffff81000000 T _stext\n\
+                         ffffffff81000010 T first\n\
+                         ffffffff81000020 T later[marker]\n\
+                         ffffffff81000100 T next\n";
+        let legacy_pair = NativePrepared::new_with_mode(core_pair, KallsymsFixupMode::Legacy)
+            .finish_ordinary(core_pair, None);
+        let clamped_pair =
+            NativePrepared::new_with_mode(core_pair, KallsymsFixupMode::ClampedToNextStart)
+                .finish_ordinary(core_pair, None);
+        assert_eq!(
+            legacy_pair
+                .core
+                .resolve_relocated(core_pair, 0xffff_ffff_8100_0050, 0)
+                .as_deref(),
+            Some("first+0x40")
+        );
+        assert_eq!(
+            clamped_pair
+                .core
+                .resolve_relocated(core_pair, 0xffff_ffff_8100_0050, 0)
+                .as_deref(),
+            Some("later[marker]+0x30")
+        );
+
+        // Discarded alias predecessor extent.
+        let discarded = "ffffffff81000000 T _stext\n\
+                         ffffffff81000100 T _etext\n\
+                         ffffffffc1000000 T previous\t[a]\n\
+                         ffffffffc1000100 W weak\t[b]\n\
+                         ffffffffc1000100 T winner\t[a]\n\
+                         ffffffffc1010000 T sentinel\t[b]\n";
+        let legacy_disc =
+            Kallsyms::parse_modules_for_path_with_mode(discarded, "[a]", KallsymsFixupMode::Legacy)
+                .unwrap();
+        let clamped_disc = Kallsyms::parse_modules_for_path_with_mode(
+            discarded,
+            "[a]",
+            KallsymsFixupMode::ClampedToNextStart,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_disc.symbols[&0xffff_ffff_c100_0000].end,
+            Some(0xffff_ffff_c100_1000)
+        );
+        assert_eq!(
+            clamped_disc.symbols[&0xffff_ffff_c100_0000].end,
+            Some(0xffff_ffff_c100_0100)
+        );
+        assert_eq!(
+            clamped_disc.symbols[&0xffff_ffff_c100_0100].name.as_ref(),
+            "winner"
+        );
     }
 }

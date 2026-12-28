@@ -5690,6 +5690,27 @@ fn write_native_kallsyms_fixture_with_mappings(
 }
 
 #[cfg(target_os = "linux")]
+fn native_perf_kallsyms_fixup_mode() -> hotlap::symbols::KallsymsFixupMode {
+    use std::sync::OnceLock;
+
+    static MODE: OnceLock<hotlap::symbols::KallsymsFixupMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let output = Command::new("perf")
+            .arg("--version")
+            .output()
+            .expect("query native perf version");
+        assert!(
+            output.status.success(),
+            "perf --version failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        hotlap::symbols::KallsymsFixupMode::from_perf_version_output(&stdout)
+            .unwrap_or_else(|| panic!("unrecognized perf --version output: {stdout:?}"))
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn query_native_module_kallsyms(
     root: &std::path::Path,
     expected_ends: &[(&str, u64)],
@@ -7211,6 +7232,7 @@ fn assert_cached_kallsyms_routes_with_live_source(
                     let object = SelectedObjectResolver::new(&runner, symbolizer);
                     let resolver = if eager {
                         PerfSymbolResolver::from_object_resolver(object)
+                            .with_kallsyms_fixup_mode(native_perf_kallsyms_fixup_mode())
                             .with_perfdata_kernel_cache(bytes, &root.path().join(".debug"))
                             .with_system_map_candidates([])
                             .with_system_kallsyms_from_path(live)
@@ -7222,6 +7244,7 @@ fn assert_cached_kallsyms_routes_with_live_source(
                             [],
                             live,
                         )
+                        .with_kallsyms_fixup_mode(native_perf_kallsyms_fixup_mode())
                     }
                     .with_live_kernel_notes_path(missing.clone());
                     let options = FoldOptions {
@@ -7318,14 +7341,29 @@ fn assert_native_cached_strong_alias(old_layout: bool) {
                 ffffffff81000100 T next\n";
     let (root, bytes) = write_native_cached_kallsyms_reference_fixture(rows, old_layout);
     assert_native_core_kallsyms_fixture(root.path(), &bytes, rows, &[0xffff_ffff_8100_0010]);
-    // symbol.c:252-310 fixes both raw-name extents before 158-245 chooses
-    // the nonweak alias. No TAB means [marker] is not a module suffix.
+    // symbol.c:252-310 fixes both raw-name extents before choose_best_symbol.
+    // On perf >= 7.4 (symbol.c:305-307), strong's end is clamped to weak's
+    // start (zero length), so weak[marker] wins over nonweak strong.
+    let clamped =
+        native_perf_kallsyms_fixup_mode() == hotlap::symbols::KallsymsFixupMode::ClampedToNextStart;
+    let (strong_end, weak_end, expected_script, expected_native) = if clamped {
+        (
+            0xffff_ffff_8100_0010,
+            0xffff_ffff_8100_0100,
+            "weak[marker]+0x0 (",
+            b"worker;weak[marker] 1\n".as_slice(),
+        )
+    } else {
+        (
+            0xffff_ffff_8100_2000,
+            0xffff_ffff_8100_2000,
+            "strong+0x0 (",
+            b"worker;strong 1\n".as_slice(),
+        )
+    };
     let (script, stderr, native) = query_native_module_kallsyms(
         root.path(),
-        &[
-            ("strong", 0xffff_ffff_8100_2000),
-            ("weak[marker]", 0xffff_ffff_8100_2000),
-        ],
+        &[("strong", strong_end), ("weak[marker]", weak_end)],
     );
     assert!(
         stderr.contains(&format!(
@@ -7334,8 +7372,8 @@ fn assert_native_cached_strong_alias(old_layout: bool) {
         )),
         "{script}\n{stderr}"
     );
-    assert!(script.contains("strong+0x0 ("), "{script}\n{stderr}");
-    assert_eq!(native, b"worker;strong 1\n", "{script}\n{stderr}");
+    assert!(script.contains(expected_script), "{script}\n{stderr}");
+    assert_eq!(native, expected_native, "{script}\n{stderr}");
     assert_cached_kallsyms_routes_match_native(
         &root, &bytes, &script, &stderr, &native, old_layout,
     );
@@ -7763,12 +7801,26 @@ fn native_live_core_kallsyms_uses_first_containing_tree_symbol() {
     );
     // Original four-row insertion makes first the native root. Both first
     // and later contain the second query; greatest-start is not the oracle.
+    let clamped =
+        native_perf_kallsyms_fixup_mode() == hotlap::symbols::KallsymsFixupMode::ClampedToNextStart;
+    let (first_end, later_end, second_script, expected_native) = if clamped {
+        (
+            0xffff_ffff_8100_0020,
+            0xffff_ffff_8100_0100,
+            "later[marker]+0x30 (",
+            b"worker;first 1\nworker;later[marker] 1\n".as_slice(),
+        )
+    } else {
+        (
+            0xffff_ffff_8100_2000,
+            0xffff_ffff_8100_2000,
+            "first+0x40 (",
+            b"worker;first 2\n".as_slice(),
+        )
+    };
     let (script, stderr, native) = query_native_module_kallsyms(
         root.path(),
-        &[
-            ("first", 0xffff_ffff_8100_2000),
-            ("later[marker]", 0xffff_ffff_8100_2000),
-        ],
+        &[("first", first_end), ("later[marker]", later_end)],
     );
     assert!(
         stderr.contains(&format!(
@@ -7778,8 +7830,8 @@ fn native_live_core_kallsyms_uses_first_containing_tree_symbol() {
         "{script}\n{stderr}"
     );
     assert!(script.contains("first+0x0 ("), "{script}\n{stderr}");
-    assert!(script.contains("first+0x40 ("), "{script}\n{stderr}");
-    assert_eq!(native, b"worker;first 2\n", "{script}\n{stderr}");
+    assert!(script.contains(second_script), "{script}\n{stderr}");
+    assert_eq!(native, expected_native, "{script}\n{stderr}");
     assert_module_symbol_routes_match_native(root.path(), &bytes, &script, &native);
 }
 
@@ -7897,12 +7949,16 @@ fn native_live_core_kallsyms_retains_global_topology_after_module_move() {
     );
     assert_native_split_kallsyms_fixture(root.path(), &bytes, rows);
     const { assert!(CORE + 0xf80 < CORE + 0x1000) };
+    let clamped =
+        native_perf_kallsyms_fixup_mode() == hotlap::symbols::KallsymsFixupMode::ClampedToNextStart;
+    let (fresh_end, original_end) = if clamped {
+        (CORE + 0x30, CORE + 0x50)
+    } else {
+        (CORE + 0x2000, CORE + 0x2000)
+    };
     let (script, stderr, native) = query_native_module_kallsyms(
         root.path(),
-        &[
-            ("fresh_root", CORE + 0x2000),
-            ("original_root", CORE + 0x2000),
-        ],
+        &[("fresh_root", fresh_end), ("original_root", original_end)],
     );
     assert!(
         stderr.contains(&format!(
@@ -7925,18 +7981,23 @@ fn native_live_core_kallsyms_retains_global_topology_after_module_move() {
         !stderr.contains("[kernel].0"),
         "later main rows must stay in the initial DSO: {stderr}"
     );
-    assert!(
-        script.contains("original_root+0xf40 ([kernel.kallsyms])"),
-        "{script}\n{stderr}"
-    );
+    let (expected_script, expected_native) = if clamped {
+        (
+            "terminal+0xf10 ([kernel.kallsyms])",
+            b"query_00;_stext 1\nquery_01;terminal 1\nquery_02;module_member 1\n".as_slice(),
+        )
+    } else {
+        (
+            "original_root+0xf40 ([kernel.kallsyms])",
+            b"query_00;_stext 1\nquery_01;original_root 1\nquery_02;module_member 1\n".as_slice(),
+        )
+    };
+    assert!(script.contains(expected_script), "{script}\n{stderr}");
     assert!(
         script.contains("module_member+0x10 ([a])"),
         "{script}\n{stderr}"
     );
-    assert_eq!(
-        native, b"query_00;_stext 1\nquery_01;original_root 1\nquery_02;module_member 1\n",
-        "{script}\n{stderr}"
-    );
+    assert_eq!(native, expected_native, "{script}\n{stderr}");
     assert_module_symbol_routes_match_native(root.path(), &bytes, &script, &native);
 }
 
@@ -8170,7 +8231,8 @@ fn assert_module_symbol_routes_match_native(
                         root,
                         [],
                         &root.join("kallsyms"),
-                    );
+                    )
+                    .with_kallsyms_fixup_mode(native_perf_kallsyms_fixup_mode());
                 let options = FoldOptions {
                     inline,
                     count_periods: true,
@@ -8252,7 +8314,8 @@ fn assert_native_module_kallsyms_queries_parity(
         root.path(),
         [],
         &root.path().join("kallsyms"),
-    );
+    )
+    .with_kallsyms_fixup_mode(native_perf_kallsyms_fixup_mode());
     let actual = fold_perfdata_callchains_with_symbols(
         &bytes,
         FoldOptions {
@@ -8571,7 +8634,8 @@ fn native_kcore_replaces_module_dso_names_only_when_recorded_addresses_match() {
         root.path(),
         [],
         &root.path().join("kallsyms"),
-    );
+    )
+    .with_kallsyms_fixup_mode(native_perf_kallsyms_fixup_mode());
     let core = summary
         .mmap_table
         .resolve_ref(11, 0xffff_ffff_8100_0010)
@@ -8786,7 +8850,8 @@ fn kcore_failed_first_load_is_not_retried_after_source_files_change() {
         root.path(),
         [],
         &root.path().join("kallsyms"),
-    );
+    )
+    .with_kallsyms_fixup_mode(native_perf_kallsyms_fixup_mode());
     resolver.initialize_kernel_maps(&summary.mmap_table);
     resolved_kernel_dso(&resolver, &core);
     assert_eq!(resolved_kernel_dso(&resolver, &module), "[a]");
@@ -9492,7 +9557,8 @@ fn native_kcore_accepts_a_hidden_zero_relocation_reference() {
         root.path(),
         [],
         &root.path().join("kallsyms"),
-    );
+    )
+    .with_kallsyms_fixup_mode(native_perf_kallsyms_fixup_mode());
     let core = summary
         .mmap_table
         .resolve_ref(11, 0xffff_ffff_8100_0010)
@@ -10064,6 +10130,13 @@ fn module_kallsyms_ignores_dollar_symbols_before_global_end_fixup_like_native_pe
 fn module_kallsyms_core_boundary_limits_extent_before_partition_like_native_perf() {
     // symbol.c:1512-1513 fixes ends then duplicates on ALL accepted symbols.
     // The core entry makes first[a] end at c1001000, not next[a] at c1002000.
+    let first_end = if native_perf_kallsyms_fixup_mode()
+        == hotlap::symbols::KallsymsFixupMode::ClampedToNextStart
+    {
+        0xffff_ffff_c100_0100
+    } else {
+        0xffff_ffff_c100_1000
+    };
     assert_native_module_kallsyms_parity(
         "ffffffff81000000 T _stext\n\
          ffffffff81000100 T _etext\n\
@@ -10073,7 +10146,7 @@ fn module_kallsyms_core_boundary_limits_extent_before_partition_like_native_perf
          ffffffffc1010000 T sentinel\t[b]\n",
         0xffff_ffff_c100_1800,
         "[[a]]",
-        &[("first\t[a]", 0xffff_ffff_c100_1000)],
+        &[("first\t[a]", first_end)],
     );
 }
 
@@ -10083,6 +10156,13 @@ fn module_kallsyms_equal_address_alias_keeps_native_nonweak_module_owner() {
     // symbol.c:__symbols__insert preserves ties; fixup_end gives both owners
     // nonzero lengths. choose_best_symbol then prefers T over weak W, even
     // though the W entry was inserted later. Split only the surviving owner.
+    let clamped =
+        native_perf_kallsyms_fixup_mode() == hotlap::symbols::KallsymsFixupMode::ClampedToNextStart;
+    let (frame, strong_end, weak_end) = if clamped {
+        ("[[a]]", 0xffff_ffff_c100_0000, 0xffff_ffff_c100_0100)
+    } else {
+        ("strong", 0xffff_ffff_c100_1000, 0xffff_ffff_c100_1000)
+    };
     assert_native_module_kallsyms_parity(
         "ffffffff81000000 T _stext\n\
          ffffffff81000100 T _etext\n\
@@ -10091,11 +10171,8 @@ fn module_kallsyms_equal_address_alias_keeps_native_nonweak_module_owner() {
          ffffffffc1000100 T next\t[a]\n\
          ffffffffc1010000 T sentinel\t[b]\n",
         0xffff_ffff_c100_0020,
-        "strong",
-        &[
-            ("strong\t[a]", 0xffff_ffff_c100_1000),
-            ("weak\t[b]", 0xffff_ffff_c100_1000),
-        ],
+        frame,
+        &[("strong\t[a]", strong_end), ("weak\t[b]", weak_end)],
     );
 }
 
@@ -10106,6 +10183,13 @@ fn module_kallsyms_discarded_alias_preserves_native_predecessor_extent_and_looku
     // extent even though winner[a] removes it. Native symbols__find searches
     // the split DSO's RB tree; with these two entries, previous is its root
     // and contains the sampled IP despite winner starting before that IP.
+    let clamped =
+        native_perf_kallsyms_fixup_mode() == hotlap::symbols::KallsymsFixupMode::ClampedToNextStart;
+    let (frame, previous_end, weak_end) = if clamped {
+        ("winner", 0xffff_ffff_c100_0100, 0xffff_ffff_c100_0100)
+    } else {
+        ("previous", 0xffff_ffff_c100_1000, 0xffff_ffff_c100_2000)
+    };
     assert_native_module_kallsyms_parity(
         "ffffffff81000000 T _stext\n\
          ffffffff81000100 T _etext\n\
@@ -10114,10 +10198,10 @@ fn module_kallsyms_discarded_alias_preserves_native_predecessor_extent_and_looku
          ffffffffc1000100 T winner\t[a]\n\
          ffffffffc1010000 T sentinel\t[b]\n",
         0xffff_ffff_c100_0180,
-        "previous",
+        frame,
         &[
-            ("previous\t[a]", 0xffff_ffff_c100_1000),
-            ("weak\t[b]", 0xffff_ffff_c100_2000),
+            ("previous\t[a]", previous_end),
+            ("weak\t[b]", weak_end),
             ("winner\t[a]", 0xffff_ffff_c100_2000),
         ],
     );
@@ -10135,9 +10219,16 @@ fn overlapping_module_kallsyms_fixture(row_count: usize) -> (String, Vec<(String
         let name = format!("row_{index:02}");
         writeln!(text, "{address:016x} T {name}\t[a]").expect("module row");
         writeln!(text, "{:016x} T core_{index:02}", address + 0x80).expect("core boundary");
-        // symbol.c:symbols__fixup_end rounds a module-to-core transition to
-        // roundup(start + 4096, 4096), before maps__split_kallsyms partitions.
-        ends.push((format!("{name}\t[a]"), (address + 0x1fff) & !0xfff));
+        // perf < 7.4 rounds a module-to-core transition up to a page boundary;
+        // perf >= 7.4 clamps prev->end to curr->start (symbol.c:305-307).
+        let end = if native_perf_kallsyms_fixup_mode()
+            == hotlap::symbols::KallsymsFixupMode::ClampedToNextStart
+        {
+            address + 0x80
+        } else {
+            (address + 0x1fff) & !0xfff
+        };
+        ends.push((format!("{name}\t[a]"), end));
     }
     text.push_str("ffffffffc1010000 T sentinel\t[b]\n");
     (text, ends)
