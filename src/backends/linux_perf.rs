@@ -154,7 +154,7 @@ where
 
         let perf_data = layout.raw_profile("perf.data");
         let (command, jpperf) = build_capture_command(request, &perf_data, target.clone());
-        let capture_started = SystemTime::now();
+        let capture_started = capture_start_time();
         let output = self.runner.run(&command)?;
         let recorder_failed = !output.succeeded_or_interrupted();
         if recorder_failed && !is_non_empty_file(&perf_data) {
@@ -796,6 +796,26 @@ pub(crate) fn linux_perf_fold_tools(symbols: bool, symbolizer: SymbolizerKind) -
         tools.push(HOTLAP_ADDR2LINE);
     }
     tools
+}
+
+fn capture_start_time() -> SystemTime {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `clock_gettime(CLOCK_REALTIME_COARSE, &mut ts)` writes a valid
+        // timespec matching the coarse kernel clock used by Linux VFS file
+        // timestamps (always `<=` fine-grained `CLOCK_REALTIME`).
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, &raw mut ts) };
+        if rc == 0
+            && let (Ok(secs), Ok(nanos)) = (u64::try_from(ts.tv_sec), u32::try_from(ts.tv_nsec))
+        {
+            return UNIX_EPOCH + std::time::Duration::new(secs, nanos);
+        }
+    }
+    SystemTime::now()
 }
 
 fn unix_ms_now() -> u128 {
@@ -1602,5 +1622,29 @@ mod tests {
             env,
             vec![("ERL_FLAGS".to_owned(), "+S 2:2 +JPperf true".to_owned())]
         );
+    }
+
+    #[test]
+    fn copy_fresh_jit_artifact_accepts_immediate_writes_and_rejects_stale_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("perf-41.map");
+        let dst = dir.path().join("profile.raw.perf.data.perf-41.map");
+
+        // Fresh files created immediately after `capture_start_time()` must be
+        // accepted even on coarse-clock filesystems (e.g. ZFS / Linux VFS).
+        for _ in 0..32 {
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&dst);
+            let started = capture_start_time();
+            std::fs::write(&src, "1000 10 fresh/0\n").unwrap();
+            assert!(copy_fresh_jit_artifact(&src, &dst, started, 1024, 41).unwrap());
+            assert_eq!(std::fs::read_to_string(&dst).unwrap(), "1000 10 fresh/0\n");
+        }
+
+        // Files clearly predating capture start must still be rejected.
+        let future_start = capture_start_time() + std::time::Duration::from_secs(5);
+        let _ = std::fs::remove_file(&dst);
+        assert!(!copy_fresh_jit_artifact(&src, &dst, future_start, 1024, 41).unwrap());
+        assert!(!dst.exists());
     }
 }
