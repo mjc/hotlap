@@ -2,22 +2,25 @@
 //!
 //! Every line is one [`RuntimeMetricsSnapshot`] encoded as
 //! `{"schema_version":1,"unix_ns":...,"num_workers":...,"num_alive_tasks":...,
-//! "global_queue_depth":...,"workers":[...]}`. Only stable
-//! `tokio::runtime::RuntimeMetrics` accessors are used, so no
+//! "global_queue_depth":...,"workers":[...]}`, with optional `"runtime_id"`
+//! and `"runtime_name"` tags when multiple Tokio runtimes share one recorder.
+//! Only stable `tokio::runtime::RuntimeMetrics` accessors are used, so no
 //! `--cfg tokio_unstable` build is required.
 //!
 //! Set `HOTLAP_RUNTIME_METRICS_LOG` to a file path and call
-//! [`RuntimeMetricsRecorder::from_env`] to enable a sampler.
+//! [`RuntimeMetricsRecorder::from_env`] to enable a recorder. One recorder can
+//! track multiple runtimes in the same process through a single shared
+//! `hotlap-rt-metrics` sampler thread.
 
+use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::runtime::{Handle, Id, RuntimeMetrics};
+use tokio::runtime::{Handle, RuntimeMetrics};
 
 const SAMPLER_THREAD_NAME: &str = "hotlap-rt-metrics";
 const LOCK_POISONED: &str = "runtime metrics writer lock poisoned";
@@ -80,6 +83,10 @@ impl WorkerMetricsSnapshot {
 pub struct RuntimeMetricsSnapshot {
     /// Wall-clock timestamp in nanoseconds since the Unix epoch.
     pub unix_ns: u128,
+    /// String form of `tokio::runtime::Id` when captured from a runtime handle.
+    pub runtime_id: Option<String>,
+    /// Optional caller-supplied label identifying the runtime.
+    pub runtime_name: Option<String>,
     /// Number of worker threads in the runtime.
     pub num_workers: usize,
     /// Tasks currently alive on the runtime.
@@ -94,9 +101,17 @@ impl RuntimeMetricsSnapshot {
     /// Encodes the snapshot as one JSONL line without a trailing newline.
     #[must_use]
     pub fn to_json_line(&self) -> String {
-        let mut line = String::with_capacity(128 + self.workers.len() * 96);
+        let mut line = String::with_capacity(160 + self.workers.len() * 96);
         line.push_str("{\"schema_version\":1,\"unix_ns\":");
         line.push_str(&self.unix_ns.to_string());
+        if let Some(runtime_id) = &self.runtime_id {
+            line.push_str(",\"runtime_id\":");
+            push_json_string(&mut line, runtime_id);
+        }
+        if let Some(runtime_name) = &self.runtime_name {
+            line.push_str(",\"runtime_name\":");
+            push_json_string(&mut line, runtime_name);
+        }
         line.push_str(",\"num_workers\":");
         line.push_str(&self.num_workers.to_string());
         line.push_str(",\"num_alive_tasks\":");
@@ -115,11 +130,10 @@ impl RuntimeMetricsSnapshot {
     }
 }
 
-/// Appends runtime metric snapshots to a JSONL file.
+/// Appends runtime metric snapshots from one or more Tokio runtimes to a JSONL file.
 pub struct RuntimeMetricsRecorder {
     path: PathBuf,
-    writer: Arc<Mutex<BufWriter<File>>>,
-    bound_runtime_id: Arc<Mutex<Option<Id>>>,
+    sampler: Arc<SharedSampler>,
 }
 
 impl RuntimeMetricsRecorder {
@@ -153,8 +167,7 @@ impl RuntimeMetricsRecorder {
         let file = File::create(&path)?;
         Ok(Self {
             path,
-            writer: Arc::new(Mutex::new(BufWriter::new(file))),
-            bound_runtime_id: Arc::new(Mutex::new(None)),
+            sampler: Arc::new(SharedSampler::new(BufWriter::new(file))),
         })
     }
 
@@ -167,87 +180,127 @@ impl RuntimeMetricsRecorder {
     /// Samples the runtime behind `handle` without writing it anywhere.
     #[must_use]
     pub fn capture_snapshot(handle: &Handle) -> RuntimeMetricsSnapshot {
-        let metrics = handle.metrics();
-        let num_workers = metrics.num_workers();
-        let mut workers = Vec::with_capacity(num_workers);
-        for worker in 0..num_workers {
-            workers.push(WorkerMetricsSnapshot::capture(&metrics, worker));
-        }
-        RuntimeMetricsSnapshot {
-            unix_ns: unix_nanos(),
-            num_workers,
-            num_alive_tasks: metrics.num_alive_tasks(),
-            global_queue_depth: metrics.global_queue_depth(),
-            workers,
-        }
+        capture_snapshot_with_identity(handle, Some(handle.id().to_string()), None)
+    }
+
+    /// Samples the runtime behind `handle` with an optional label without writing it anywhere.
+    #[must_use]
+    pub fn capture_named_snapshot(handle: &Handle, name: &str) -> RuntimeMetricsSnapshot {
+        capture_snapshot_with_identity(
+            handle,
+            Some(handle.id().to_string()),
+            normalize_runtime_name(name),
+        )
     }
 
     /// Samples the runtime and appends the snapshot as one JSONL line.
+    ///
+    /// Multiple runtimes in the same process may write to the same recorder;
+    /// each line carries `runtime_id` so readers can group them without worker
+    /// index collisions.
     ///
     /// # Errors
     ///
     /// Returns an error when the log file cannot be written or flushed.
     pub fn record_snapshot(&self, handle: &Handle) -> io::Result<RuntimeMetricsSnapshot> {
-        ensure_runtime_id(&self.bound_runtime_id, handle.id())?;
-        record_snapshot_to(handle, &self.writer)
+        let snapshot = Self::capture_snapshot(handle);
+        write_snapshot(&self.sampler.writer, &snapshot)?;
+        Ok(snapshot)
     }
 
-    /// Records an initial snapshot, then samples every `interval` from a
-    /// dedicated OS thread until the returned guard is finished or dropped.
+    /// Samples the runtime with a human-readable `name` and appends the
+    /// snapshot as one JSONL line.
     ///
-    /// The sampling thread sleeps on a channel receive instead of occupying a
-    /// Tokio worker. `interval` is clamped to at least one millisecond, so
+    /// Empty names are omitted from the JSONL output.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the log file cannot be written or flushed.
+    pub fn record_named_snapshot(
+        &self,
+        handle: &Handle,
+        name: &str,
+    ) -> io::Result<RuntimeMetricsSnapshot> {
+        let snapshot = Self::capture_named_snapshot(handle, name);
+        write_snapshot(&self.sampler.writer, &snapshot)?;
+        Ok(snapshot)
+    }
+
+    /// Records an initial snapshot, then samples every `interval` on the
+    /// recorder's shared OS thread (`hotlap-rt-metrics`) until the returned
+    /// guard is finished or dropped.
+    ///
+    /// Multiple runtimes may register with the same recorder simultaneously;
+    /// they share one background thread and emit snapshots tagged with each
+    /// runtime's `runtime_id`.
+    ///
+    /// The sampling thread waits on a condition variable instead of occupying
+    /// a Tokio worker. `interval` is clamped to at least one millisecond, so
     /// `Duration::ZERO` becomes `1ms` and the sampler thread never busy-loops
     /// at 100% CPU.
     ///
     /// The first error from the initial snapshot write, the sampler thread's
     /// writes, thread spawn, or thread join is retained and returned by
-    /// [`RuntimeMetricsGuard::finish`]. A recorder is bound to the first
-    /// runtime ID it observes; passing a handle from a different runtime
-    /// returns a finished guard without spawning a sampler or writing snapshots,
-    /// and [`RuntimeMetricsGuard::finish`] surfaces `io::ErrorKind::InvalidInput`.
-    /// Call `finish()` explicitly so binding or write errors are never missed
-    /// on `Drop`. If the thread cannot be spawned, the guard still records a
-    /// final snapshot when it finishes.
+    /// [`RuntimeMetricsGuard::finish`]. Call `finish()` explicitly so write
+    /// errors are never missed on `Drop`. If the thread cannot be spawned, the
+    /// guard still records a final snapshot when it finishes.
     #[must_use]
     pub fn spawn_sampler(&self, handle: Handle, interval: Duration) -> RuntimeMetricsGuard {
+        self.spawn_sampler_inner(handle, None, interval)
+    }
+
+    /// Same as [`Self::spawn_sampler`], tagging every snapshot emitted for this
+    /// registration with `runtime_name` (when non-empty).
+    #[must_use]
+    pub fn spawn_named_sampler(
+        &self,
+        handle: Handle,
+        name: impl Into<String>,
+        interval: Duration,
+    ) -> RuntimeMetricsGuard {
+        self.spawn_sampler_inner(handle, normalize_runtime_name(&name.into()), interval)
+    }
+
+    fn spawn_sampler_inner(
+        &self,
+        handle: Handle,
+        runtime_name: Option<String>,
+        interval: Duration,
+    ) -> RuntimeMetricsGuard {
         let interval = interval.max(MIN_SAMPLER_INTERVAL);
+        let runtime_id = handle.id().to_string();
         let first_error = Arc::new(Mutex::new(None));
-        if let Err(err) = ensure_runtime_id(&self.bound_runtime_id, handle.id()) {
+        let initial =
+            capture_snapshot_with_identity(&handle, Some(runtime_id.clone()), runtime_name.clone());
+        if let Err(err) = write_snapshot(&self.sampler.writer, &initial) {
+            record_first_error(&first_error, &err);
+        }
+        let token = self.sampler.register(
+            handle.clone(),
+            runtime_id.clone(),
+            runtime_name.clone(),
+            interval,
+            Arc::clone(&first_error),
+        );
+        if let Err(err) = token {
             record_first_error(&first_error, &err);
             return RuntimeMetricsGuard {
+                token: None,
                 handle,
-                writer: Arc::clone(&self.writer),
+                runtime_id,
+                runtime_name,
+                sampler: Arc::clone(&self.sampler),
                 first_error,
-                stop: None,
-                thread: None,
-                finished: true,
+                finished: false,
             };
         }
-        if let Err(err) = record_snapshot_to(&handle, &self.writer) {
-            record_first_error(&first_error, &err);
-        }
-        let (stop, stop_rx) = mpsc::channel();
-        let writer = Arc::clone(&self.writer);
-        let sampler_handle = handle.clone();
-        let sampler_error = Arc::clone(&first_error);
-        let thread = match thread::Builder::new()
-            .name(SAMPLER_THREAD_NAME.to_owned())
-            .spawn(move || {
-                run_sampler(&sampler_handle, &writer, &stop_rx, interval, &sampler_error);
-            }) {
-            Ok(thread) => Some(thread),
-            Err(err) => {
-                record_first_error(&first_error, &err);
-                None
-            }
-        };
         RuntimeMetricsGuard {
+            token: token.ok(),
             handle,
-            writer: Arc::clone(&self.writer),
+            runtime_id,
+            runtime_name,
+            sampler: Arc::clone(&self.sampler),
             first_error,
-            stop: Some(stop),
-            thread,
             finished: false,
         }
     }
@@ -258,47 +311,56 @@ impl RuntimeMetricsRecorder {
     ///
     /// Returns an error when the buffered writer cannot be flushed.
     pub fn flush(&self) -> io::Result<()> {
-        flush_writer(&self.writer)
+        flush_writer(&self.sampler.writer)
     }
 }
 
-/// Keeps a background runtime metrics sampler alive.
+/// Keeps a registered runtime active on a recorder's shared metrics sampler.
 pub struct RuntimeMetricsGuard {
+    token: Option<u64>,
     handle: Handle,
-    writer: Arc<Mutex<BufWriter<File>>>,
+    runtime_id: String,
+    runtime_name: Option<String>,
+    sampler: Arc<SharedSampler>,
     first_error: Arc<Mutex<Option<io::Error>>>,
-    stop: Option<mpsc::Sender<()>>,
-    thread: Option<JoinHandle<()>>,
     finished: bool,
 }
 
 impl RuntimeMetricsGuard {
-    /// Stops sampling, joins the sampler thread, records a final snapshot, and
-    /// flushes the log.
+    /// Unregisters this runtime, waits for any in-flight sample for it to
+    /// finish (joining the shared sampler thread if this was the last active
+    /// runtime), records a final snapshot, and flushes the log.
     ///
     /// # Errors
     ///
-    /// Returns the first error recorded by the sampler thread, the initial
-    /// snapshot write, thread spawn, thread join, the final snapshot write, or
-    /// the final flush.
+    /// Returns the first error recorded for this runtime by the sampler thread,
+    /// the initial snapshot write, thread spawn, thread join, the final
+    /// snapshot write, or the final flush.
     pub fn finish(mut self) -> io::Result<()> {
         let already_finished = self.finished;
         self.finished = true;
         if !already_finished {
-            self.stop_and_join();
-            if let Err(err) = record_snapshot_to(&self.handle, &self.writer) {
+            self.unregister_and_maybe_join();
+            let final_snapshot = capture_snapshot_with_identity(
+                &self.handle,
+                Some(self.runtime_id.clone()),
+                self.runtime_name.clone(),
+            );
+            if let Err(err) = write_snapshot(&self.sampler.writer, &final_snapshot) {
                 record_first_error(&self.first_error, &err);
             }
-            if let Err(err) = flush_writer(&self.writer) {
+            if let Err(err) = flush_writer(&self.sampler.writer) {
                 record_first_error(&self.first_error, &err);
             }
         }
         take_first_error(&self.first_error)
     }
 
-    fn stop_and_join(&mut self) {
-        drop(self.stop.take());
-        if let Some(thread) = self.thread.take()
+    fn unregister_and_maybe_join(&mut self) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        if let Some(thread) = self.sampler.unregister(token)
             && let Err(payload) = thread.join()
         {
             let message = panic_message(payload.as_ref());
@@ -312,54 +374,252 @@ impl Drop for RuntimeMetricsGuard {
         if self.finished {
             return;
         }
-        self.stop_and_join();
-        let _ = record_snapshot_to(&self.handle, &self.writer);
-        let _ = flush_writer(&self.writer);
+        self.unregister_and_maybe_join();
+        let final_snapshot = capture_snapshot_with_identity(
+            &self.handle,
+            Some(self.runtime_id.clone()),
+            self.runtime_name.clone(),
+        );
+        let _ = write_snapshot(&self.sampler.writer, &final_snapshot);
+        let _ = flush_writer(&self.sampler.writer);
     }
 }
 
-fn ensure_runtime_id(bound: &Mutex<Option<Id>>, runtime_id: Id) -> io::Result<()> {
-    let mut guard = bound
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(existing) = *guard
-        && existing != runtime_id
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "runtime metrics recorder is already bound to runtime {existing}, cannot record runtime {runtime_id}"
-            ),
-        ));
-    }
-    *guard = Some(runtime_id);
-    Ok(())
-}
-
-fn run_sampler(
-    handle: &Handle,
-    writer: &Mutex<BufWriter<File>>,
-    stop: &mpsc::Receiver<()>,
+struct RuntimeEntry {
+    token: u64,
+    handle: Handle,
+    runtime_id: String,
+    runtime_name: Option<String>,
     interval: Duration,
-    first_error: &Mutex<Option<io::Error>>,
-) {
-    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(interval) {
-        if let Err(err) = record_snapshot_to(handle, writer) {
-            record_first_error(first_error, &err);
+    next_due: Instant,
+    first_error: Arc<Mutex<Option<io::Error>>>,
+}
+
+struct DueEntry {
+    token: u64,
+    handle: Handle,
+    runtime_id: String,
+    runtime_name: Option<String>,
+    first_error: Arc<Mutex<Option<io::Error>>>,
+}
+
+struct SamplerInner {
+    entries: Vec<RuntimeEntry>,
+    in_flight: Vec<u64>,
+    next_token: u64,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct SharedSampler {
+    writer: Mutex<BufWriter<File>>,
+    inner: Mutex<SamplerInner>,
+    cv: Condvar,
+}
+
+impl SharedSampler {
+    fn new(writer: BufWriter<File>) -> Self {
+        Self {
+            writer: Mutex::new(writer),
+            inner: Mutex::new(SamplerInner {
+                entries: Vec::new(),
+                in_flight: Vec::new(),
+                next_token: 1,
+                thread: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        handle: Handle,
+        runtime_id: String,
+        runtime_name: Option<String>,
+        interval: Duration,
+        first_error: Arc<Mutex<Option<io::Error>>>,
+    ) -> io::Result<u64> {
+        let mut inner = lock_unpoisoned(&self.inner);
+        let token = inner.next_token;
+        inner.next_token = inner.next_token.wrapping_add(1);
+        inner.entries.push(RuntimeEntry {
+            token,
+            handle,
+            runtime_id,
+            runtime_name,
+            interval,
+            next_due: Instant::now() + interval,
+            first_error,
+        });
+        if inner.thread.is_none() {
+            let sampler = Arc::clone(self);
+            match thread::Builder::new()
+                .name(SAMPLER_THREAD_NAME.to_owned())
+                .spawn(move || run_sampler(&sampler))
+            {
+                Ok(thread) => {
+                    inner.thread = Some(thread);
+                }
+                Err(err) => {
+                    inner.entries.retain(|entry| entry.token != token);
+                    return Err(err);
+                }
+            }
+        }
+        self.cv.notify_all();
+        Ok(token)
+    }
+
+    fn unregister(&self, token: u64) -> Option<JoinHandle<()>> {
+        let mut inner = lock_unpoisoned(&self.inner);
+        inner.entries.retain(|entry| entry.token != token);
+        while inner.in_flight.contains(&token) {
+            inner = match self.cv.wait(inner) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        self.cv.notify_all();
+        if inner.entries.is_empty() {
+            inner.thread.take()
+        } else {
+            None
         }
     }
 }
 
-fn record_snapshot_to(
+struct InFlightGuard<'a> {
+    sampler: &'a SharedSampler,
+    tokens: Vec<u64>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut inner = lock_unpoisoned(&self.sampler.inner);
+        for token in &self.tokens {
+            if let Some(pos) = inner.in_flight.iter().position(|t| t == token) {
+                inner.in_flight.swap_remove(pos);
+            }
+        }
+        self.sampler.cv.notify_all();
+    }
+}
+
+fn run_sampler(sampler: &Arc<SharedSampler>) {
+    loop {
+        let now = Instant::now();
+        let due_batch: Vec<DueEntry> = {
+            let mut inner = lock_unpoisoned(&sampler.inner);
+            let Some(earliest) = inner.entries.iter().map(|entry| entry.next_due).min() else {
+                break;
+            };
+            if earliest > now {
+                let wait = earliest.saturating_duration_since(now);
+                let _ = sampler.cv.wait_timeout(inner, wait);
+                continue;
+            }
+            let mut batch = Vec::new();
+            let SamplerInner {
+                entries, in_flight, ..
+            } = &mut *inner;
+            for entry in entries {
+                if entry.next_due <= now {
+                    // Advance from `now` so a stalled process does not burst catch-up lines.
+                    entry.next_due = now + entry.interval;
+                    in_flight.push(entry.token);
+                    batch.push(DueEntry {
+                        token: entry.token,
+                        handle: entry.handle.clone(),
+                        runtime_id: entry.runtime_id.clone(),
+                        runtime_name: entry.runtime_name.clone(),
+                        first_error: Arc::clone(&entry.first_error),
+                    });
+                }
+            }
+            batch
+        };
+        let _in_flight = InFlightGuard {
+            sampler,
+            tokens: due_batch.iter().map(|item| item.token).collect(),
+        };
+        let snapshots: Vec<RuntimeMetricsSnapshot> = due_batch
+            .iter()
+            .map(|item| {
+                capture_snapshot_with_identity(
+                    &item.handle,
+                    Some(item.runtime_id.clone()),
+                    item.runtime_name.clone(),
+                )
+            })
+            .collect();
+        match writer_lock(&sampler.writer) {
+            Ok(mut writer) => {
+                let mut write_failed = false;
+                for (item, snapshot) in due_batch.iter().zip(&snapshots) {
+                    if let Err(err) = write_snapshot_locked(&mut writer, snapshot) {
+                        record_first_error(&item.first_error, &err);
+                        write_failed = true;
+                    }
+                }
+                if !write_failed && let Err(err) = writer.flush() {
+                    for item in &due_batch {
+                        record_first_error(&item.first_error, &err);
+                    }
+                }
+            }
+            Err(err) => {
+                for item in &due_batch {
+                    record_first_error(&item.first_error, &err);
+                }
+            }
+        }
+    }
+}
+
+fn capture_snapshot_with_identity(
     handle: &Handle,
+    runtime_id: Option<String>,
+    runtime_name: Option<String>,
+) -> RuntimeMetricsSnapshot {
+    let metrics = handle.metrics();
+    let num_workers = metrics.num_workers();
+    let mut workers = Vec::with_capacity(num_workers);
+    for worker in 0..num_workers {
+        workers.push(WorkerMetricsSnapshot::capture(&metrics, worker));
+    }
+    RuntimeMetricsSnapshot {
+        unix_ns: unix_nanos(),
+        runtime_id,
+        runtime_name,
+        num_workers,
+        num_alive_tasks: metrics.num_alive_tasks(),
+        global_queue_depth: metrics.global_queue_depth(),
+        workers,
+    }
+}
+
+fn normalize_runtime_name(name: &str) -> Option<String> {
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_owned())
+    }
+}
+
+fn write_snapshot(
     writer: &Mutex<BufWriter<File>>,
-) -> io::Result<RuntimeMetricsSnapshot> {
-    let snapshot = RuntimeMetricsRecorder::capture_snapshot(handle);
+    snapshot: &RuntimeMetricsSnapshot,
+) -> io::Result<()> {
     let mut writer = writer_lock(writer)?;
+    write_snapshot_locked(&mut writer, snapshot)?;
+    writer.flush()
+}
+
+fn write_snapshot_locked(
+    writer: &mut BufWriter<File>,
+    snapshot: &RuntimeMetricsSnapshot,
+) -> io::Result<()> {
     writer.write_all(snapshot.to_json_line().as_bytes())?;
-    writer.write_all(b"\n")?;
-    writer.flush()?;
-    Ok(snapshot)
+    writer.write_all(b"\n")
 }
 
 fn flush_writer(writer: &Mutex<BufWriter<File>>) -> io::Result<()> {
@@ -370,11 +630,15 @@ fn writer_lock(writer: &Mutex<BufWriter<File>>) -> io::Result<MutexGuard<'_, Buf
     writer.lock().map_err(|_| io::Error::other(LOCK_POISONED))
 }
 
-fn record_first_error(slot: &Mutex<Option<io::Error>>, err: &io::Error) {
-    let mut slot = match slot.lock() {
-        Ok(slot) => slot,
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
-    };
+    }
+}
+
+fn record_first_error(slot: &Mutex<Option<io::Error>>, err: &io::Error) {
+    let mut slot = lock_unpoisoned(slot);
     if slot.is_none() {
         *slot = Some(err.raw_os_error().map_or_else(
             || io::Error::new(err.kind(), err.to_string()),
@@ -384,10 +648,7 @@ fn record_first_error(slot: &Mutex<Option<io::Error>>, err: &io::Error) {
 }
 
 fn take_first_error(slot: &Mutex<Option<io::Error>>) -> io::Result<()> {
-    let mut slot = match slot.lock() {
-        Ok(slot) => slot,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut slot = lock_unpoisoned(slot);
     slot.take().map_or(Ok(()), Err)
 }
 
@@ -408,6 +669,26 @@ fn push_optional_u64(line: &mut String, value: Option<u64>) {
     }
 }
 
+fn push_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 fn unix_nanos() -> u128 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_nanos(),
@@ -418,11 +699,12 @@ fn unix_nanos() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::{
-        RuntimeMetricsRecorder, RuntimeMetricsSnapshot, WorkerMetricsSnapshot, unix_nanos,
+        RuntimeMetricsRecorder, RuntimeMetricsSnapshot, SharedSampler, WorkerMetricsSnapshot,
+        unix_nanos,
     };
     use std::io::BufWriter;
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     fn two_worker_runtime() -> tokio::runtime::Runtime {
@@ -430,6 +712,12 @@ mod tests {
             .worker_threads(2)
             .build()
             .expect("multi-thread runtime")
+    }
+
+    fn current_thread_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread runtime")
     }
 
     fn temp_log_path(label: &str) -> PathBuf {
@@ -446,6 +734,11 @@ mod tests {
         let snapshot = RuntimeMetricsRecorder::capture_snapshot(runtime.handle());
         assert_eq!(snapshot.num_workers, 2);
         assert_eq!(snapshot.workers.len(), 2);
+        assert_eq!(
+            snapshot.runtime_id.as_deref(),
+            Some(runtime.handle().id().to_string().as_str())
+        );
+        assert_eq!(snapshot.runtime_name, None);
         assert!(snapshot.unix_ns > 0);
         for (index, worker) in snapshot.workers.iter().enumerate() {
             assert_eq!(worker.worker, index);
@@ -457,6 +750,8 @@ mod tests {
     fn json_line_matches_reader_schema() {
         let snapshot = RuntimeMetricsSnapshot {
             unix_ns: 1_700_000_000_000_000_000,
+            runtime_id: None,
+            runtime_name: None,
             num_workers: 1,
             num_alive_tasks: 42,
             global_queue_depth: 3,
@@ -479,9 +774,33 @@ mod tests {
     }
 
     #[test]
+    fn json_line_includes_escaped_runtime_identity() {
+        let snapshot = RuntimeMetricsSnapshot {
+            unix_ns: 123,
+            runtime_id: Some("7".to_owned()),
+            runtime_name: Some("worker \"a\"\n\\b\u{0007}".to_owned()),
+            num_workers: 1,
+            num_alive_tasks: 1,
+            global_queue_depth: 0,
+            workers: Vec::new(),
+        };
+        assert_eq!(
+            snapshot.to_json_line(),
+            concat!(
+                "{\"schema_version\":1,\"unix_ns\":123,",
+                "\"runtime_id\":\"7\",\"runtime_name\":\"worker \\\"a\\\"\\n\\\\b\\u0007\",",
+                "\"num_workers\":1,\"num_alive_tasks\":1,\"global_queue_depth\":0,",
+                "\"workers\":[]}"
+            )
+        );
+    }
+
+    #[test]
     fn json_line_writes_null_for_unavailable_worker_counters() {
         let snapshot = RuntimeMetricsSnapshot {
             unix_ns: 0,
+            runtime_id: None,
+            runtime_name: None,
             num_workers: 1,
             num_alive_tasks: 0,
             global_queue_depth: 0,
@@ -521,6 +840,7 @@ mod tests {
         );
         for line in lines {
             assert!(line.starts_with("{\"schema_version\":1,"));
+            assert!(line.contains("\"runtime_id\":"));
             assert!(line.ends_with('}'));
         }
 
@@ -561,9 +881,9 @@ mod tests {
     fn finish_propagates_poisoned_writer_lock() {
         let path = temp_log_path("poisoned");
         let recorder = RuntimeMetricsRecorder::to_path(&path).expect("recorder");
-        let writer = Arc::clone(&recorder.writer);
+        let sampler = Arc::clone(&recorder.sampler);
         let _ = std::thread::spawn(move || {
-            let _guard = writer.lock().expect("lock writer");
+            let _guard = sampler.writer.lock().expect("lock writer");
             panic!("poison the writer lock");
         })
         .join();
@@ -587,8 +907,7 @@ mod tests {
         let file = std::fs::File::open(&path).expect("open read-only");
         let recorder = RuntimeMetricsRecorder {
             path: path.clone(),
-            writer: Arc::new(Mutex::new(BufWriter::new(file))),
-            bound_runtime_id: Arc::new(Mutex::new(None)),
+            sampler: Arc::new(SharedSampler::new(BufWriter::new(file))),
         };
 
         let runtime = two_worker_runtime();
@@ -603,29 +922,98 @@ mod tests {
     }
 
     #[test]
-    fn recorder_rejects_second_runtime() {
-        let path = temp_log_path("two-runtimes");
+    fn recorder_samples_multiple_sharded_and_multithread_runtimes() {
+        let path = temp_log_path("multi-runtimes");
         let recorder = RuntimeMetricsRecorder::to_path(&path).expect("recorder");
-        let first = two_worker_runtime();
-        let second = two_worker_runtime();
+        let control = current_thread_runtime();
+        let worker_0 = current_thread_runtime();
+        let worker_1 = current_thread_runtime();
+        let disk_io = two_worker_runtime();
 
-        recorder
-            .record_snapshot(first.handle())
-            .expect("first runtime should succeed");
-        let err = recorder
-            .record_snapshot(second.handle())
-            .expect_err("second runtime must be rejected");
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let manual = recorder
+            .record_named_snapshot(control.handle(), "control")
+            .expect("manual named snapshot");
+        assert_eq!(manual.runtime_name.as_deref(), Some("control"));
+        assert_eq!(
+            manual.runtime_id.as_deref(),
+            Some(control.handle().id().to_string().as_str())
+        );
 
-        let guard = recorder.spawn_sampler(second.handle().clone(), Duration::from_millis(1));
-        let sampler_err = guard
-            .finish()
-            .expect_err("sampler on second runtime must be rejected");
-        assert_eq!(sampler_err.kind(), std::io::ErrorKind::InvalidInput);
+        let guard_control = recorder.spawn_named_sampler(
+            control.handle().clone(),
+            "control",
+            Duration::from_millis(2),
+        );
+        let guard_w0 = recorder.spawn_named_sampler(
+            worker_0.handle().clone(),
+            "worker-0",
+            Duration::from_millis(2),
+        );
+        let guard_w1 = recorder.spawn_named_sampler(
+            worker_1.handle().clone(),
+            "worker-1",
+            Duration::from_millis(2),
+        );
+        let guard_io = recorder.spawn_named_sampler(
+            disk_io.handle().clone(),
+            "disk-io",
+            Duration::from_millis(5),
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+        // Unregister one runtime early and confirm the others keep sampling.
+        guard_w0.finish().expect("finish worker-0");
+        std::thread::sleep(Duration::from_millis(10));
+        guard_control.finish().expect("finish control");
+        guard_w1.finish().expect("finish worker-1");
+        guard_io.finish().expect("finish disk-io");
+
+        let contents = std::fs::read_to_string(&path).expect("read log");
+        for (label, expected_workers) in [
+            ("control", 1),
+            ("worker-0", 1),
+            ("worker-1", 1),
+            ("disk-io", 2),
+        ] {
+            let needle = format!("\"runtime_name\":\"{label}\"");
+            let count = contents
+                .lines()
+                .filter(|line| line.contains(&needle))
+                .count();
+            assert!(
+                count >= 2,
+                "expected at least initial + final snapshots for {label}, got {count}\n{contents}"
+            );
+            let workers_needle = format!("\"num_workers\":{expected_workers}");
+            assert!(
+                contents
+                    .lines()
+                    .any(|line| line.contains(&needle) && line.contains(&workers_needle)),
+                "expected {label} to report {expected_workers} workers"
+            );
+        }
+
+        // Confirm the shared sampler thread can be restarted after all guards exit.
+        let restarted = recorder.spawn_named_sampler(
+            control.handle().clone(),
+            "restarted",
+            Duration::from_millis(2),
+        );
+        restarted.finish().expect("finish restarted");
+        let after = std::fs::read_to_string(&path).expect("read log after restart");
+        assert!(
+            after
+                .lines()
+                .filter(|l| l.contains("\"runtime_name\":\"restarted\""))
+                .count()
+                >= 2
+        );
 
         std::fs::remove_file(&path).expect("remove log");
-        first.shutdown_background();
-        second.shutdown_background();
+        control.shutdown_background();
+        worker_0.shutdown_background();
+        worker_1.shutdown_background();
+        disk_io.shutdown_background();
     }
 
     #[test]

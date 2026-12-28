@@ -16,6 +16,7 @@ default = ["runtime-metrics"]
 runtime-metrics = ["dep:tokio"]
 tracing = ["dep:tracing", "dep:tracing-subscriber"]
 runtime-hooks = ["dep:tokio"]
+runtime-hooks-if-unstable = ["dep:tokio"]
 
 [dependencies]
 tokio = { version = "1.49.0", features = ["rt"], optional = true }

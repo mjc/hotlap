@@ -81,6 +81,56 @@ EOF
 }
 
 #[test]
+fn hstl_backend_summarizes_multiple_tagged_runtimes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = dir.path().join("run");
+    let script = dir.path().join("fake-sharded-app.sh");
+    write_executable(
+        &script,
+        r#"#!/bin/sh
+set -eu
+cat > "$HOTLAP_RUNTIME_METRICS_LOG" <<'EOF'
+{"schema_version":1,"unix_ns":1700000000000000000,"runtime_id":"1","runtime_name":"control","num_workers":1,"num_alive_tasks":1,"global_queue_depth":0,"workers":[{"worker":0,"total_busy_ns":1000000,"park_count":1,"park_unpark_count":2}]}
+{"schema_version":1,"unix_ns":1700000000000000000,"runtime_id":"2","runtime_name":"worker-0","num_workers":1,"num_alive_tasks":4,"global_queue_depth":1,"workers":[{"worker":0,"total_busy_ns":10000000,"park_count":2,"park_unpark_count":4}]}
+{"schema_version":1,"unix_ns":1700000001000000000,"runtime_id":"1","runtime_name":"control","num_workers":1,"num_alive_tasks":1,"global_queue_depth":0,"workers":[{"worker":0,"total_busy_ns":3000000,"park_count":2,"park_unpark_count":4}]}
+{"schema_version":1,"unix_ns":1700000001000000000,"runtime_id":"2","runtime_name":"worker-0","num_workers":1,"num_alive_tasks":6,"global_queue_depth":2,"workers":[{"worker":0,"total_busy_ns":810000000,"park_count":10,"park_unpark_count":20}]}
+EOF
+"#,
+    );
+
+    let output = hotlap::run_cli([
+        "hotlap",
+        "async",
+        "--async-backend",
+        "hstl",
+        "--out",
+        out.to_str().expect("out utf8"),
+        "--",
+        script.to_str().expect("script utf8"),
+    ])
+    .expect("hotlap async --async-backend hstl should succeed");
+    assert_eq!(output.exit_code, 0, "stderr: {}", output.stderr);
+
+    let summary_json: Value =
+        serde_json::from_str(&std::fs::read_to_string(out.join("summary.json")).expect("summary"))
+            .expect("valid summary.json");
+    let rm = &summary_json["runtime_metrics"];
+    assert_eq!(rm["snapshot_count"], 4);
+    assert_eq!(rm["num_workers"], 2);
+    assert_eq!(rm["workers"].as_array().expect("workers").len(), 0);
+    let runtimes = rm["runtimes"].as_array().expect("runtimes array");
+    assert_eq!(runtimes.len(), 2);
+    assert_eq!(runtimes[0]["runtime_name"], "control");
+    assert_eq!(runtimes[1]["runtime_name"], "worker-0");
+    assert_eq!(runtimes[1]["workers"][0]["busy_ns_delta"], 800_000_000);
+
+    let summary_txt = std::fs::read_to_string(out.join("summary.txt")).expect("summary.txt");
+    assert!(summary_txt.contains("runtimes: 2"));
+    assert!(summary_txt.contains("runtime control (id 1):"));
+    assert!(summary_txt.contains("runtime worker-0 (id 2):"));
+}
+
+#[test]
 fn hstl_backend_rejects_endpoint_and_offcpu_method() {
     let dir = tempfile::tempdir().expect("tempdir");
     let err = hotlap::run_cli([

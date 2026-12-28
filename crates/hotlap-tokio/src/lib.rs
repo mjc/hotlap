@@ -69,25 +69,44 @@ const HSTL_HEADER_LEN: usize = 32;
 const HSTL_FLAG_INSTRUMENTED_FUTURES: u8 = 1 << 0;
 #[cfg(feature = "tracing")]
 const HSTL_FLAG_TRACING_SPANS: u8 = 1 << 1;
-#[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+#[cfg(all(
+    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+    tokio_unstable
+))]
 const HSTL_FLAG_RUNTIME_HOOKS: u8 = 1 << 2;
 
 const TAG_LABEL_DEF: u8 = 1;
 const TAG_POLL_WIDE: u8 = 3;
-#[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+#[cfg(all(
+    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+    tokio_unstable
+))]
 const TAG_SPAWN: u8 = 4;
 const TAG_TID_DEF: u8 = 5;
-#[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+#[cfg(all(
+    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+    tokio_unstable
+))]
 const TAG_TERMINATE: u8 = 6;
 const TAG_POLL_CHUNK_16: u8 = 7;
 const TAG_SUMMARY_SNAPSHOT: u8 = 8;
 
 const LABEL_SHARDS: usize = 16;
-#[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+#[cfg(all(
+    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+    tokio_unstable
+))]
 const TLS_LABEL_CACHE_SLOTS: usize = 64;
-#[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+#[cfg(all(
+    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+    tokio_unstable
+))]
 const TLS_LOC_CACHE_SLOTS: usize = 64;
-#[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+#[cfg(any(
+    feature = "runtime-metrics",
+    feature = "runtime-hooks",
+    feature = "runtime-hooks-if-unstable"
+))]
 const TLS_TASK_ID_CACHE_SLOTS: usize = 64;
 const RING_CAP: usize = 1024;
 const RING_MASK: usize = RING_CAP - 1;
@@ -829,7 +848,10 @@ impl SharedSink {
         }
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     #[inline]
     fn now_unix_ns(&self) -> u128 {
         let elapsed = self.elapsed_ticks(self.now_ticks_raw());
@@ -1020,14 +1042,20 @@ impl LabelTable {
         &self.shards[idx]
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     fn on_spawn(&self, task_id: u64) {
         if let Ok(mut guard) = self.shard_for(task_id).lock() {
             guard.entry(task_id).or_insert(None);
         }
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     fn on_terminate(&self, task_id: u64) {
         if task_id == 0 {
             return;
@@ -1056,7 +1084,10 @@ impl LabelTable {
         }
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     fn get_custom_label(&self, task_id: u64) -> Option<u32> {
         self.shard_for(task_id)
             .lock()
@@ -1064,7 +1095,11 @@ impl LabelTable {
             .and_then(|guard| guard.get(&task_id).copied().flatten())
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable, test))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable,
+        test
+    ))]
     fn is_empty(&self) -> bool {
         self.shards
             .iter()
@@ -1159,7 +1194,10 @@ pub struct TaskStitchRecorder {
     alive: Arc<()>,
     labels: Arc<LabelTable>,
     path: PathBuf,
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     lifecycle_events: bool,
 }
 
@@ -1178,7 +1216,10 @@ impl Drop for ThreadRingHandle {
     }
 }
 
-#[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+#[cfg(all(
+    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+    tokio_unstable
+))]
 #[derive(Clone, Copy)]
 struct LabelCacheSlot {
     sink_id: u64,
@@ -1187,7 +1228,10 @@ struct LabelCacheSlot {
     label_id: Option<u32>,
 }
 
-#[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+#[cfg(all(
+    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+    tokio_unstable
+))]
 impl LabelCacheSlot {
     const fn empty() -> Self {
         Self {
@@ -1199,7 +1243,10 @@ impl LabelCacheSlot {
     }
 }
 
-#[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+#[cfg(all(
+    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+    tokio_unstable
+))]
 #[derive(Clone, Copy)]
 struct LocCacheSlot {
     sink_id: u64,
@@ -1207,7 +1254,10 @@ struct LocCacheSlot {
     label_id: u32,
 }
 
-#[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+#[cfg(all(
+    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+    tokio_unstable
+))]
 impl LocCacheSlot {
     const fn empty() -> Self {
         Self {
@@ -1218,24 +1268,40 @@ impl LocCacheSlot {
     }
 }
 
-#[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+#[cfg(any(
+    feature = "runtime-metrics",
+    feature = "runtime-hooks",
+    feature = "runtime-hooks-if-unstable"
+))]
 #[derive(Clone, Copy)]
 struct TaskIdCacheSlot {
     id: Option<tokio::task::Id>,
     value: u64,
 }
 
-#[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+#[cfg(any(
+    feature = "runtime-metrics",
+    feature = "runtime-hooks",
+    feature = "runtime-hooks-if-unstable"
+))]
 impl TaskIdCacheSlot {
     const fn empty() -> Self {
         Self { id: None, value: 0 }
     }
 }
 
-#[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+#[cfg(any(
+    feature = "runtime-metrics",
+    feature = "runtime-hooks",
+    feature = "runtime-hooks-if-unstable"
+))]
 struct QuickHasher(u64);
 
-#[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+#[cfg(any(
+    feature = "runtime-metrics",
+    feature = "runtime-hooks",
+    feature = "runtime-hooks-if-unstable"
+))]
 impl std::hash::Hasher for QuickHasher {
     #[inline]
     fn finish(&self) -> u64 {
@@ -1259,15 +1325,31 @@ struct ThreadLocalState {
     rings: Vec<ThreadRingHandle>,
     last_sink_id: u64,
     last_ring_idx: usize,
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     label_cache: [LabelCacheSlot; TLS_LABEL_CACHE_SLOTS],
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     loc_cache: [LocCacheSlot; TLS_LOC_CACHE_SLOTS],
-    #[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+    #[cfg(any(
+        feature = "runtime-metrics",
+        feature = "runtime-hooks",
+        feature = "runtime-hooks-if-unstable"
+    ))]
     task_id_cache: [TaskIdCacheSlot; TLS_TASK_ID_CACHE_SLOTS],
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     loc_scratch: String,
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     poll_overflow: Vec<u64>,
 }
 
@@ -1277,20 +1359,40 @@ impl ThreadLocalState {
             rings: Vec::new(),
             last_sink_id: 0,
             last_ring_idx: 0,
-            #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+            #[cfg(all(
+                any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+                tokio_unstable
+            ))]
             label_cache: [LabelCacheSlot::empty(); TLS_LABEL_CACHE_SLOTS],
-            #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+            #[cfg(all(
+                any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+                tokio_unstable
+            ))]
             loc_cache: [LocCacheSlot::empty(); TLS_LOC_CACHE_SLOTS],
-            #[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+            #[cfg(any(
+                feature = "runtime-metrics",
+                feature = "runtime-hooks",
+                feature = "runtime-hooks-if-unstable"
+            ))]
             task_id_cache: [TaskIdCacheSlot::empty(); TLS_TASK_ID_CACHE_SLOTS],
-            #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+            #[cfg(all(
+                any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+                tokio_unstable
+            ))]
             loc_scratch: String::new(),
-            #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+            #[cfg(all(
+                any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+                tokio_unstable
+            ))]
             poll_overflow: Vec::new(),
         }
     }
 
-    #[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+    #[cfg(any(
+        feature = "runtime-metrics",
+        feature = "runtime-hooks",
+        feature = "runtime-hooks-if-unstable"
+    ))]
     #[inline]
     fn resolve_task_id(&mut self, id: tokio::task::Id) -> u64 {
         use std::hash::{Hash as _, Hasher as _};
@@ -1348,7 +1450,10 @@ impl ThreadLocalState {
         idx
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     #[inline]
     fn lookup_custom_label(
         &mut self,
@@ -1368,7 +1473,10 @@ impl ThreadLocalState {
         slot.label_id
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     #[inline]
     fn resolve_location_label(
         &mut self,
@@ -1384,7 +1492,10 @@ impl ThreadLocalState {
         self.resolve_location_label_cold(sink, loc, loc_ptr, slot_idx)
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     #[cold]
     fn resolve_location_label_cold(
         &mut self,
@@ -1410,7 +1521,10 @@ impl ThreadLocalState {
         Some(label_id)
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     fn evict_label(&mut self, sink_id: u64, task_id: u64) {
         let slot_idx = usize::try_from(task_id & ((TLS_LABEL_CACHE_SLOTS as u64) - 1)).unwrap_or(0);
         let slot = &mut self.label_cache[slot_idx];
@@ -1424,9 +1538,15 @@ impl ThreadLocalState {
 /// Single unified thread-local slot combining the zero-alloc active-poll stack and ring caches.
 struct TlsHot {
     os_tid: Cell<u64>,
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     poll_top: Cell<u64>,
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     poll_depth: Cell<u32>,
     state: RefCell<ThreadLocalState>,
 }
@@ -1435,15 +1555,24 @@ impl TlsHot {
     const fn new() -> Self {
         Self {
             os_tid: Cell::new(u64::MAX),
-            #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+            #[cfg(all(
+                any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+                tokio_unstable
+            ))]
             poll_top: Cell::new(0),
-            #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+            #[cfg(all(
+                any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+                tokio_unstable
+            ))]
             poll_depth: Cell::new(0),
             state: RefCell::new(ThreadLocalState::new()),
         }
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     #[inline]
     fn push_poll(&self, start_raw: u64) {
         let depth = self.poll_depth.get();
@@ -1456,7 +1585,10 @@ impl TlsHot {
         }
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     #[inline]
     fn pop_poll(&self) -> Option<u64> {
         let depth = self.poll_depth.get();
@@ -1532,14 +1664,22 @@ fn current_os_tid() -> u64 {
     })
 }
 
-#[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+#[cfg(any(
+    feature = "runtime-metrics",
+    feature = "runtime-hooks",
+    feature = "runtime-hooks-if-unstable"
+))]
 struct TaskIdParser {
     value: u64,
     valid: bool,
     seen_digit: bool,
 }
 
-#[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+#[cfg(any(
+    feature = "runtime-metrics",
+    feature = "runtime-hooks",
+    feature = "runtime-hooks-if-unstable"
+))]
 impl std::fmt::Write for TaskIdParser {
     #[inline]
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
@@ -1563,7 +1703,11 @@ impl std::fmt::Write for TaskIdParser {
     }
 }
 
-#[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+#[cfg(any(
+    feature = "runtime-metrics",
+    feature = "runtime-hooks",
+    feature = "runtime-hooks-if-unstable"
+))]
 #[inline]
 fn task_id_u64(id: tokio::task::Id) -> u64 {
     use std::fmt::Write as _;
@@ -1581,13 +1725,21 @@ fn task_id_u64(id: tokio::task::Id) -> u64 {
 
 #[inline]
 pub(crate) fn current_task_id() -> u64 {
-    #[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+    #[cfg(any(
+        feature = "runtime-metrics",
+        feature = "runtime-hooks",
+        feature = "runtime-hooks-if-unstable"
+    ))]
     {
         tokio::task::try_id().map_or(0, |id| {
             TLS_HOT.with(|tls| tls.state.borrow_mut().resolve_task_id(id))
         })
     }
-    #[cfg(not(any(feature = "runtime-metrics", feature = "runtime-hooks")))]
+    #[cfg(not(any(
+        feature = "runtime-metrics",
+        feature = "runtime-hooks",
+        feature = "runtime-hooks-if-unstable"
+    )))]
     {
         0
     }
@@ -1708,7 +1860,10 @@ impl TaskStitchRecorder {
             alive: Arc::new(()),
             labels: Arc::new(LabelTable::new()),
             path,
-            #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+            #[cfg(all(
+                any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+                tokio_unstable
+            ))]
             lifecycle_events: false,
         })
     }
@@ -1727,13 +1882,19 @@ impl TaskStitchRecorder {
     /// Disabled by default so poll-only `HOTLAP_STITCH_LOG` captures stay minimal.
     #[must_use]
     pub fn with_lifecycle_events(self, enabled: bool) -> Self {
-        #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+        #[cfg(all(
+            any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+            tokio_unstable
+        ))]
         {
             let mut this = self;
             this.lifecycle_events = enabled;
             this
         }
-        #[cfg(not(all(feature = "runtime-hooks", tokio_unstable)))]
+        #[cfg(not(all(
+            any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+            tokio_unstable
+        )))]
         {
             let _ = enabled;
             self
@@ -1779,7 +1940,11 @@ impl TaskStitchRecorder {
     }
 
     /// Spawns `future` on the current Tokio runtime instrumented with `label` on stable Rust.
-    #[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+    #[cfg(any(
+        feature = "runtime-metrics",
+        feature = "runtime-hooks",
+        feature = "runtime-hooks-if-unstable"
+    ))]
     pub fn spawn<F>(
         &self,
         label: impl Into<String>,
@@ -1819,9 +1984,12 @@ impl TaskStitchRecorder {
     /// Installs `on_task_spawn`, `on_task_terminate`, `on_before_task_poll`, and
     /// `on_after_task_poll` hooks on `builder`.
     ///
-    /// Requires the `runtime-hooks` feature and compiling with
-    /// `RUSTFLAGS="--cfg tokio_unstable"`.
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    /// Requires the `runtime-hooks` feature (or `runtime-hooks-if-unstable`)
+    /// and compiling with `RUSTFLAGS="--cfg tokio_unstable"`.
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     pub fn install<'a>(
         &self,
         builder: &'a mut tokio::runtime::Builder,
@@ -1953,9 +2121,15 @@ mod tests {
         labels: Vec<String>,
         tids: Vec<u64>,
         polls: Vec<(u64, u128, u64, u64, String)>,
-        #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+        #[cfg(all(
+            any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+            tokio_unstable
+        ))]
         spawns: usize,
-        #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+        #[cfg(all(
+            any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+            tokio_unstable
+        ))]
         terminates: usize,
         summary_snapshots: usize,
         summary_tasks: Vec<(u64, u32)>,
@@ -2014,14 +2188,20 @@ mod tests {
                     ));
                     pos += 45;
                 }
-                #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+                #[cfg(all(
+                    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+                    tokio_unstable
+                ))]
                 TAG_SPAWN => {
                     let label_id = u32::from_le_bytes(bytes[pos + 1..pos + 5].try_into().unwrap());
                     assert!((label_id as usize) < out.labels.len());
                     out.spawns += 1;
                     pos += 37;
                 }
-                #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+                #[cfg(all(
+                    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+                    tokio_unstable
+                ))]
                 TAG_TERMINATE => {
                     out.terminates += 1;
                     pos += 33;
@@ -2334,7 +2514,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+    #[cfg(any(
+        feature = "runtime-metrics",
+        feature = "runtime-hooks",
+        feature = "runtime-hooks-if-unstable"
+    ))]
     #[test]
     fn instruments_block_on_root_future_and_records_polls() {
         let dir = unique_temp_dir("instrument-root");
@@ -2362,7 +2546,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+    #[cfg(any(
+        feature = "runtime-metrics",
+        feature = "runtime-hooks",
+        feature = "runtime-hooks-if-unstable"
+    ))]
     #[test]
     fn spawns_instrumented_task_with_task_id() {
         let dir = unique_temp_dir("instrument-spawn");
@@ -2403,7 +2591,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+    #[cfg(any(
+        feature = "runtime-metrics",
+        feature = "runtime-hooks",
+        feature = "runtime-hooks-if-unstable"
+    ))]
     #[test]
     fn instruments_nested_futures_without_refcell_reentrancy() {
         let dir = unique_temp_dir("instrument-nested");
@@ -2439,7 +2631,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+    #[cfg(any(
+        feature = "runtime-metrics",
+        feature = "runtime-hooks",
+        feature = "runtime-hooks-if-unstable"
+    ))]
     #[test]
     fn summary_mode_preserves_nested_instrumented_labels() {
         let dir = unique_temp_dir("summary-nested");
@@ -2478,7 +2674,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(any(feature = "runtime-metrics", feature = "runtime-hooks"))]
+    #[cfg(any(
+        feature = "runtime-metrics",
+        feature = "runtime-hooks",
+        feature = "runtime-hooks-if-unstable"
+    ))]
     #[test]
     fn instrument_summary_only_mode_writes_compact_snapshot_without_poll_chunks() {
         let dir = unique_temp_dir("instrument-summary");
@@ -2521,7 +2721,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     #[test]
     fn installs_hooks_and_records_poll_interval() {
         let dir = unique_temp_dir("poll");
@@ -2564,7 +2767,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     #[test]
     fn records_optional_lifecycle_events_without_block_on_inflation() {
         let dir = unique_temp_dir("lifecycle");
@@ -2605,7 +2811,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     #[test]
     fn flushes_thread_local_buffers_before_runtime_drop_and_refreshes_labels() {
         let dir = unique_temp_dir("flush-live");
@@ -2647,7 +2856,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(all(feature = "runtime-hooks", tokio_unstable))]
+    #[cfg(all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    ))]
     #[test]
     fn summary_only_mode_emits_zero_poll_chunks_and_writes_compact_snapshot_on_flush() {
         let dir = unique_temp_dir("summary-mode");
