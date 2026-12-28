@@ -4,7 +4,25 @@ All notable changes to `hotlap-tokio` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.0] - Unreleased
+## [0.3.0] - Unreleased
+
+### Breaking Changes
+
+- **`RuntimeMetricsSnapshot` fields**: Added `pub runtime_id: Option<String>` and `pub runtime_name: Option<String>` (`RuntimeMetricsSnapshot` is not `#[non_exhaustive]`). JSONL output remains `schema_version: 1` and omits both keys when `None`.
+
+### Added
+
+- **Multi-runtime `RuntimeMetricsRecorder`**: One recorder now monitors multiple `current_thread` and multi-thread Tokio runtimes on a single shared `hotlap-rt-metrics` OS thread (`Mutex` + `Condvar`, restartable after the last guard exits) instead of rejecting a second runtime with `InvalidInput`.
+- **Named runtime snapshots and samplers**: Added `capture_named_snapshot`, `record_named_snapshot`, and `spawn_named_sampler`, with JSON string escaping for `runtime_name`.
+- **`runtime-hooks-if-unstable` Cargo feature**: Enables `TaskStitchRecorder::install` automatically when compiled with `--cfg tokio_unstable`, while compiling cleanly on stable Rust without `RUSTFLAGS` so downstream crates can run `--all-features` CI. Strict `--features runtime-hooks` without `--cfg tokio_unstable` still triggers `compile_error!`.
+
+### Fixed
+
+- **Sampler retirement race**: Tagged each shared sampler thread with a generation bumped on retirement so a retiring guard never waits on a newly registered runtime.
+- **Overflowing sampler intervals**: Used `checked_add` for `Instant` deadlines so `Duration::MAX` returns `io::ErrorKind::InvalidInput` instead of panicking (and drops entries that overflow later in the loop rather than busy-looping).
+- **In-flight synchronization on guard completion**: Guard `finish()` / `Drop` waits for any in-flight sample of its token before writing the final snapshot and flushing.
+
+## [0.2.0] - 2026-12-21
 
 Initial self-contained release of `hotlap-tokio` (MSRV Rust 1.91, `edition = "2024"`).
 

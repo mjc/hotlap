@@ -6,7 +6,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 For changes specific to the companion Tokio instrumentation crate, see [crates/hotlap-tokio/CHANGELOG.md](https://github.com/mjc/hotlap/blob/main/crates/hotlap-tokio/CHANGELOG.md).
 
-## [0.2.0] - Unreleased
+## [0.3.0] - Unreleased
+
+### Breaking & Behavior Changes
+
+- **Companion `hotlap-tokio` `0.3.0` (`RuntimeMetricsSnapshot`)**: Added public `runtime_id` and `runtime_name` fields to `RuntimeMetricsSnapshot` (schema-v1 JSONL remains backwards-compatible with optional fields). Struct-literal callers must supply those fields. See [crates/hotlap-tokio/CHANGELOG.md](https://github.com/mjc/hotlap/blob/main/crates/hotlap-tokio/CHANGELOG.md).
+
+### Added
+
+- **Multi-runtime Tokio metrics reporting**: Grouped `HOTLAP_RUNTIME_METRICS_LOG` snapshots by `runtime_id` (keeping legacy untagged lines separate) so `worker: 0` never collides across sharded `current_thread` and multi-thread runtimes. Added `PerRuntimeMetricsSummary` and `runtimes` on `RuntimeMetricsSummary` (omitted when a log contains only legacy untagged lines), per-runtime observations in text output, and terminal escaping for runtime labels.
+- **`hotlap-tokio` `runtime-hooks-if-unstable` feature**: Lets downstream crates run `--all-features` checks on stable Rust without `--cfg tokio_unstable` while enabling `TaskStitchRecorder::install` automatically whenever `--cfg tokio_unstable` is set. Strict `--features runtime-hooks` without `tokio_unstable` continues to fail fast.
+- **Linux PID attach for `hotlap memory` (`heaptrack`)**: Drives `heaptrack_env`, `heaptrack_interpret`, `zstd`/`gzip`, and `gdb` directly with private keepalive FIFOs, `/proc/<pid>` start-tick and UID checks, bounded `--duration-secs` / signal finalization with clean EOF flushing, and `Partial` attach-window coverage.
+- **BEAM (Erlang/Elixir) profiling foundation and `hotlap_beam` sidecar**:
+  - Added cookie-safe BEAM process detection and redaction, MFA symbol normalization, `+JPperf` / `perf-<pid>.map` / jitdump folding into `perf`, ERTS memory/refc-binary/GC helpers, `tprof`/`lcnt` parsers, `hotlap analyze <path> callers <pattern>`, and collector-clarity notes.
+  - Added the opt-in, zero-dep `crates/hotlap-beam/src/hotlap_beam.erl` sidecar exporter (with optional `refc_binary_holders`) and `hotlap plumbing parse beam summary` emitting unified multi-lane flamegraphs (`stacks.folded`, `stacks.tasks.busy.folded`, `stacks.tasks.scheduled.folded`), summaries, and validated `capture.json`.
+  - Added a deterministic Rust BEAM control workload (`examples/beam_control_matrix.rs`) and fixtures.
+
+### Fixed
+
+- **macOS `xctrace` `Idle` thread state**: Handled `Idle` as `ThreadIntervalState::Idle` (`excluded_idle` / `idle_ns`) instead of aborting on traces containing idle intervals (for example BEAM runs).
+- **BEAM heap capture lifecycle**: Reported wrapper (`erl`/`mix`) `exec` limitations clearly on Linux `heaptrack` and macOS `leaks`, and published verified `profile.raw.heaptrack-target.pid` evidence when available.
+- **Linux `perf` / Cargo test isolation**: Isolated `CARGO_HOME` in `.cargo/config.toml` precedence tests and linked generated `perf` parity workloads with BFD linker to avoid `perf` `libdwfl` base-offset mismatches.
+
+## [0.2.0] - 2026-12-21
 
 ### Breaking & Behavior Changes
 

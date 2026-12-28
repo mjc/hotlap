@@ -6,7 +6,7 @@ Opt-in Tokio instrumentation crate for [Hot Lap](https://github.com/mjc/hotlap).
 
 Default features (`runtime-metrics`) work on **stable Rust 1.91 or newer** (`edition = "2024"`) with **zero `RUSTFLAGS`** and no `--cfg tokio_unstable`.
 
-Add `hotlap-tokio` from this repository (or as `hotlap-tokio = "0.2"` once published on crates.io):
+Add `hotlap-tokio` from this repository (or as `hotlap-tokio = "0.3"` once published on crates.io):
 
 ```toml
 [dependencies]

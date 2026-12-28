@@ -9,7 +9,7 @@ flamegraph, or read the same evidence from a script or coding agent.
 
 After you change the program, record another profile and compare the two.
 
-Hot Lap 0.2.0 supports native profiling on Linux and macOS. It uses the
+Hot Lap 0.3.0 supports native profiling on Linux and macOS. It uses the
 profiling tools available on each platform and saves the recording, summaries,
 and analysis artifacts together. You can return to a capture after the
 program has exited.
@@ -25,7 +25,7 @@ Your application does not need to use Rust or link a profiling library.
 ## Install
 
 Install both executables (`hotlap` and `cargo-hotlap`, requires Rust 1.91 or
-newer / 2024 edition) from Git, or from crates.io once `0.2.0` is published.
+newer / 2024 edition) from Git, or from crates.io once `0.3.0` is published.
 For local source or Nix builds, see
 [Installing from source and Nix](#installing-from-source-and-nix).
 
@@ -33,7 +33,7 @@ For local source or Nix builds, see
 cargo install --git https://github.com/mjc/hotlap --bin hotlap --bin cargo-hotlap hotlap
 ```
 
-Once `0.2.0` is published on crates.io:
+Once `0.3.0` is published on crates.io:
 
 ```sh
 cargo install hotlap --locked
@@ -217,7 +217,7 @@ neither `console-subscriber` nor `--cfg tokio_unstable`. Because `auto` does
 not select `hstl` automatically, pass `--async-backend hstl` explicitly.
 
 Add the `crates/hotlap-tokio` crate from this repository (or
-`hotlap-tokio = "0.2"` once published on crates.io) to your application's
+`hotlap-tokio = "0.3"` once published on crates.io) to your application's
 dependencies (default features enable `runtime-metrics`, with zero `RUSTFLAGS`),
 wrap futures with `instrument` or `spawn`, and flush on shutdown:
 
@@ -422,7 +422,7 @@ To check whether your change improved performance:
 5. Inspect the profiles for an explanation of the timing change. Check
    memory use or waiting time as well if the change could affect them.
 
-Hot Lap 0.2.0 compares flamegraph coverage. You supply the timing measurements
+Hot Lap 0.3.0 compares flamegraph coverage. You supply the timing measurements
 and decide whether an improvement exceeds normal variation.
 
 ## Profile a Rust project
@@ -755,7 +755,7 @@ For example, a native profile of a Java, Python, or Node.js process may
 show the runtime's interpreter, JIT, allocator, or native libraries while
 missing the application methods that caused the work.
 
-Version 0.2.0 supports Tokio profiling through the native `hstl` backend
+Version 0.3.0 supports Tokio profiling through the native `hstl` backend
 (`crates/hotlap-tokio`, including optional `tracing` and `runtime-hooks`) and
 optional `tokio-console`, but does not integrate JVM, Python, or Node.js
 runtime profilers or reconstruct an entire process tree across every recorder.
@@ -895,7 +895,7 @@ The goal is to help a developer or coding agent start with an unfamiliar
 application, find an expensive operation, inspect the evidence behind it,
 and verify whether a change made the program faster and what it cost.
 
-The following capabilities are planned beyond 0.2.0.
+The following capabilities are planned beyond 0.3.0.
 
 - **A more complete first recording.** Detect which measurements the host
   supports, combine compatible measurements in one application run, and
@@ -917,7 +917,7 @@ The following capabilities are planned beyond 0.2.0.
   across hosts and preserve recent activity when a stall occurs.
 
 These are development goals. The commands documented above describe the
-current 0.2.0 interface.
+current 0.3.0 interface.
 
 ## Installing from source and Nix
 

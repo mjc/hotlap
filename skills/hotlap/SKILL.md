@@ -89,7 +89,7 @@ hotlap analyze hotlap-runs/before diff hotlap-runs/after --self --json
 
 - [ ] Check `run.json`, `capture.json`, and `summary.json` first, including `warnings`, `exit_status`, `workload_outcome`, and — for HSTL captures — `instrumentation` (`instrumentation`, `coverage`, `tokio_unstable`, `capabilities`). For `tokio-console` captures, inspect `scope` (`tasks`) and `scope_note` in `summary.json` and the measurement scope in `run.json`.
 - [ ] Do not report `selected_futures` (`instrumented_futures`) or `enabled_spans` (`tracing_spans`) as runtime-wide task observation. When `capabilities.runtime_wide_task_observation` is `false`, third-party spawned tasks are unattributed; `tracing_spans` can also include synchronous or `Drop`-time enters rather than exact task polls.
-- [ ] Confirm the sampled process and threads actually did the work. Launchers, shells, and managed runtimes (JVM/Python/Node) can obscure application frames. Hot Lap 0.2.0 supports optional Tokio task profiling, not JVM/Python/Node.js runtime profilers.
+- [ ] Confirm the sampled process and threads actually did the work. Launchers, shells, and managed runtimes (JVM/Python/Node) can obscure application frames. Hot Lap 0.3.0 supports optional Tokio task profiling, not JVM/Python/Node.js runtime profilers.
 - [ ] Never sum overlapping Linux `perf` loss counters: `lost_records`, `lost_samples`, `dropped_samples`. They can overlap; report each separately.
 - [ ] Never sum `tasks_busy` + `tasks_scheduled`, or totals across lanes, as wall time. Each lane has its own scope, unit, and zoom scale.
 - [ ] For Linux `bpftrace`, check `workload_outcome`. Reaching `--duration-secs` (default `3600`) reports `"duration_limited"` and can still exit `0`. Exclude incomplete workloads from comparisons.

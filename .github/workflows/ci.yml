@@ -70,8 +70,8 @@ jobs:
           cargo package --locked
           target_dir="$PWD/target"
           tmp="$(mktemp -d)"
-          tar -xzf target/package/hotlap-0.2.0.crate -C "$tmp"
-          (cd "$tmp/hotlap-0.2.0" && CARGO_TARGET_DIR="$target_dir" cargo test --locked --test readme)
+          tar -xzf target/package/hotlap-0.3.0.crate -C "$tmp"
+          (cd "$tmp/hotlap-0.3.0" && CARGO_TARGET_DIR="$target_dir" cargo test --locked --test readme)
           rm -rf "$tmp"
 
   hotlap-tokio:
