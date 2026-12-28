@@ -440,8 +440,8 @@ pub struct SymbolFrameCache<'a, R> {
     scratch_seen_mapping: FxHashSet<MappingFrameKey>,
     scratch_missing_keys: Vec<MappingFrameKey>,
     scratch_missing_requests: Vec<SymbolRequest>,
-    replaced_kernel_entries: SmallVec<[(bool, MappingFrameKey, bool); 2]>,
-    pending_kernel_module_misses: SmallVec<[(bool, MappingFrameKey); 2]>,
+    replaced_kernel_entries: SmallVec<(bool, MappingFrameKey, bool), 2>,
+    pending_kernel_module_misses: SmallVec<(bool, MappingFrameKey), 2>,
     kernel_cursor_hint: Option<(MappingFrameKey, bool)>,
     retained_sample_ip: Option<(MappingFrameKey, CachedMappingFrames)>,
     preprocessed_kernel_modules: FxHashSet<usize>,
@@ -3907,11 +3907,11 @@ where
             });
         }
         let mut resolved = vec![ResolvedSymbolFrames::default(); requests.len()];
-        let mut kernel_elf_requests = SmallVec::<[SymbolRequest; 16]>::new();
+        let mut kernel_elf_requests = SmallVec::<SymbolRequest, 16>::new();
         let mut kernel_elf_indexes = RequestIndexes::new();
-        let mut user_requests = SmallVec::<[SymbolRequest; 16]>::new();
+        let mut user_requests = SmallVec::<SymbolRequest, 16>::new();
         let mut user_indexes = RequestIndexes::new();
-        let mut old_module_objects = SmallVec::<[usize; 4]>::new();
+        let mut old_module_objects = SmallVec::<usize, 4>::new();
         let mut address_cache = self
             .address_cache
             .lock()
@@ -5474,8 +5474,8 @@ fn prepare_inline_object_symbols<'a>(
     metadata: &'a CachedObjectMetadata,
     requests: &[SymbolRequest],
     indexes: &[usize],
-) -> SmallVec<[PerfObjectSymbolNames<'a>; 16]> {
-    let symbols: SmallVec<[PerfObjectSymbolNames<'a>; 16]> = indexes
+) -> SmallVec<PerfObjectSymbolNames<'a>, 16> {
+    let symbols: SmallVec<PerfObjectSymbolNames<'a>, 16> = indexes
         .iter()
         .map(|&index| {
             metadata.object_metadata.object_symbol_names(
@@ -5485,7 +5485,7 @@ fn prepare_inline_object_symbols<'a>(
         })
         .collect();
     // perf machine.c:append_inlines never calls libdw/addr2line for symbol gaps.
-    let addresses: SmallVec<[u64; 16]> = indexes
+    let addresses: SmallVec<u64, 16> = indexes
         .iter()
         .zip(&symbols)
         .filter_map(|(&index, symbol)| symbol.bare.map(|_| requests[index].inline_address()))
@@ -7880,9 +7880,9 @@ fn perf_dwarf_prepare_point_index(index: &mut PerfDwarfFrameIndex) {
     }
 }
 
-fn perf_dwarf_matching_nodes(index: &PerfDwarfFrameIndex, address: u64) -> SmallVec<[usize; 8]> {
-    let mut matches = SmallVec::from_slice(&index.range_errors);
-    let mut pending: SmallVec<[(usize, usize); 16]> = smallvec::smallvec![(0, index.points.len())];
+fn perf_dwarf_matching_nodes(index: &PerfDwarfFrameIndex, address: u64) -> SmallVec<usize, 8> {
+    let mut matches = SmallVec::from(index.range_errors.as_slice());
+    let mut pending: SmallVec<(usize, usize), 16> = SmallVec::from([(0, index.points.len())]);
     while let Some((begin, end)) = pending.pop() {
         if begin == end {
             continue;
@@ -7919,7 +7919,7 @@ fn perf_dwarf_matching_nodes(index: &PerfDwarfFrameIndex, address: u64) -> Small
     matches
 }
 
-fn perf_dwarf_selected_frames(index: &PerfDwarfFrameIndex, address: u64) -> SmallVec<[usize; 8]> {
+fn perf_dwarf_selected_frames(index: &PerfDwarfFrameIndex, address: u64) -> SmallVec<usize, 8> {
     let matches = perf_dwarf_matching_nodes(index, address);
     let Some(root_position) = matches
         .iter()
@@ -7927,7 +7927,7 @@ fn perf_dwarf_selected_frames(index: &PerfDwarfFrameIndex, address: u64) -> Smal
     else {
         return SmallVec::new();
     };
-    let mut selected = smallvec::smallvec![matches[root_position]];
+    let mut selected = SmallVec::from([matches[root_position]]);
     let physical_tree = index.nodes[matches[root_position]].physical_tree;
     let mut limit = index.nodes[matches[root_position]].subtree_end;
     for &node in &matches[root_position + 1..] {
@@ -8485,7 +8485,7 @@ pub fn perf_inline_frame_order(mut frames: Vec<String>) -> Vec<String> {
     frames
 }
 
-type RequestIndexes = SmallVec<[usize; 16]>;
+type RequestIndexes = SmallVec<usize, 16>;
 
 enum RequestGroups<'a> {
     Single(Option<(&'a OsStr, RequestIndexes)>),
@@ -9044,20 +9044,15 @@ mod tests {
                 let path = root.path().join("selected.elf");
                 let selected = module_metadata_retention_fixture(separate_map);
                 let elf = object::File::parse(selected.as_slice()).unwrap();
-                let expected = elf
-                    .section_by_name(".data")
-                    .map(|section| {
-                        vec![super::KernelModuleSectionMap {
-                            section: ".data".into(),
-                            start: section.address(),
-                            size: section.size(),
-                            file_offset: super::elf_section_layout(&elf, section.index())
-                                .unwrap()
-                                .1,
-                            lookup_section: u32::try_from(section.index().0).unwrap(),
-                        }]
-                    })
-                    .unwrap_or_default();
+                let expected = elf.section_by_name(".data").map_or_default(|section| {
+                    vec![super::KernelModuleSectionMap {
+                        section: ".data".into(),
+                        start: section.address(),
+                        size: section.size(),
+                        file_offset: super::elf_section_layout(&elf, section.index()).unwrap().1,
+                        lookup_section: u32::try_from(section.index().0).unwrap(),
+                    }]
+                });
                 assert_eq!(!expected.is_empty(), separate_map);
                 std::fs::write(&path, selected).unwrap();
                 let runner = NoCommands;

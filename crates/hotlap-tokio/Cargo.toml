@@ -2,7 +2,7 @@
 name = "hotlap-tokio"
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.91"
+rust-version = "1.101"
 license = "Apache-2.0 OR MIT"
 readme = "README.md"
 description = "Opt-in Tokio task poll interval hooks for Hot Lap stitched OS-thread + async flamegraphs."

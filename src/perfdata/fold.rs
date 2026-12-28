@@ -75,9 +75,9 @@ const PERF_CONTEXT_USER_DEFERRED: u64 = 0xffff_ffff_ffff_fd80;
 // tools/perf/util/trace-event-scripting.c:24 initializes scripting_max_stack
 // to include/uapi/linux/perf_event.h's PERF_MAX_STACK_DEPTH.
 const PERF_SCRIPT_MAX_STACK: usize = 127;
-type FoldFrameStack = SmallVec<[FoldFrame; 16]>;
+type FoldFrameStack = SmallVec<FoldFrame, 16>;
 type LabelId = usize;
-type LabelSpan = SmallVec<[LabelId; 4]>;
+type LabelSpan = SmallVec<LabelId, 4>;
 enum LabelProjection {
     Empty,
     Single(LabelId),
@@ -3713,7 +3713,7 @@ impl<'a> FoldFrameResolver<'a> {
                         // Keep decisions only on a cold miss. Warm samples stream
                         // directly; cold samples consume each remaining frame once.
                         let mut pending =
-                            SmallVec::<[(FoldFrame, FrameMappingDecision<'_>, usize); 16]>::new();
+                            SmallVec::<(FoldFrame, FrameMappingDecision<'_>, usize), 16>::new();
                         pending.push((frame, decision, repeats));
                         pending.extend(callchain.by_ref().map(|(frame, repeats)| {
                             let decision = Self::mapping_decision_for_folded_frame(
@@ -9471,7 +9471,7 @@ mod tests {
                 let budget = if segment.is_empty() {
                     0
                 } else {
-                    (usize::BITS - repeats.saturating_sub(1).leading_zeros()) as usize
+                    repeats.saturating_sub(1).bit_width() as usize
                 };
                 if buffers.projected_segment_copy_calls != budget {
                     failures.push((
@@ -9786,10 +9786,10 @@ mod tests {
     fn module_projection_slots_survive_growth_replacement_and_kernel_class_changes() {
         let mut projections = super::ModuleProjections::default();
         let key = (usize::MAX, false);
-        projections.insert(key, super::LabelSpan::from_slice(&[7]));
+        projections.insert(key, super::LabelSpan::from(&[7][..]));
         projections.insert((usize::MAX, true), super::LabelSpan::new());
         for id in 0..1024 {
-            projections.insert((id, false), super::LabelSpan::from_slice(&[id, id + 1]));
+            projections.insert((id, false), super::LabelSpan::from(&[id, id + 1][..]));
         }
         assert_eq!(projections.get(&key).unwrap().as_slice(), [7]);
         assert!(projections.get(&(usize::MAX, true)).unwrap().is_empty());
@@ -9799,7 +9799,7 @@ mod tests {
         );
         assert!(projections.get(&(128, true)).is_none());
         let slots = projections.labels.len();
-        projections.insert(key, super::LabelSpan::from_slice(&[9, 8]));
+        projections.insert(key, super::LabelSpan::from(&[9, 8][..]));
         assert_eq!(projections.labels.len(), slots);
         assert_eq!(projections.get(&key).unwrap().as_slice(), [9, 8]);
         assert!(projections.get(&(2048, false)).is_none());
@@ -9819,7 +9819,7 @@ mod tests {
         let mut projections = super::ModuleProjections::default();
         let mut reads = Vec::new();
         for ids in [&[][..], &[0][..], &[37][..]] {
-            projections.insert(key, super::LabelSpan::from_slice(ids));
+            projections.insert(key, super::LabelSpan::from(ids));
             assert_eq!(projections.get(&key).unwrap().as_slice(), ids);
             let before = projections.slot_reads.get();
             for _ in 0..512 {
@@ -9834,7 +9834,7 @@ mod tests {
     fn empty_and_single_label_projections_do_not_decode_smallvec_spans() {
         let mut reads = Vec::new();
         for ids in [&[][..], &[0][..], &[41][..]] {
-            let projection: super::LabelProjection = super::LabelSpan::from_slice(ids).into();
+            let projection: super::LabelProjection = super::LabelSpan::from(ids).into();
             let mut actual = Vec::with_capacity(512);
             let before = super::PROJECTION_SPAN_READS.with(std::cell::Cell::get);
             for _ in 0..512 {
@@ -9849,7 +9849,7 @@ mod tests {
     #[test]
     fn expanded_label_projections_preserve_all_inline_ids_and_read_the_span() {
         for ids in [&[0, 1][..], &[3, 7, 2, 8, 11][..]] {
-            let projection: super::LabelProjection = super::LabelSpan::from_slice(ids).into();
+            let projection: super::LabelProjection = super::LabelSpan::from(ids).into();
             let mut actual = Vec::new();
             let before = super::PROJECTION_SPAN_READS.with(std::cell::Cell::get);
             for _ in 0..7 {
@@ -9869,8 +9869,8 @@ mod tests {
         let mut stack = Vec::new();
         let mut expected = Vec::new();
         for ids in [&[0][..], &[3, 4, 7, 8, 9][..], &[][..], &[11][..]] {
-            projections.insert((17, false), super::LabelSpan::from_slice(ids));
-            projections.insert((17, true), super::LabelSpan::from_slice(&[91, 92]));
+            projections.insert((17, false), super::LabelSpan::from(ids));
+            projections.insert((17, true), super::LabelSpan::from(&[91, 92][..]));
             for key in [(17, false), (17, true), (17, false), (17, false)] {
                 let wanted = if key.1 { &[91, 92][..] } else { ids };
                 projections.get(&key).unwrap().append_to(&mut stack);
@@ -10532,7 +10532,7 @@ mod tests {
     fn warm_module_projection_reuses_its_slot_without_reprobing_the_table() {
         let mut projections = super::ModuleProjections::default();
         let key = (9, false);
-        projections.insert(key, super::LabelSpan::from_slice(&[3, 4]));
+        projections.insert(key, super::LabelSpan::from(&[3, 4][..]));
         for _ in 0..512 {
             assert_eq!(projections.get(&key).unwrap().as_slice(), [3, 4]);
         }

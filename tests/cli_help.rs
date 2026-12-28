@@ -22,7 +22,7 @@ fn assert_described(command: &clap::Command, expected: &[&str]) {
         .get_subcommands()
         .filter(|sub| sub.get_name() != "help")
     {
-        let about = sub.get_about().map(ToString::to_string).unwrap_or_default();
+        let about = sub.get_about().map_or_default(ToString::to_string);
         assert!(
             !about.trim().is_empty(),
             "subcommand {} has no about text",

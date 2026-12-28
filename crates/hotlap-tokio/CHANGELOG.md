@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Breaking Changes
 
 - **`RuntimeMetricsSnapshot` fields**: Added `pub runtime_id: Option<String>` and `pub runtime_name: Option<String>` (`RuntimeMetricsSnapshot` is not `#[non_exhaustive]`). JSONL output remains `schema_version: 1` and omits both keys when `None`.
+- **MSRV bump**: Raised `rust-version` from `1.91` to `1.101` to match `hotlap` and CI.
 
 ### Added
 

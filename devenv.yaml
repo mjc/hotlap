@@ -1,8 +1,8 @@
 require_version: true
 inputs:
-  # Pins the current-sample thread and linkage-name libdw oracle semantics.
+  # Pins the fleet nixpkgs revision (cdaea047); see vendor/binutils-provider/provenance.json for libdw/binutils oracle expectations.
   nixpkgs:
-    url: github:NixOS/nixpkgs/77e644b938930f41f7078bf411b863856ef63b3b
+    url: github:NixOS/nixpkgs/cdaea047fcab9e534ffff5011e32872ec500665d
   rust-overlay:
     url: github:oxalica/rust-overlay
     inputs:

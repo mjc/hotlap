@@ -197,6 +197,5 @@ fn is_non_empty_file(path: &Path) -> bool {
 fn unix_ms_now() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or_default()
+        .map_or_default(|duration| duration.as_millis())
 }

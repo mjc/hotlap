@@ -1863,7 +1863,7 @@ struct DurationSketch {
     total_busy_ns: u128,
     min_ns: u64,
     max_ns: u64,
-    long_counts: SmallVec<[usize; 4]>,
+    long_counts: SmallVec<usize, 4>,
     storage: DurationStorage,
 }
 
@@ -1874,7 +1874,7 @@ impl DurationSketch {
             total_busy_ns: 0,
             min_ns: u64::MAX,
             max_ns: 0,
-            long_counts: smallvec::smallvec![0; threshold_count],
+            long_counts: smallvec::from_elem(0, threshold_count),
             storage: DurationStorage::Exact {
                 small: Vec::new(),
                 large: Vec::new(),

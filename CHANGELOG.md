@@ -11,6 +11,7 @@ For changes specific to the companion Tokio instrumentation crate, see [crates/h
 ### Breaking & Behavior Changes
 
 - **Companion `hotlap-tokio` `0.3.0` (`RuntimeMetricsSnapshot`)**: Added public `runtime_id` and `runtime_name` fields to `RuntimeMetricsSnapshot` (schema-v1 JSONL remains backwards-compatible with optional fields). Struct-literal callers must supply those fields. See [crates/hotlap-tokio/CHANGELOG.md](https://github.com/mjc/hotlap/blob/main/crates/hotlap-tokio/CHANGELOG.md).
+- **Toolchain & dependency upgrades**: Raised Rust toolchain and `rust-version` (MSRV) to `1.101`, upgraded `smallvec` to `2.0.0`, `quick-xml` to `0.43`, refreshed `Cargo.lock` dependencies (including `cargo-platform 0.3.5`, `tokio 1.55.1`, `flate2 1.2.0`), and updated `nixpkgs` (`binutils 2.46.1`) and `rust-overlay`.
 
 ### Added
 

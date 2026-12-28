@@ -24,7 +24,7 @@ Your application does not need to use Rust or link a profiling library.
 
 ## Install
 
-Install both executables (`hotlap` and `cargo-hotlap`, requires Rust 1.91 or
+Install both executables (`hotlap` and `cargo-hotlap`, requires Rust 1.101 or
 newer / 2024 edition) from Git, or from crates.io once `0.3.0` is published.
 For local source or Nix builds, see
 [Installing from source and Nix](#installing-from-source-and-nix).

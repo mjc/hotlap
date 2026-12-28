@@ -8,8 +8,10 @@ let
   gnuProvider = pkgs.callPackage ./nix/binutils-provider.nix { };
 in
 {
-  # nixpkgs' default clang 21.1.8 compiler-rt deadlocks/SIGSEGVs in dyld on macOS 27.3.
-  stdenv = lib.mkIf pkgs.stdenv.hostPlatform.isDarwin pkgs.llvmPackages_23.stdenv;
+  # The C module already includes clangd. ccls fails with Clang 23, and
+  # nixpkgs' lldb 23.1.7 invokes `xcrun codesign` inside the Darwin sandbox.
+  languages.c.lsp.enable = false;
+  languages.c.debugger = lib.mkIf (pkgs.stdenv.hostPlatform.isDarwin && pkgs.lldb.version == "23.1.7") null;
 
   languages.rust = {
     enable = true;
@@ -89,9 +91,10 @@ in
       python3
       shellcheck
       time
-      tokio-console
+      # trycmd looks under the legacy target/<triple>/release/ path, which fails with Cargo's build-dir layout.
+      (tokio-console.overrideAttrs { doCheck = false; })
     ]
-    ++ lib.optionals pkgs.stdenv.isLinux (
+    ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux (
       with pkgs;
       [
         binutils
@@ -106,17 +109,12 @@ in
     )
     # Native regression tests exercise the explicit GNU backend; application
     # packages and all public symbolizer defaults remain in-process Rust.
-    ++ lib.optional (pkgs.stdenv.isLinux || pkgs.stdenv.isDarwin) gnuProvider;
+    ++ lib.optional (pkgs.stdenv.hostPlatform.isLinux || pkgs.stdenv.hostPlatform.isDarwin) gnuProvider;
 
   env = {
     RUST_BACKTRACE = "1";
     # Native tests must not mistake the Darwin compiler's LLVM addr2line for GNU.
     PYRO_GNU_ORACLE = "${gnuProvider.independentOracle}/bin/addr2line";
-  }
-  # nixpkgs' default clang 21.1.8 compiler-rt deadlocks/SIGSEGVs in dyld on macOS 27.3.
-  // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
-    CC = "${pkgs.llvmPackages_23.clang}/bin/clang";
-    CXX = "${pkgs.llvmPackages_23.clang}/bin/clang++";
   }
   # rust-overlay's bundled ld.lld wrapper lacks the mktemp/rm substitutions
   # required by nixpkgs' response-file branch when devenv sets this to "1".
@@ -138,14 +136,6 @@ in
 
   enterShell = ''
     "$DEVENV_ROOT/scripts/install-hooks"
-
-    ${lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
-      # devenv's module graph still puts default clang 21.1.8 ahead of stdenv.cc on PATH;
-      # clang 21.1.8 compiler-rt deadlocks/SIGSEGVs in dyld on macOS 27.3.
-      export PATH="${pkgs.llvmPackages_23.clang}/bin:$PATH"
-      export CC="${pkgs.llvmPackages_23.clang}/bin/clang"
-      export CXX="${pkgs.llvmPackages_23.clang}/bin/clang++"
-    ''}
 
     if [ "$(uname -s)" = Darwin ]; then
       if ! /usr/bin/env -u DEVELOPER_DIR /usr/bin/xcrun --find xctrace >/dev/null 2>&1; then

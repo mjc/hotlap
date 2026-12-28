@@ -1185,7 +1185,7 @@ fn write_child_stdin(
 fn poll_child_pipes(fds: [Option<std::os::fd::BorrowedFd<'_>>; 3]) -> std::io::Result<()> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-    let mut descriptors = smallvec::SmallVec::<[PollFd<'_>; 3]>::new();
+    let mut descriptors = smallvec::SmallVec::<PollFd<'_>, 3>::new();
     for (index, fd) in fds.into_iter().enumerate() {
         if let Some(fd) = fd {
             let events = if index == 2 {

@@ -842,8 +842,7 @@ impl RecordingRunner {
             .unwrap()
             .iter()
             .find(|command| command.program == "perf")
-            .map(|command| command.args.clone())
-            .unwrap_or_default()
+            .map_or_default(|command| command.args.clone())
     }
 
     fn first_perf_capture_output(&self) -> bool {
