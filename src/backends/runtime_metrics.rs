@@ -458,6 +458,9 @@ pub fn render_runtime_metrics_text(summary: &RuntimeMetricsSummary) -> String {
                 format_percent(runtime.least_busy_worker_utilization_percent)
             );
             render_workers(&mut out, &runtime.workers, "      ");
+            for observation in &runtime.observations {
+                let _ = writeln!(out, "    - {observation}");
+            }
         }
     } else {
         if let Some(runtime) = summary.runtimes.first() {
@@ -1097,6 +1100,7 @@ mod tests {
         assert!(text.contains("runtimes: 3"));
         assert!(text.contains("runtime control (id 1):"));
         assert!(text.contains("runtime worker-0 (id 2):"));
+        assert!(text.contains("    - global queue still held 3 task(s) in the final snapshot"));
         assert!(text.contains("runtime disk-io (id 10):"));
     }
 

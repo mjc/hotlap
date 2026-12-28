@@ -407,6 +407,7 @@ struct SamplerInner {
     entries: Vec<RuntimeEntry>,
     in_flight: Vec<u64>,
     next_token: u64,
+    active_generation: u64,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -424,6 +425,7 @@ impl SharedSampler {
                 entries: Vec::new(),
                 in_flight: Vec::new(),
                 next_token: 1,
+                active_generation: 0,
                 thread: None,
             }),
             cv: Condvar::new(),
@@ -438,6 +440,9 @@ impl SharedSampler {
         interval: Duration,
         first_error: Arc<Mutex<Option<io::Error>>>,
     ) -> io::Result<u64> {
+        let next_due = Instant::now().checked_add(interval).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "sampler interval is too large")
+        })?;
         let mut inner = lock_unpoisoned(&self.inner);
         let token = inner.next_token;
         inner.next_token = inner.next_token.wrapping_add(1);
@@ -447,16 +452,18 @@ impl SharedSampler {
             runtime_id,
             runtime_name,
             interval,
-            next_due: Instant::now() + interval,
+            next_due,
             first_error,
         });
         if inner.thread.is_none() {
+            let generation = inner.active_generation.wrapping_add(1);
             let sampler = Arc::clone(self);
             match thread::Builder::new()
                 .name(SAMPLER_THREAD_NAME.to_owned())
-                .spawn(move || run_sampler(&sampler))
+                .spawn(move || run_sampler(&sampler, generation))
             {
                 Ok(thread) => {
+                    inner.active_generation = generation;
                     inner.thread = Some(thread);
                 }
                 Err(err) => {
@@ -478,12 +485,14 @@ impl SharedSampler {
                 Err(poisoned) => poisoned.into_inner(),
             };
         }
-        self.cv.notify_all();
-        if inner.entries.is_empty() {
+        let retiring = if inner.entries.is_empty() {
+            inner.active_generation = inner.active_generation.wrapping_add(1);
             inner.thread.take()
         } else {
             None
-        }
+        };
+        self.cv.notify_all();
+        retiring
     }
 }
 
@@ -504,11 +513,14 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-fn run_sampler(sampler: &Arc<SharedSampler>) {
+fn run_sampler(sampler: &Arc<SharedSampler>, generation: u64) {
     loop {
         let now = Instant::now();
         let due_batch: Vec<DueEntry> = {
             let mut inner = lock_unpoisoned(&sampler.inner);
+            if inner.active_generation != generation {
+                break;
+            }
             let Some(earliest) = inner.entries.iter().map(|entry| entry.next_due).min() else {
                 break;
             };
@@ -521,19 +533,34 @@ fn run_sampler(sampler: &Arc<SharedSampler>) {
             let SamplerInner {
                 entries, in_flight, ..
             } = &mut *inner;
-            for entry in entries {
-                if entry.next_due <= now {
-                    // Advance from `now` so a stalled process does not burst catch-up lines.
-                    entry.next_due = now + entry.interval;
-                    in_flight.push(entry.token);
-                    batch.push(DueEntry {
-                        token: entry.token,
-                        handle: entry.handle.clone(),
-                        runtime_id: entry.runtime_id.clone(),
-                        runtime_name: entry.runtime_name.clone(),
-                        first_error: Arc::clone(&entry.first_error),
-                    });
+            entries.retain_mut(|entry| {
+                if entry.next_due > now {
+                    return true;
                 }
+                let Some(next_due) = now.checked_add(entry.interval) else {
+                    record_first_error(
+                        &entry.first_error,
+                        &io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "sampler interval is too large",
+                        ),
+                    );
+                    return false;
+                };
+                // Advance from `now` so a stalled process does not burst catch-up lines.
+                entry.next_due = next_due;
+                in_flight.push(entry.token);
+                batch.push(DueEntry {
+                    token: entry.token,
+                    handle: entry.handle.clone(),
+                    runtime_id: entry.runtime_id.clone(),
+                    runtime_name: entry.runtime_name.clone(),
+                    first_error: Arc::clone(&entry.first_error),
+                });
+                true
+            });
+            if batch.is_empty() {
+                continue;
             }
             batch
         };
@@ -921,6 +948,25 @@ mod tests {
         runtime.shutdown_background();
     }
 
+    fn wait_for_runtime_lines(path: &std::path::Path, required: &[(&str, usize)]) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let contents = std::fs::read_to_string(path).expect("read log");
+            let ready = required.iter().all(|(label, min_lines)| {
+                let needle = format!("\"runtime_name\":\"{label}\"");
+                contents
+                    .lines()
+                    .filter(|line| line.contains(&needle))
+                    .count()
+                    >= *min_lines
+            });
+            if ready {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn recorder_samples_multiple_sharded_and_multithread_runtimes() {
         let path = temp_log_path("multi-runtimes");
@@ -960,20 +1006,36 @@ mod tests {
             Duration::from_millis(5),
         );
 
-        std::thread::sleep(Duration::from_millis(20));
+        // Wait until every runtime emits at least one periodic sample
+        // (control also has one manual snapshot).
+        wait_for_runtime_lines(
+            &path,
+            &[
+                ("control", 3),
+                ("worker-0", 2),
+                ("worker-1", 2),
+                ("disk-io", 2),
+            ],
+        );
+
         // Unregister one runtime early and confirm the others keep sampling.
         guard_w0.finish().expect("finish worker-0");
-        std::thread::sleep(Duration::from_millis(10));
+        let w1_before = std::fs::read_to_string(&path)
+            .expect("read log")
+            .lines()
+            .filter(|line| line.contains("\"runtime_name\":\"worker-1\""))
+            .count();
+        wait_for_runtime_lines(&path, &[("worker-1", w1_before + 1)]);
         guard_control.finish().expect("finish control");
         guard_w1.finish().expect("finish worker-1");
         guard_io.finish().expect("finish disk-io");
 
         let contents = std::fs::read_to_string(&path).expect("read log");
-        for (label, expected_workers) in [
-            ("control", 1),
-            ("worker-0", 1),
-            ("worker-1", 1),
-            ("disk-io", 2),
+        for (label, expected_workers, min_lines) in [
+            ("control", 1, 4_usize),
+            ("worker-0", 1, 3_usize),
+            ("worker-1", 1, 3_usize),
+            ("disk-io", 2, 3_usize),
         ] {
             let needle = format!("\"runtime_name\":\"{label}\"");
             let count = contents
@@ -981,8 +1043,8 @@ mod tests {
                 .filter(|line| line.contains(&needle))
                 .count();
             assert!(
-                count >= 2,
-                "expected at least initial + final snapshots for {label}, got {count}\n{contents}"
+                count >= min_lines,
+                "expected at least {min_lines} snapshots (including periodic) for {label}, got {count}\n{contents}"
             );
             let workers_needle = format!("\"num_workers\":{expected_workers}");
             assert!(
@@ -1014,6 +1076,64 @@ mod tests {
         worker_0.shutdown_background();
         worker_1.shutdown_background();
         disk_io.shutdown_background();
+    }
+
+    #[test]
+    fn oversized_interval_returns_error_instead_of_panicking() {
+        let path = temp_log_path("oversized-interval");
+        let recorder = RuntimeMetricsRecorder::to_path(&path).expect("recorder");
+        let runtime = current_thread_runtime();
+
+        let guard = recorder.spawn_sampler(runtime.handle().clone(), Duration::MAX);
+        let err = guard
+            .finish()
+            .expect_err("Duration::MAX should return InvalidInput");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        std::fs::remove_file(&path).expect("remove log");
+        runtime.shutdown_background();
+    }
+
+    #[test]
+    fn retiring_sampler_exits_even_if_new_runtime_registers_immediately() {
+        let path = temp_log_path("retire-generation");
+        let recorder = RuntimeMetricsRecorder::to_path(&path).expect("recorder");
+        let rt_a = current_thread_runtime();
+        let rt_b = current_thread_runtime();
+
+        let mut guard_a =
+            recorder.spawn_named_sampler(rt_a.handle().clone(), "first", Duration::from_secs(60));
+        let token_a = guard_a.token.take().expect("first token");
+        let retiring_thread = recorder
+            .sampler
+            .unregister(token_a)
+            .expect("first sampler thread");
+
+        // Register B before joining A's retiring thread: B starts a new generation,
+        // and A's old thread must exit immediately without waiting for B.
+        let guard_b =
+            recorder.spawn_named_sampler(rt_b.handle().clone(), "second", Duration::from_millis(2));
+        retiring_thread
+            .join()
+            .expect("old sampler thread exits cleanly");
+        guard_a.finished = true;
+
+        wait_for_runtime_lines(&path, &[("second", 2)]);
+
+        guard_b.finish().expect("finish second");
+        let contents = std::fs::read_to_string(&path).expect("read log");
+        assert!(
+            contents
+                .lines()
+                .filter(|line| line.contains("\"runtime_name\":\"second\""))
+                .count()
+                >= 3,
+            "expected replacement sampler to record periodic snapshots:\n{contents}"
+        );
+
+        std::fs::remove_file(&path).expect("remove log");
+        rt_a.shutdown_background();
+        rt_b.shutdown_background();
     }
 
     #[test]
