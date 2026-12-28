@@ -298,7 +298,9 @@ does not provide folded stacks. On macOS, Hot Lap records System Trace with
   numeric ID to replace its default `file:line:col` spawn location label for
   subsequent polls. Enabling `runtime-hooks` without `--cfg tokio_unstable`
   fails to compile; it still runs on stable Rust (no nightly toolchain
-  required).
+  required). For downstream crates whose CI runs `--all-features` without
+  `RUSTFLAGS="--cfg tokio_unstable"`, enable `runtime-hooks-if-unstable`
+  instead and gate `recorder.install(&mut builder)` on `#[cfg(tokio_unstable)]`.
 
   For Cargo targets, `cargo hotlap async --async-backend hstl --runtime-hooks`
   preserves your existing `CARGO_ENCODED_RUSTFLAGS`, `RUSTFLAGS`, or

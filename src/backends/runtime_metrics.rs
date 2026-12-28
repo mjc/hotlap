@@ -1,16 +1,21 @@
 //! Reader and summarizer for `HOTLAP_RUNTIME_METRICS_LOG` JSONL sidecar files.
 //!
 //! The runtime writes one JSON object per line, and each object captures a
-//! [`RuntimeMetricsSnapshot`] of the executor: live task count, global queue
-//! depth, and per-worker busy and park counters. This module parses that log,
-//! tolerates a truncated final line, and derives utilization and queue
-//! observations without depending on the runtime crate.
+//! [`RuntimeMetricsSnapshot`] of an executor: live task count, global queue
+//! depth, per-worker busy and park counters, and optional `runtime_id` /
+//! `runtime_name` tags. This module parses that log, tolerates a truncated
+//! final line, groups snapshots per runtime so worker indices never collide
+//! across sharded executors, and derives utilization and queue observations
+//! without depending on the runtime crate.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+
+use crate::folded::printable_field;
 
 pub const RUNTIME_METRICS_LOG_ENV: &str = "HOTLAP_RUNTIME_METRICS_LOG";
 pub const RUNTIME_METRICS_LOG_FILE: &str = "profile.raw.runtime-metrics.jsonl";
@@ -34,6 +39,10 @@ pub struct WorkerMetricsSnapshot {
 pub struct RuntimeMetricsSnapshot {
     pub schema_version: u32,
     pub unix_ns: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_name: Option<String>,
     pub num_workers: usize,
     pub num_alive_tasks: usize,
     pub global_queue_depth: usize,
@@ -48,6 +57,29 @@ pub struct WorkerUtilizationSummary {
     pub utilization_percent: Option<f64>,
     pub park_delta: Option<u64>,
     pub park_unpark_delta: Option<u64>,
+}
+
+#[allow(clippy::module_name_repetitions)] // The summary is named after its module.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PerRuntimeMetricsSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_name: Option<String>,
+    pub snapshot_count: usize,
+    pub window_ns: u64,
+    pub num_workers: usize,
+    pub first_alive_tasks: usize,
+    pub last_alive_tasks: usize,
+    pub peak_alive_tasks: usize,
+    pub first_global_queue_depth: usize,
+    pub last_global_queue_depth: usize,
+    pub peak_global_queue_depth: usize,
+    pub avg_worker_utilization_percent: Option<f64>,
+    pub busiest_worker_utilization_percent: Option<f64>,
+    pub least_busy_worker_utilization_percent: Option<f64>,
+    pub workers: Vec<WorkerUtilizationSummary>,
+    pub observations: Vec<String>,
 }
 
 #[allow(clippy::module_name_repetitions)] // The summary is named after its module.
@@ -67,7 +99,34 @@ pub struct RuntimeMetricsSummary {
     pub busiest_worker_utilization_percent: Option<f64>,
     pub least_busy_worker_utilization_percent: Option<f64>,
     pub workers: Vec<WorkerUtilizationSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runtimes: Vec<PerRuntimeMetricsSummary>,
     pub observations: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RuntimeKey(Option<String>);
+
+impl Ord for RuntimeKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (&self.0, &other.0) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(a), Some(b)) => match (a.parse::<u128>(), b.parse::<u128>()) {
+                (Ok(na), Ok(nb)) => na.cmp(&nb).then_with(|| a.cmp(b)),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                (Err(_), Err(_)) => a.cmp(b),
+            },
+        }
+    }
+}
+
+impl PartialOrd for RuntimeKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Parses a runtime metrics JSONL document.
@@ -151,10 +210,16 @@ pub fn summarize_runtime_metrics_path(path: &Path) -> Result<RuntimeMetricsSumma
 
 /// Summarizes parsed runtime metrics snapshots.
 ///
-/// Worker utilization is derived from the busy-time counters of the first and
-/// last snapshot for each worker id. The worker roster is the union of the ids
-/// seen in those two snapshots, and `num_workers` comes from the first
-/// snapshot.
+/// Snapshots are grouped by `runtime_id` (legacy untagged lines share a single
+/// default group) so worker indices never collide across multiple runtimes in
+/// one process. Within each group, worker utilization is derived from the
+/// busy-time counters of the first and last snapshot for each worker id.
+///
+/// When only one group is present, top-level fields reflect that runtime
+/// directly. When multiple runtimes are present, per-runtime details live in
+/// `runtimes`, top-level `workers` is left empty to avoid index collisions,
+/// worker counts and task/queue snapshots are summed across runtimes, and
+/// utilization statistics span all observed workers.
 ///
 /// # Errors
 ///
@@ -163,31 +228,149 @@ pub fn summarize_runtime_metrics_snapshots(
     snapshots: &[RuntimeMetricsSnapshot],
     truncated_tail_dropped: bool,
 ) -> Result<RuntimeMetricsSummary, String> {
-    let Some(first) = snapshots.first() else {
+    if snapshots.is_empty() {
         return Err("cannot summarize an empty runtime metrics log".to_owned());
-    };
-    let last = snapshots.last().unwrap_or(first);
+    }
 
+    let mut groups: BTreeMap<RuntimeKey, Vec<&RuntimeMetricsSnapshot>> = BTreeMap::new();
+    for snapshot in snapshots {
+        groups
+            .entry(RuntimeKey(snapshot.runtime_id.clone()))
+            .or_default()
+            .push(snapshot);
+    }
+
+    if groups.len() == 1
+        && let Some((_, group)) = groups.pop_first()
+    {
+        return Ok(summarize_single_runtime(&group, truncated_tail_dropped));
+    }
+
+    let min_unix_ns = snapshots
+        .iter()
+        .map(|snapshot| snapshot.unix_ns)
+        .min()
+        .unwrap_or(0);
+    let max_unix_ns = snapshots
+        .iter()
+        .map(|snapshot| snapshot.unix_ns)
+        .max()
+        .unwrap_or(min_unix_ns);
+    let window_ns = u64::try_from(max_unix_ns.saturating_sub(min_unix_ns)).unwrap_or(u64::MAX);
+
+    let mut runtimes = Vec::with_capacity(groups.len());
+    let mut all_utilizations = Vec::new();
+    let mut num_workers = 0_usize;
+    let mut first_alive_tasks = 0_usize;
+    let mut last_alive_tasks = 0_usize;
+    let mut peak_alive_tasks = 0_usize;
+    let mut first_global_queue_depth = 0_usize;
+    let mut last_global_queue_depth = 0_usize;
+    let mut peak_global_queue_depth = 0_usize;
+
+    for group in groups.into_values() {
+        let (per_runtime, utilizations) = summarize_group(&group);
+        num_workers = num_workers.saturating_add(per_runtime.num_workers);
+        first_alive_tasks = first_alive_tasks.saturating_add(per_runtime.first_alive_tasks);
+        last_alive_tasks = last_alive_tasks.saturating_add(per_runtime.last_alive_tasks);
+        peak_alive_tasks = peak_alive_tasks.saturating_add(per_runtime.peak_alive_tasks);
+        first_global_queue_depth =
+            first_global_queue_depth.saturating_add(per_runtime.first_global_queue_depth);
+        last_global_queue_depth =
+            last_global_queue_depth.saturating_add(per_runtime.last_global_queue_depth);
+        peak_global_queue_depth =
+            peak_global_queue_depth.saturating_add(per_runtime.peak_global_queue_depth);
+        all_utilizations.extend(utilizations);
+        runtimes.push(per_runtime);
+    }
+
+    let avg_worker_utilization_percent = average(&all_utilizations);
+    let busiest_worker_utilization_percent = all_utilizations.iter().copied().reduce(f64::max);
+    let least_busy_worker_utilization_percent = all_utilizations.iter().copied().reduce(f64::min);
+
+    let mut summary = RuntimeMetricsSummary {
+        snapshot_count: snapshots.len(),
+        truncated_tail_dropped,
+        window_ns,
+        num_workers,
+        first_alive_tasks,
+        last_alive_tasks,
+        peak_alive_tasks,
+        first_global_queue_depth,
+        last_global_queue_depth,
+        peak_global_queue_depth,
+        avg_worker_utilization_percent,
+        busiest_worker_utilization_percent,
+        least_busy_worker_utilization_percent,
+        workers: Vec::new(),
+        runtimes,
+        observations: Vec::new(),
+    };
+    summary.observations = build_multi_observations(&summary, &all_utilizations);
+    Ok(summary)
+}
+
+fn summarize_single_runtime(
+    group: &[&RuntimeMetricsSnapshot],
+    truncated_tail_dropped: bool,
+) -> RuntimeMetricsSummary {
+    let (per_runtime, utilizations) = summarize_group(group);
+    let first = group[0];
+    let last = group[group.len() - 1];
+    let has_identity = per_runtime.runtime_id.is_some() || per_runtime.runtime_name.is_some();
+    let mut summary = RuntimeMetricsSummary {
+        snapshot_count: per_runtime.snapshot_count,
+        truncated_tail_dropped,
+        window_ns: per_runtime.window_ns,
+        num_workers: per_runtime.num_workers,
+        first_alive_tasks: per_runtime.first_alive_tasks,
+        last_alive_tasks: per_runtime.last_alive_tasks,
+        peak_alive_tasks: per_runtime.peak_alive_tasks,
+        first_global_queue_depth: per_runtime.first_global_queue_depth,
+        last_global_queue_depth: per_runtime.last_global_queue_depth,
+        peak_global_queue_depth: per_runtime.peak_global_queue_depth,
+        avg_worker_utilization_percent: per_runtime.avg_worker_utilization_percent,
+        busiest_worker_utilization_percent: per_runtime.busiest_worker_utilization_percent,
+        least_busy_worker_utilization_percent: per_runtime.least_busy_worker_utilization_percent,
+        workers: per_runtime.workers.clone(),
+        runtimes: if has_identity {
+            vec![per_runtime]
+        } else {
+            Vec::new()
+        },
+        observations: Vec::new(),
+    };
+    summary.observations = build_single_observations(&summary, first, last, &utilizations);
+    summary
+}
+
+fn summarize_group(group: &[&RuntimeMetricsSnapshot]) -> (PerRuntimeMetricsSummary, Vec<f64>) {
+    let first = group[0];
+    let last = group[group.len() - 1];
     let window_ns = u64::try_from(last.unix_ns.saturating_sub(first.unix_ns)).unwrap_or(u64::MAX);
-    let peak_alive_tasks = snapshots
+    let peak_alive_tasks = group
         .iter()
         .map(|snapshot| snapshot.num_alive_tasks)
         .max()
         .unwrap_or(first.num_alive_tasks);
-    let peak_global_queue_depth = snapshots
+    let peak_global_queue_depth = group
         .iter()
         .map(|snapshot| snapshot.global_queue_depth)
         .max()
         .unwrap_or(first.global_queue_depth);
+    let runtime_name = group
+        .iter()
+        .find_map(|snapshot| snapshot.runtime_name.clone());
 
     let (workers, utilizations) = summarize_workers(first, last, window_ns);
     let avg_worker_utilization_percent = average(&utilizations);
     let busiest_worker_utilization_percent = utilizations.iter().copied().reduce(f64::max);
     let least_busy_worker_utilization_percent = utilizations.iter().copied().reduce(f64::min);
 
-    let mut summary = RuntimeMetricsSummary {
-        snapshot_count: snapshots.len(),
-        truncated_tail_dropped,
+    let mut per_runtime = PerRuntimeMetricsSummary {
+        runtime_id: first.runtime_id.clone(),
+        runtime_name,
+        snapshot_count: group.len(),
         window_ns,
         num_workers: first.num_workers,
         first_alive_tasks: first.num_alive_tasks,
@@ -202,8 +385,17 @@ pub fn summarize_runtime_metrics_snapshots(
         workers,
         observations: Vec::new(),
     };
-    summary.observations = build_observations(&summary, first, last, &utilizations);
-    Ok(summary)
+    per_runtime.observations = build_runtime_observations(
+        per_runtime.window_ns,
+        first,
+        last,
+        per_runtime.peak_alive_tasks,
+        per_runtime.peak_global_queue_depth,
+        per_runtime.busiest_worker_utilization_percent,
+        per_runtime.least_busy_worker_utilization_percent,
+        &utilizations,
+    );
+    (per_runtime, utilizations)
 }
 
 /// Renders a summary as a short human-readable report.
@@ -217,6 +409,9 @@ pub fn render_runtime_metrics_text(summary: &RuntimeMetricsSummary) -> String {
         summary.truncated_tail_dropped
     );
     let _ = writeln!(out, "window: {} ns", summary.window_ns);
+    if summary.runtimes.len() > 1 {
+        let _ = writeln!(out, "runtimes: {}", summary.runtimes.len());
+    }
     let _ = writeln!(out, "workers: {}", summary.num_workers);
     let _ = writeln!(
         out,
@@ -237,19 +432,41 @@ pub fn render_runtime_metrics_text(summary: &RuntimeMetricsSummary) -> String {
         format_percent(summary.busiest_worker_utilization_percent),
         format_percent(summary.least_busy_worker_utilization_percent)
     );
-    for worker in &summary.workers {
-        let utilization = match worker.utilization_percent {
-            Some(percent) => format!("{percent:.2}%"),
-            None => "unavailable".to_owned(),
-        };
-        let _ = writeln!(
-            out,
-            "  worker {}: busy +{} ns ({utilization}), parks {}, park/unpark {}",
-            worker.worker,
-            worker.busy_ns_delta,
-            format_delta(worker.park_delta),
-            format_delta(worker.park_unpark_delta)
-        );
+    if summary.runtimes.len() > 1 {
+        for runtime in &summary.runtimes {
+            let _ = writeln!(out, "  {}:", format_runtime_label(runtime));
+            let _ = writeln!(
+                out,
+                "    snapshots: {}, window: {} ns, workers: {}",
+                runtime.snapshot_count, runtime.window_ns, runtime.num_workers
+            );
+            let _ = writeln!(
+                out,
+                "    alive tasks: first {}, last {}, peak {}; global queue: first {}, last {}, peak {}",
+                runtime.first_alive_tasks,
+                runtime.last_alive_tasks,
+                runtime.peak_alive_tasks,
+                runtime.first_global_queue_depth,
+                runtime.last_global_queue_depth,
+                runtime.peak_global_queue_depth
+            );
+            let _ = writeln!(
+                out,
+                "    worker utilization: avg {}, busiest {}, least busy {}",
+                format_percent(runtime.avg_worker_utilization_percent),
+                format_percent(runtime.busiest_worker_utilization_percent),
+                format_percent(runtime.least_busy_worker_utilization_percent)
+            );
+            render_workers(&mut out, &runtime.workers, "      ");
+            for observation in &runtime.observations {
+                let _ = writeln!(out, "    - {observation}");
+            }
+        }
+    } else {
+        if let Some(runtime) = summary.runtimes.first() {
+            let _ = writeln!(out, "{}", format_runtime_label(runtime));
+        }
+        render_workers(&mut out, &summary.workers, "  ");
     }
     if summary.observations.is_empty() {
         let _ = writeln!(out, "observations: none");
@@ -260,6 +477,36 @@ pub fn render_runtime_metrics_text(summary: &RuntimeMetricsSummary) -> String {
         }
     }
     out
+}
+
+fn render_workers(out: &mut String, workers: &[WorkerUtilizationSummary], indent: &str) {
+    for worker in workers {
+        let utilization = match worker.utilization_percent {
+            Some(percent) => format!("{percent:.2}%"),
+            None => "unavailable".to_owned(),
+        };
+        let _ = writeln!(
+            out,
+            "{indent}worker {}: busy +{} ns ({utilization}), parks {}, park/unpark {}",
+            worker.worker,
+            worker.busy_ns_delta,
+            format_delta(worker.park_delta),
+            format_delta(worker.park_unpark_delta)
+        );
+    }
+}
+
+fn format_runtime_label(runtime: &PerRuntimeMetricsSummary) -> String {
+    match (&runtime.runtime_name, &runtime.runtime_id) {
+        (Some(name), Some(id)) => format!(
+            "runtime {} (id {})",
+            printable_field(name),
+            printable_field(id)
+        ),
+        (Some(name), None) => format!("runtime {}", printable_field(name)),
+        (None, Some(id)) => format!("runtime id {}", printable_field(id)),
+        (None, None) => "runtime (untagged)".to_owned(),
+    }
 }
 
 fn summarize_workers(
@@ -316,7 +563,7 @@ fn worker_index(workers: &[WorkerMetricsSnapshot]) -> BTreeMap<usize, &WorkerMet
         .collect()
 }
 
-fn build_observations(
+fn build_single_observations(
     summary: &RuntimeMetricsSummary,
     first: &RuntimeMetricsSnapshot,
     last: &RuntimeMetricsSnapshot,
@@ -329,15 +576,77 @@ fn build_observations(
                 .to_owned(),
         );
     }
+    observations.extend(build_runtime_observations(
+        summary.window_ns,
+        first,
+        last,
+        summary.peak_alive_tasks,
+        summary.peak_global_queue_depth,
+        summary.busiest_worker_utilization_percent,
+        summary.least_busy_worker_utilization_percent,
+        utilizations,
+    ));
+    observations
+}
+
+fn build_multi_observations(summary: &RuntimeMetricsSummary, utilizations: &[f64]) -> Vec<String> {
+    let mut observations = Vec::new();
+    if summary.truncated_tail_dropped {
+        observations.push(
+            "the log ended with a truncated trailing line; the partial snapshot was dropped"
+                .to_owned(),
+        );
+    }
+    observations.push(format!(
+        "observed {} Tokio runtimes ({} total workers); peak task and queue totals sum per-runtime peaks",
+        summary.runtimes.len(),
+        summary.num_workers
+    ));
     if summary.window_ns == 0 {
+        observations.push(
+            "all snapshots share one timestamp, so worker utilization was not computed".to_owned(),
+        );
+    }
+    if let (Some(busiest), Some(least)) = (
+        summary.busiest_worker_utilization_percent,
+        summary.least_busy_worker_utilization_percent,
+    ) && busiest >= 25.0
+        && busiest >= 2.0 * least
+    {
+        observations.push(format!(
+            "worker utilization is uneven across runtimes: busiest {busiest:.1}% vs least busy {least:.1}%"
+        ));
+    }
+    if utilizations.is_empty() && summary.window_ns > 0 {
+        observations.push(
+            "no worker busy-time samples were available, so utilization was not computed"
+                .to_owned(),
+        );
+    }
+    observations
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_runtime_observations(
+    window_ns: u64,
+    first: &RuntimeMetricsSnapshot,
+    last: &RuntimeMetricsSnapshot,
+    peak_alive_tasks: usize,
+    peak_global_queue_depth: usize,
+    busiest_worker_utilization_percent: Option<f64>,
+    least_busy_worker_utilization_percent: Option<f64>,
+    utilizations: &[f64],
+) -> Vec<String> {
+    let mut observations = Vec::new();
+    if window_ns == 0 {
         observations.push(
             "all snapshots share one timestamp, so worker utilization was not computed".to_owned(),
         );
     }
     if last.num_alive_tasks > first.num_alive_tasks {
         observations.push(format!(
-            "live task count rose from {} to {} (peak {})",
-            first.num_alive_tasks, last.num_alive_tasks, summary.peak_alive_tasks
+            "live task count rose from {} to {} (peak {peak_alive_tasks})",
+            first.num_alive_tasks, last.num_alive_tasks
         ));
     } else if last.num_alive_tasks < first.num_alive_tasks {
         observations.push(format!(
@@ -350,15 +659,14 @@ fn build_observations(
             "global queue still held {} task(s) in the final snapshot",
             last.global_queue_depth
         ));
-    } else if summary.peak_global_queue_depth > 0 {
+    } else if peak_global_queue_depth > 0 {
         observations.push(format!(
-            "global queue peaked at {} task(s)",
-            summary.peak_global_queue_depth
+            "global queue peaked at {peak_global_queue_depth} task(s)"
         ));
     }
     if let (Some(busiest), Some(least)) = (
-        summary.busiest_worker_utilization_percent,
-        summary.least_busy_worker_utilization_percent,
+        busiest_worker_utilization_percent,
+        least_busy_worker_utilization_percent,
     ) && busiest >= 25.0
         && busiest >= 2.0 * least
     {
@@ -366,7 +674,7 @@ fn build_observations(
             "worker utilization is uneven: busiest {busiest:.1}% vs least busy {least:.1}%"
         ));
     }
-    if utilizations.is_empty() && summary.window_ns > 0 {
+    if utilizations.is_empty() && window_ns > 0 {
         observations.push(
             "no worker busy-time samples were available, so utilization was not computed"
                 .to_owned(),
@@ -697,5 +1005,161 @@ mod tests {
 
         let text = render_runtime_metrics_text(&summary);
         assert!(text.contains("worker 0: busy +0 ns (unavailable)"));
+    }
+
+    #[test]
+    fn summarizes_multiple_runtimes_without_worker_index_collisions() {
+        let input = [
+            // Control runtime (id 1, 1 worker) — nearly idle
+            format!(
+                r#"{{"schema_version":1,"unix_ns":{BASE_NS},"runtime_id":"1","runtime_name":"control","num_workers":1,"num_alive_tasks":1,"global_queue_depth":0,"workers":[{}]}}"#,
+                worker_json(0, Some(0), Some(1), Some(1))
+            ),
+            // Worker 0 (id 2, 1 worker) — busy
+            format!(
+                r#"{{"schema_version":1,"unix_ns":{BASE_NS},"runtime_id":"2","runtime_name":"worker-0","num_workers":1,"num_alive_tasks":4,"global_queue_depth":1,"workers":[{}]}}"#,
+                worker_json(0, Some(100), Some(2), Some(3))
+            ),
+            // Disk IO runtime (id 10, 2 workers) — ensures numeric id ordering (1, 2, 10)
+            format!(
+                r#"{{"schema_version":1,"unix_ns":{BASE_NS},"runtime_id":"10","runtime_name":"disk-io","num_workers":2,"num_alive_tasks":2,"global_queue_depth":0,"workers":[{},{}]}}"#,
+                worker_json(0, Some(50), Some(1), Some(1)),
+                worker_json(1, Some(50), Some(1), Some(1))
+            ),
+            format!(
+                r#"{{"schema_version":1,"unix_ns":{},"runtime_id":"1","runtime_name":"control","num_workers":1,"num_alive_tasks":1,"global_queue_depth":0,"workers":[{}]}}"#,
+                BASE_NS + 1_000,
+                worker_json(0, Some(50), Some(2), Some(2))
+            ),
+            format!(
+                r#"{{"schema_version":1,"unix_ns":{},"runtime_id":"2","runtime_name":"worker-0","num_workers":1,"num_alive_tasks":6,"global_queue_depth":3,"workers":[{}]}}"#,
+                BASE_NS + 1_000,
+                worker_json(0, Some(900), Some(10), Some(12))
+            ),
+            format!(
+                r#"{{"schema_version":1,"unix_ns":{},"runtime_id":"10","runtime_name":"disk-io","num_workers":2,"num_alive_tasks":3,"global_queue_depth":0,"workers":[{},{}]}}"#,
+                BASE_NS + 1_000,
+                worker_json(0, Some(250), Some(5), Some(5)),
+                worker_json(1, Some(150), Some(4), Some(4))
+            ),
+        ]
+        .join("\n");
+
+        let snapshots = parse_runtime_metrics_jsonl(&input).unwrap();
+        let summary = summarize_runtime_metrics_snapshots(&snapshots, false).unwrap();
+
+        assert_eq!(summary.snapshot_count, 6);
+        assert_eq!(summary.window_ns, 1_000);
+        assert_eq!(summary.num_workers, 4);
+        assert_eq!(summary.first_alive_tasks, 7);
+        assert_eq!(summary.last_alive_tasks, 10);
+        assert_eq!(summary.peak_alive_tasks, 10);
+        assert_eq!(summary.first_global_queue_depth, 1);
+        assert_eq!(summary.last_global_queue_depth, 3);
+        assert_eq!(summary.peak_global_queue_depth, 3);
+        // Top-level workers stay empty so worker 0 from distinct runtimes never collides.
+        assert_eq!(summary.workers, [] as [WorkerUtilizationSummary; 0]);
+        assert_eq!(summary.runtimes.len(), 3);
+
+        let control = &summary.runtimes[0];
+        assert_eq!(control.runtime_id.as_deref(), Some("1"));
+        assert_eq!(control.runtime_name.as_deref(), Some("control"));
+        assert_eq!(control.workers[0].busy_ns_delta, 50);
+        assert_close(control.workers[0].utilization_percent.unwrap(), 5.0);
+
+        let w0 = &summary.runtimes[1];
+        assert_eq!(w0.runtime_id.as_deref(), Some("2"));
+        assert_eq!(w0.runtime_name.as_deref(), Some("worker-0"));
+        assert_eq!(w0.workers[0].busy_ns_delta, 800);
+        assert_close(w0.workers[0].utilization_percent.unwrap(), 80.0);
+
+        let disk_io = &summary.runtimes[2];
+        assert_eq!(disk_io.runtime_id.as_deref(), Some("10"));
+        assert_eq!(disk_io.runtime_name.as_deref(), Some("disk-io"));
+        assert_eq!(disk_io.workers.len(), 2);
+        assert_close(disk_io.workers[0].utilization_percent.unwrap(), 20.0);
+        assert_close(disk_io.workers[1].utilization_percent.unwrap(), 10.0);
+
+        assert_close(summary.busiest_worker_utilization_percent.unwrap(), 80.0);
+        assert_close(summary.least_busy_worker_utilization_percent.unwrap(), 5.0);
+        assert_close(summary.avg_worker_utilization_percent.unwrap(), 28.75);
+        assert!(
+            summary
+                .observations
+                .iter()
+                .any(|o| o.contains("observed 3 Tokio runtimes (4 total workers)"))
+        );
+        assert!(
+            summary
+                .observations
+                .iter()
+                .any(|o| o.contains("uneven across runtimes"))
+        );
+
+        let text = render_runtime_metrics_text(&summary);
+        assert!(text.contains("runtimes: 3"));
+        assert!(text.contains("runtime control (id 1):"));
+        assert!(text.contains("runtime worker-0 (id 2):"));
+        assert!(text.contains("    - global queue still held 3 task(s) in the final snapshot"));
+        assert!(text.contains("runtime disk-io (id 10):"));
+    }
+
+    #[test]
+    fn single_tagged_runtime_keeps_top_level_fields_and_records_identity() {
+        let input = [
+            format!(
+                r#"{{"schema_version":1,"unix_ns":{BASE_NS},"runtime_id":"5","num_workers":1,"num_alive_tasks":1,"global_queue_depth":0,"workers":[{}]}}"#,
+                worker_json(0, Some(100), Some(1), Some(2))
+            ),
+            format!(
+                r#"{{"schema_version":1,"unix_ns":{},"runtime_id":"5","runtime_name":"main","num_workers":1,"num_alive_tasks":2,"global_queue_depth":0,"workers":[{}]}}"#,
+                BASE_NS + 1_000,
+                worker_json(0, Some(300), Some(2), Some(3))
+            ),
+        ]
+        .join("\n");
+
+        let snapshots = parse_runtime_metrics_jsonl(&input).unwrap();
+        let summary = summarize_runtime_metrics_snapshots(&snapshots, false).unwrap();
+
+        assert_eq!(summary.workers.len(), 1);
+        assert_eq!(summary.workers[0].busy_ns_delta, 200);
+        assert_eq!(summary.runtimes.len(), 1);
+        assert_eq!(summary.runtimes[0].runtime_id.as_deref(), Some("5"));
+        assert_eq!(summary.runtimes[0].runtime_name.as_deref(), Some("main"));
+
+        let text = render_runtime_metrics_text(&summary);
+        assert!(text.contains("runtime main (id 5)"));
+    }
+
+    #[test]
+    fn legacy_untagged_summary_omits_runtimes_array_and_separates_mixed_logs() {
+        let legacy = line(BASE_NS, 2, 0, &worker_json(0, Some(10), Some(1), Some(2)));
+        let legacy_summary = summarize_runtime_metrics_snapshots(
+            &parse_runtime_metrics_jsonl(&legacy).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(legacy_summary.runtimes, [] as [PerRuntimeMetricsSummary; 0]);
+        let json = serde_json::to_value(&legacy_summary).unwrap();
+        assert!(json.get("runtimes").is_none());
+
+        let tagged = format!(
+            r#"{{"schema_version":1,"unix_ns":{BASE_NS},"runtime_id":"3","runtime_name":"rt\u001b[31m","num_workers":1,"num_alive_tasks":1,"global_queue_depth":0,"workers":[{}]}}"#,
+            worker_json(0, Some(20), Some(1), Some(1))
+        );
+        let mixed = format!("{legacy}\n{tagged}\n");
+        let summary = summarize_runtime_metrics_snapshots(
+            &parse_runtime_metrics_jsonl(&mixed).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(summary.runtimes.len(), 2);
+        assert_eq!(summary.runtimes[0].runtime_id, None);
+        assert_eq!(summary.runtimes[1].runtime_id.as_deref(), Some("3"));
+
+        let text = render_runtime_metrics_text(&summary);
+        assert!(text.contains("runtime (untagged):"));
+        assert!(!text.contains('\u{1b}'));
     }
 }
