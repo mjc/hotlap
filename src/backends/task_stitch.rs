@@ -34,8 +34,11 @@ const HSTL_V2_HEADER_LEN: usize = 32;
 const HSTL_FLAG_INSTRUMENTED_FUTURES: u8 = 1 << 0;
 const HSTL_FLAG_TRACING_SPANS: u8 = 1 << 1;
 const HSTL_FLAG_RUNTIME_HOOKS: u8 = 1 << 2;
-const HSTL_KNOWN_FLAGS: u8 =
-    HSTL_FLAG_INSTRUMENTED_FUTURES | HSTL_FLAG_TRACING_SPANS | HSTL_FLAG_RUNTIME_HOOKS;
+const HSTL_FLAG_RAYON_JOBS: u8 = 1 << 3;
+const HSTL_KNOWN_FLAGS: u8 = HSTL_FLAG_INSTRUMENTED_FUTURES
+    | HSTL_FLAG_TRACING_SPANS
+    | HSTL_FLAG_RUNTIME_HOOKS
+    | HSTL_FLAG_RAYON_JOBS;
 
 const TAG_LABEL_DEF: u8 = 1;
 const TAG_POLL_COMPACT: u8 = 2;
@@ -156,6 +159,8 @@ pub struct StitchLogSummary {
     pub has_tracing_spans: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_runtime_hooks: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_rayon_jobs: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -170,10 +175,15 @@ impl StitchLogSummary {
     /// Renders a concise human-readable report showing up to `task_limit` top tasks.
     #[must_use]
     pub fn text_with_limit(&self, task_limit: usize) -> String {
+        let unit = if self.has_rayon_jobs {
+            "segments"
+        } else {
+            "polls"
+        };
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "polls={} total_busy_ns={} p50_ns={} p95_ns={} p99_ns={} p99_9_ns={} max_ns={}",
+            "{unit}={} total_busy_ns={} p50_ns={} p95_ns={} p99_ns={} p99_9_ns={} max_ns={}",
             self.overall.count,
             self.overall.total_busy_ns,
             self.overall.p50_ns,
@@ -190,12 +200,12 @@ impl StitchLogSummary {
                 .map(|(threshold, count)| format!(">={threshold}ns={count}"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let label = if self.long_polls_estimated {
-                "long_polls (estimated)"
+            let estimate = if self.long_polls_estimated {
+                " (estimated)"
             } else {
-                "long_polls"
+                ""
             };
-            let _ = writeln!(out, "{label}: {parts}");
+            let _ = writeln!(out, "long_{unit}{estimate}: {parts}");
         }
         if self.spawn_events > 0 || self.terminate_events > 0 {
             let _ = writeln!(
@@ -209,7 +219,7 @@ impl StitchLogSummary {
             for worker in &self.workers {
                 let _ = writeln!(
                     out,
-                    "tid {:>6} polls={:>6} busy_ns={} share={:.1}%",
+                    "tid {:>6} {unit}={:>6} busy_ns={} share={:.1}%",
                     worker.tid, worker.poll_count, worker.total_busy_ns, worker.share_pct
                 );
             }
@@ -219,7 +229,7 @@ impl StitchLogSummary {
             for task in self.by_task.iter().take(task_limit) {
                 let _ = writeln!(
                     out,
-                    "task {:>6} polls={:>6} busy_ns={} p50_ns={} p95_ns={} p99_ns={} max_ns={}  {}",
+                    "task {:>6} {unit}={:>6} busy_ns={} p50_ns={} p95_ns={} p99_ns={} max_ns={}  {}",
                     task.task_id,
                     task.stats.count,
                     task.stats.total_busy_ns,
@@ -2289,7 +2299,8 @@ where
         has_instrumented_futures: meta.provenance_flags & HSTL_FLAG_INSTRUMENTED_FUTURES != 0,
         has_tracing_spans: meta.provenance_flags & HSTL_FLAG_TRACING_SPANS != 0,
         has_runtime_hooks: meta.provenance_flags & HSTL_FLAG_RUNTIME_HOOKS != 0
-            || counts.spawn_events > 0,
+            || (counts.spawn_events > 0 && meta.provenance_flags & HSTL_FLAG_RAYON_JOBS == 0),
+        has_rayon_jobs: meta.provenance_flags & HSTL_FLAG_RAYON_JOBS != 0,
         warnings: meta.warnings,
     }
 }
@@ -3137,7 +3148,9 @@ impl TaskStitchIndex {
 pub fn inject_task_frame(frames: &[String], task_label: &str) -> Vec<String> {
     let mut insert_at = frames.len();
     if let Some((idx, _)) = frames.iter().enumerate().rev().find(|(_, frame)| {
-        frame.contains("tokio::runtime::task::raw::poll")
+        frame.contains("rayon_core::job::")
+            || frame.contains("rayon_core::registry::WorkerThread::execute")
+            || frame.contains("tokio::runtime::task::raw::poll")
             || frame.contains("worker::Context::run_task")
             || frame.contains("task::harness::Harness")
             || frame.contains("task::harness::poll_future")
@@ -3978,6 +3991,32 @@ mod tests {
     }
 
     #[test]
+    fn rayon_lifecycle_preserves_job_scope_and_stack_boundary() {
+        let base = 1_700_000_000_000_000_000_u128;
+        let mut buf = hstl_v2_header(base, 1, 1);
+        buf[5] = HSTL_FLAG_RAYON_JOBS;
+        push_hstl_label(&mut buf, 0, "tile");
+        push_hstl_tid(&mut buf, 0, 1);
+        push_hstl_spawn(&mut buf, 0, 1, 7, base);
+        push_hstl_poll_compact(&mut buf, 0, 0, 1_500, 7, 10);
+        let summary = analyze_stitch_bytes(&buf, &DEFAULT_LONG_POLL_THRESHOLDS_NS).unwrap();
+        assert!(summary.has_rayon_jobs);
+        assert!(!summary.has_runtime_hooks);
+        assert_eq!(summary.spawn_events, 1);
+        assert_eq!(
+            summary,
+            TaskStitchIndex::from_bytes(&buf)
+                .unwrap()
+                .summarize(&DEFAULT_LONG_POLL_THRESHOLDS_NS)
+        );
+        let frames = ["rayon_core::job::StackJob::execute", "draw"].map(str::to_owned);
+        assert_eq!(
+            inject_task_frame(&frames, "tile"),
+            ["rayon_core::job::StackJob::execute", "[task] tile", "draw"]
+        );
+    }
+
+    #[test]
     fn hstl_v2_header_provenance_flags_and_legacy_spawn_fallback() {
         let base = 1_700_000_000_000_000_000_u128;
 
@@ -4025,7 +4064,7 @@ mod tests {
         assert!(!legacy.has_tracing_spans);
 
         let mut unknown_flag = hstl_v2_header(base, 1, 1);
-        unknown_flag[5] = 1 << 3;
+        unknown_flag[5] = 1 << 7;
         assert!(analyze_stitch_bytes(&unknown_flag, &DEFAULT_LONG_POLL_THRESHOLDS_NS).is_err());
 
         let mut nonzero_reserved = hstl_v2_header(base, 1, 1);

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Exercise both binary modes through the same CLI used for Tokio captures.
+set -euo pipefail
+
+manifest=crates/hotlap-rayon/Cargo.toml
+td="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo build --locked --bin hotlap --target-dir "$td"
+cargo build --example profile --manifest-path "$manifest" --target-dir "$td/hotlap-rayon"
+temp="$(mktemp -d)"
+trap 'rm -rf "$temp"' EXIT
+for mode in full summary; do
+    out="$temp/$mode"
+    HOTLAP_STITCH_MODE="$mode" "$td/debug/hotlap" async --async-backend hstl \
+        --out "$out" -- "$td/hotlap-rayon/debug/examples/profile"
+    jq -e '
+        .instrumentation.runtime == "rayon" and
+        .instrumentation.coverage == "selected_jobs" and
+        .instrumentation.capabilities.job_intervals and
+        (.instrumentation.capabilities.poll_intervals | not) and
+        .stitch.has_rayon_jobs and
+        ([.stitch.by_task[].label] | sort == ["left", "render", "right", "tile"]) and
+        ([.stitch.by_task[] | select(.label == "tile").stats.count] == [1024]) and
+        .runtime_metrics.snapshot_count >= 2 and
+        .runtime_metrics.runtimes[0].runtime_name == "images" and
+        .runtime_metrics.num_workers == 2 and
+        .runtime_metrics.last_alive_tasks == 0 and
+        (.runtime_metrics.workers | all(.park_delta == null))
+    ' "$out/summary.json"
+    jq -e '.measurement.method == "hstl_job_intervals" and .measurement.runtime == "rayon"' "$out/run.json"
+done

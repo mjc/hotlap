@@ -1,0 +1,359 @@
+//! Record labeled Rayon jobs and pool metrics for Hot Lap on stable Rust.
+//!
+//! Register each pool once. Only jobs submitted or wrapped through the
+//! registration contribute intervals and utilization.
+//!
+//! ```
+//! use hotlap_rayon::RayonRecorder;
+//! use rayon::prelude::*;
+//!
+//! let recorder = RayonRecorder::from_env()?;
+//! let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+//! let jobs = recorder.pool(&pool, "compute");
+//! let sum = pool.install(|| (0..100).into_par_iter()
+//!     .map(jobs.map("square", |x: i32| x * x)).sum::<i32>());
+//! assert_eq!(sum, 328350);
+//! jobs.finish()?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+#![forbid(unsafe_code)]
+
+use hotlap_tokio::JobLabel;
+use rayon::ThreadPool;
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+};
+
+#[cfg(feature = "tracing")]
+pub use hotlap_tokio::{HotlapTracingLayer, layer, layer_from_env};
+pub use hotlap_tokio::{
+    RUNTIME_METRICS_LOG_ENV, STITCH_LOG_ENV, STITCH_MODE_ENV, TaskStitchRecorder,
+};
+
+#[cfg(feature = "runtime-metrics")]
+mod metrics;
+#[cfg(feature = "runtime-metrics")]
+pub use hotlap_tokio::{
+    RuntimeMetricsGuard, RuntimeMetricsRecorder, RuntimeMetricsSnapshot, WorkerMetricsSnapshot,
+};
+#[cfg(feature = "runtime-metrics")]
+use std::time::Duration;
+
+/// Shared recording outputs. Create one per process and reuse it for all pools.
+#[derive(Default)]
+pub struct RayonRecorder {
+    stitch: Option<Arc<TaskStitchRecorder>>,
+    #[cfg(feature = "runtime-metrics")]
+    metrics: Option<Arc<RuntimeMetricsRecorder>>,
+    #[cfg(feature = "runtime-metrics")]
+    interval: Option<Duration>,
+}
+
+impl RayonRecorder {
+    /// Uses the Hot Lap environment, returning a pass-through recorder when unset.
+    ///
+    /// # Errors
+    /// Returns an error if a configured output cannot be opened.
+    pub fn from_env() -> io::Result<Self> {
+        Ok(Self {
+            stitch: TaskStitchRecorder::from_env()?.map(Arc::new),
+            #[cfg(feature = "runtime-metrics")]
+            metrics: RuntimeMetricsRecorder::from_env()?.map(Arc::new),
+            #[cfg(feature = "runtime-metrics")]
+            interval: None,
+        })
+    }
+
+    /// Reuses a stitch writer, including its summary and lifecycle configuration.
+    #[must_use]
+    pub fn with_stitch(mut self, recorder: Arc<TaskStitchRecorder>) -> Self {
+        self.stitch = Some(recorder);
+        self
+    }
+
+    /// Enables pool snapshots on the recorder's shared sampler thread.
+    #[cfg(feature = "runtime-metrics")]
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<RuntimeMetricsRecorder>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    /// Sets the sampling period. Defaults to 100 ms with a minimum of 1 ms.
+    #[cfg(feature = "runtime-metrics")]
+    #[must_use]
+    pub fn with_interval(mut self, interval: Duration) -> Self {
+        self.interval = Some(interval);
+        self
+    }
+
+    /// Starts one named pool registration. Identical names still get distinct IDs.
+    #[must_use]
+    pub fn pool<'a>(&self, pool: &'a ThreadPool, name: &str) -> ProfiledPool<&'a ThreadPool> {
+        ProfiledPool {
+            pool,
+            contains_worker: |p| p.current_thread_index().is_some(),
+            session: self.register(name, pool.current_num_threads()),
+        }
+    }
+
+    /// Registers the current Rayon pool for iterator and scoped callbacks.
+    /// Call once outside a worker to use the global pool. Registration
+    /// broadcasts to all workers, so do it before starting blocking work.
+    #[must_use]
+    pub fn current_pool(&self, name: &str) -> ProfiledPool<impl Send + Sync> {
+        let mut threads = if self.enabled() {
+            rayon::broadcast(|ctx| (ctx.index(), std::thread::current().id()))
+        } else {
+            Vec::new()
+        };
+        threads.sort_unstable_by_key(|&(index, _)| index);
+        ProfiledPool {
+            session: self.register(name, threads.len()),
+            pool: threads,
+            contains_worker: |threads| {
+                rayon::current_thread_index()
+                    .and_then(|i| threads.get(i))
+                    .is_some_and(|(_, id)| *id == std::thread::current().id())
+            },
+        }
+    }
+
+    /// Whether at least one recording output is configured.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        #[cfg(feature = "runtime-metrics")]
+        if self.metrics.is_some() {
+            return true;
+        }
+        self.stitch.is_some()
+    }
+
+    fn register(&self, name: &str, workers: usize) -> Arc<Session> {
+        #[cfg(feature = "runtime-metrics")]
+        let counters = self
+            .metrics
+            .as_ref()
+            .map(|_| Arc::new(metrics::Counters::new(name, workers)));
+        #[cfg(feature = "runtime-metrics")]
+        let sampler = self
+            .metrics
+            .as_ref()
+            .zip(counters.as_ref())
+            .map(|(writer, state)| {
+                let source = Arc::clone(state);
+                writer.sample_with(
+                    self.interval.unwrap_or(Duration::from_millis(100)),
+                    move || source.snapshot(),
+                )
+            });
+        #[cfg(not(feature = "runtime-metrics"))]
+        let _ = (name, workers);
+        Arc::new(Session {
+            enabled: self.enabled(),
+            stitch: self.stitch.clone(),
+            #[cfg(feature = "runtime-metrics")]
+            counters,
+            #[cfg(feature = "runtime-metrics")]
+            sampler,
+        })
+    }
+}
+
+struct Session {
+    enabled: bool,
+    stitch: Option<Arc<TaskStitchRecorder>>,
+    #[cfg(feature = "runtime-metrics")]
+    counters: Option<Arc<metrics::Counters>>,
+    #[cfg(feature = "runtime-metrics")]
+    sampler: Option<RuntimeMetricsGuard>,
+}
+
+/// An existing Rayon pool with opt-in instrumentation. Dropping it leaves the pool running.
+pub struct ProfiledPool<P> {
+    pool: P,
+    contains_worker: fn(&P) -> bool,
+    session: Arc<Session>,
+}
+
+impl ProfiledPool<&ThreadPool> {
+    fn submit(&self, name: &str) -> Job {
+        Job::new(
+            &self.session,
+            self.label(name),
+            self.pool.current_thread_index().is_none(),
+        )
+    }
+
+    /// Runs a labeled closure synchronously on this pool.
+    pub fn install<R: Send>(&self, label: &str, work: impl FnOnce() -> R + Send) -> R {
+        let job = self.submit(label);
+        self.pool.install(move || job.run(work))
+    }
+
+    /// Queues a detached job. Rayon retains its usual panic and scheduling policies.
+    pub fn spawn(&self, label: &str, work: impl FnOnce() + Send + 'static) {
+        let job = self.submit(label);
+        self.pool.spawn(move || job.run(work));
+    }
+
+    /// Queues a detached job using Rayon's FIFO scheduling preference.
+    pub fn spawn_fifo(&self, label: &str, work: impl FnOnce() + Send + 'static) {
+        let job = self.submit(label);
+        self.pool.spawn_fifo(move || job.run(work));
+    }
+}
+
+impl<P> ProfiledPool<P> {
+    fn label(&self, name: &str) -> Option<JobLabel> {
+        self.session.stitch.as_ref()?.rayon_job_label(name)
+    }
+
+    /// Labels a closure for `pool.join`, `scope.spawn`, or other scoped work.
+    /// Run the closure on this registration's pool. Other pools are ignored.
+    pub fn instrument<R, F: FnOnce() -> R>(
+        &self,
+        label: &str,
+        work: F,
+    ) -> impl FnOnce() -> R + use<'_, R, F, P> {
+        let label = self.label(label);
+        move || {
+            if self.session.enabled && (self.contains_worker)(&self.pool) {
+                Job::new(&self.session, label, false).run(work)
+            } else {
+                work()
+            }
+        }
+    }
+
+    /// Wraps a parallel iterator callback. The label is interned once. Execute
+    /// the iterator on the registered pool.
+    pub fn map<'a, T, R, F: Fn(T) -> R + 'a>(
+        &'a self,
+        label: &str,
+        work: F,
+    ) -> impl Fn(T) -> R + 'a {
+        let label = self.label(label);
+        move |item| {
+            if !self.session.enabled || !(self.contains_worker)(&self.pool) {
+                return work(item);
+            }
+            // An iterator item is not a separately submitted Rayon job.
+            // Group its intervals under the label to bound summary memory.
+            #[cfg(feature = "runtime-metrics")]
+            let _item = self.session.counters.as_ref().map(|c| c.item());
+            self.session.execute(label.as_ref(), 0, || work(item))
+        }
+    }
+
+    /// Reads counters without writing to the sampler log.
+    #[cfg(feature = "runtime-metrics")]
+    #[must_use]
+    pub fn snapshot(&self) -> Option<RuntimeMetricsSnapshot> {
+        self.session.counters.as_ref().map(|s| s.snapshot())
+    }
+
+    /// Records the last pool snapshot and flushes both outputs.
+    ///
+    /// # Errors
+    /// Reports outstanding jobs or the first sampling or write failure.
+    /// Detached jobs retain the recording until they finish.
+    pub fn finish(self) -> io::Result<()> {
+        let session = Arc::try_unwrap(self.session).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Rayon jobs are still outstanding",
+            )
+        })?;
+        #[cfg(feature = "runtime-metrics")]
+        let result = session.sampler.map_or(Ok(()), RuntimeMetricsGuard::finish);
+        #[cfg(not(feature = "runtime-metrics"))]
+        let result = Ok(());
+        result.and(session.stitch.as_ref().map_or(Ok(()), |s| s.flush()))
+    }
+}
+
+struct Job {
+    session: Arc<Session>,
+    label: Option<JobLabel>,
+    id: u64,
+    #[cfg(feature = "runtime-metrics")]
+    queued: std::cell::Cell<bool>,
+}
+
+impl Job {
+    fn new(session: &Arc<Session>, label: Option<JobLabel>, queued: bool) -> Self {
+        static NEXT_JOB: AtomicU64 = AtomicU64::new(1 << 31);
+        let id = label.as_ref().map_or(0, |label| {
+            let id = NEXT_JOB.fetch_add(1, Relaxed);
+            label.submit(id);
+            id
+        });
+        #[cfg(feature = "runtime-metrics")]
+        if let Some(counters) = &session.counters {
+            counters.alive.fetch_add(1, Relaxed);
+            if queued {
+                counters.queued.fetch_add(1, Relaxed);
+            }
+        }
+        #[cfg(not(feature = "runtime-metrics"))]
+        let _ = queued;
+        Self {
+            session: Arc::clone(session),
+            label,
+            id,
+            #[cfg(feature = "runtime-metrics")]
+            queued: std::cell::Cell::new(queued),
+        }
+    }
+
+    #[cfg(feature = "runtime-metrics")]
+    fn dequeue(&self) {
+        if self.queued.replace(false)
+            && let Some(counters) = &self.session.counters
+        {
+            counters.queued.fetch_sub(1, Relaxed);
+        }
+    }
+
+    fn run<R>(self, work: impl FnOnce() -> R) -> R {
+        #[cfg(feature = "runtime-metrics")]
+        self.dequeue();
+        self.session.execute(self.label.as_ref(), self.id, work)
+    }
+}
+
+impl Session {
+    fn execute<R>(&self, label: Option<&JobLabel>, id: u64, work: impl FnOnce() -> R) -> R {
+        #[cfg(feature = "runtime-metrics")]
+        let _busy = self
+            .counters
+            .as_ref()
+            .map(|c| c.enter(rayon::current_thread_index().expect("job runs on a Rayon worker")));
+        if !self.enabled {
+            return work();
+        }
+        match label {
+            Some(label) => label.run(id, work),
+            None => work(),
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        #[cfg(feature = "runtime-metrics")]
+        self.dequeue();
+        if let Some(label) = &self.label {
+            label.terminate(self.id);
+        }
+        #[cfg(feature = "runtime-metrics")]
+        if let Some(counters) = &self.session.counters {
+            counters.alive.fetch_sub(1, Relaxed);
+        }
+    }
+}

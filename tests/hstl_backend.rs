@@ -396,3 +396,40 @@ impl CommandRunner for DualBpftraceRunner {
         })
     }
 }
+
+#[test]
+fn rayon_metrics_are_scoped_to_instrumented_jobs_even_without_intervals() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("run");
+    let script = dir.path().join("app.sh");
+    write_executable(
+        &script,
+        r#"#!/bin/sh
+echo '{"schema_version":1,"runtime_id":"rayon:1","runtime_name":"images","unix_ns":1,"num_workers":1,"num_alive_tasks":2,"global_queue_depth":1,"workers":[{"worker":0,"total_busy_ns":0}]}' > "$HOTLAP_RUNTIME_METRICS_LOG"
+"#,
+    );
+    let result = hotlap::run_cli([
+        "hotlap",
+        "async",
+        "--async-backend",
+        "hstl",
+        "--out",
+        out.to_str().unwrap(),
+        "--",
+        script.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(result.exit_code, 0);
+    let json =
+        |name| serde_json::from_slice::<Value>(&std::fs::read(out.join(name)).unwrap()).unwrap();
+    let summary = json("summary.json");
+    let info = &summary["instrumentation"];
+    assert_eq!(info["runtime"], "rayon");
+    assert_eq!(info["coverage"], "selected_jobs");
+    assert_eq!(info["instrumentation"], "runtime_metrics");
+    assert_eq!(info["capabilities"]["runtime_wide_task_observation"], false);
+    assert_eq!(json("run.json")["measurement"]["runtime"], "rayon");
+    let text = std::fs::read_to_string(out.join("summary.txt")).unwrap();
+    assert!(text.contains("instrumented jobs"));
+    assert!(!text.contains("poll intervals"));
+}

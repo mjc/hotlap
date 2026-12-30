@@ -36,6 +36,8 @@ jobs:
         run: |
           nix run --accept-flake-config github:cachix/devenv/v2.4.0 -- shell -- \
             cargo nextest run --locked --no-fail-fast
+      - name: Verify Rayon capture and summary
+        run: nix run --accept-flake-config github:cachix/devenv/v2.4.0 -- shell -- scripts/check-rayon
       - name: Save devenv cache
         if: always() && steps.devenv-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -116,6 +118,16 @@ jobs:
             cargo test --manifest-path "$m" --target-dir "$td" --all-features
           cargo package --manifest-path "$m" --target-dir "$td"
 
+      - name: Verify hotlap-rayon feature combinations
+        run: |
+          m="crates/hotlap-rayon/Cargo.toml"
+          td="$PWD/target/hotlap-rayon"
+          cargo fmt --manifest-path "$m" --check
+          for flags in "" "--no-default-features" "--all-features"; do
+            cargo clippy --manifest-path "$m" --target-dir "$td" --all-targets $flags -- -D warnings -W clippy::pedantic
+            cargo test --manifest-path "$m" --target-dir "$td" $flags
+          done
+
   macos:
     runs-on: macos-15
     steps:
@@ -145,6 +157,8 @@ jobs:
         # gnu_selected_input requires the optional Nix-built hotlap-addr2line
         # helper and PYRO_GNU_ORACLE from devenv.nix.
         run: cargo nextest run --locked --no-fail-fast -E 'not binary(gnu_selected_input)'
+      - name: Verify Rayon capture and summary
+        run: scripts/check-rayon
       - name: Verify package archive
         run: cargo package --locked
 

@@ -107,7 +107,7 @@ Start with the question you want to answer.
 | How much memory does it allocate and retain? | `hotlap memory` | Allocation counts, peak live heap, temporary allocations, reported leaks |
 | Which system calls take the longest? | `hotlap latency` | Call counts and cumulative time by system call |
 | Why are threads spending time off the CPU? | `hotlap offcpu` | Scheduler waits, scheduling delays, or blocked stacks, depending on the recorder |
-| Are my async runtime's tasks or worker threads waiting? | `hotlap async` | Poll intervals and runtime metrics with `--async-backend hstl` (stable `hotlap-tokio`), optional `tokio-console` task lanes, or OS worker-thread scheduling and waits |
+| Are my async runtime's tasks or worker threads waiting? | `hotlap async` | Tokio polls, Rayon job intervals and worker metrics with `--async-backend hstl`, optional `tokio-console` task lanes, or OS worker-thread scheduling and waits |
 
 Each profiling command records one kind of measurement. Running another
 profiling command launches the workload again unless you explicitly attach
@@ -272,6 +272,30 @@ hotlap async --async-backend hstl --with-os-threads --out hotlap-runs/hstl-dual 
 Linux dual capture requires permission to run `bpftrace` because `perf sched`
 does not provide folded stacks. On macOS, Hot Lap records System Trace with
 `xctrace`.
+
+#### Profile Rayon jobs on stable Rust
+
+Use [`hotlap-rayon`](https://github.com/mjc/hotlap/tree/main/crates/hotlap-rayon)
+to label parallel iterator callbacks, joins and jobs submitted to a thread pool.
+For the global pool, register it before the first parallel operation.
+
+```rust
+use rayon::prelude::*;
+
+let recorder = hotlap_rayon::RayonRecorder::from_env()?;
+let jobs = recorder.current_pool("compute");
+let values: Vec<_> = input.par_iter().map(jobs.map("decode", decode)).collect();
+jobs.finish()?;
+```
+
+```sh
+hotlap async --async-backend hstl --out hotlap-runs/rayon -- ./my-app
+hotlap plumbing summarize hotlap-runs/rayon
+```
+
+The report shows duration percentiles by label, OS thread balance and sampled
+pool utilization. Coverage is `selected_jobs`. Queue depth counts external
+submissions through the wrapper. Stable Rayon exposes no worker park counts.
 
 #### Optional `hotlap-tokio` upgrades: `tracing` and `runtime-hooks`
 

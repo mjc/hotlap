@@ -85,7 +85,7 @@ pub enum ParseCommand {
         #[command(subcommand)]
         command: ParseFlamegraphCommand,
     },
-    /// Parse `hotlap-tokio` HSTL v1/v2 binary or legacy JSONL task stitch logs.
+    /// Parse Tokio or Rayon HSTL v1/v2 binary or legacy JSONL task stitch logs.
     #[command(alias = "stitch")]
     Hstl {
         #[command(subcommand)]

@@ -31,9 +31,9 @@ compile_error!(
     "hotlap-tokio feature `runtime-hooks` requires compiling with `--cfg tokio_unstable` (e.g. `RUSTFLAGS=\"--cfg tokio_unstable\"`). For stable Rust without unstable flags, use default features with `TaskStitchRecorder::instrument` / `spawn` / `runtime_metrics`."
 );
 
-#[cfg(feature = "runtime-metrics")]
+#[cfg(feature = "metrics-sampler")]
 pub mod runtime_metrics;
-#[cfg(feature = "runtime-metrics")]
+#[cfg(feature = "metrics-sampler")]
 pub use runtime_metrics::{
     RuntimeMetricsGuard, RuntimeMetricsRecorder, RuntimeMetricsSnapshot, WorkerMetricsSnapshot,
 };
@@ -58,6 +58,11 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "rayon-jobs")]
+mod jobs;
+#[cfg(feature = "rayon-jobs")]
+pub use jobs::JobLabel;
+
 pub const STITCH_LOG_ENV: &str = "HOTLAP_STITCH_LOG";
 pub const STITCH_MODE_ENV: &str = "HOTLAP_STITCH_MODE";
 pub const RUNTIME_METRICS_LOG_ENV: &str = "HOTLAP_RUNTIME_METRICS_LOG";
@@ -77,15 +82,21 @@ const HSTL_FLAG_RUNTIME_HOOKS: u8 = 1 << 2;
 
 const TAG_LABEL_DEF: u8 = 1;
 const TAG_POLL_WIDE: u8 = 3;
-#[cfg(all(
-    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-    tokio_unstable
+#[cfg(any(
+    feature = "rayon-jobs",
+    all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    )
 ))]
 const TAG_SPAWN: u8 = 4;
 const TAG_TID_DEF: u8 = 5;
-#[cfg(all(
-    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-    tokio_unstable
+#[cfg(any(
+    feature = "rayon-jobs",
+    all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    )
 ))]
 const TAG_TERMINATE: u8 = 6;
 const TAG_POLL_CHUNK_16: u8 = 7;
@@ -848,9 +859,12 @@ impl SharedSink {
         }
     }
 
-    #[cfg(all(
-        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-        tokio_unstable
+    #[cfg(any(
+        feature = "rayon-jobs",
+        all(
+            any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+            tokio_unstable
+        )
     ))]
     #[inline]
     fn now_unix_ns(&self) -> u128 {
@@ -861,7 +875,51 @@ impl SharedSink {
             self.tick_denom,
         ))
     }
+}
 
+#[cfg(any(
+    feature = "rayon-jobs",
+    all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    )
+))]
+impl SharedSink {
+    fn write_spawn(&self, id: u64, label: impl FnOnce() -> Option<u32>) {
+        if self.summary_only.load(Ordering::Acquire) {
+            if let Ok(mut summary) = self.summary.lock() {
+                summary.spawn_events += 1;
+            }
+            return;
+        }
+        let timestamp = self.now_unix_ns();
+        let Some(label_id) = label() else { return };
+        let mut rec = [0_u8; 37];
+        rec[0] = TAG_SPAWN;
+        rec[1..5].copy_from_slice(&label_id.to_le_bytes());
+        rec[5..13].copy_from_slice(&current_os_tid().to_le_bytes());
+        rec[13..21].copy_from_slice(&id.to_le_bytes());
+        rec[21..37].copy_from_slice(&timestamp.to_le_bytes());
+        self.write_record_atomic(&rec);
+    }
+
+    fn write_terminate(&self, id: u64) {
+        if self.summary_only.load(Ordering::Acquire) {
+            if let Ok(mut summary) = self.summary.lock() {
+                summary.terminate_events += 1;
+            }
+            return;
+        }
+        let mut rec = [0_u8; 33];
+        rec[0] = TAG_TERMINATE;
+        rec[1..9].copy_from_slice(&current_os_tid().to_le_bytes());
+        rec[9..17].copy_from_slice(&id.to_le_bytes());
+        rec[17..33].copy_from_slice(&self.now_unix_ns().to_le_bytes());
+        self.write_record_atomic(&rec);
+    }
+}
+
+impl SharedSink {
     /// Interns `label` into the binary stream, writing `TAG_LABEL_DEF` directly to `self.writer`
     /// while holding `self.registry` so no thread can flush a record referencing `label_id`
     /// before its definition appears in the file.
@@ -1194,10 +1252,6 @@ pub struct TaskStitchRecorder {
     alive: Arc<()>,
     labels: Arc<LabelTable>,
     path: PathBuf,
-    #[cfg(all(
-        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-        tokio_unstable
-    ))]
     lifecycle_events: bool,
 }
 
@@ -1860,10 +1914,6 @@ impl TaskStitchRecorder {
             alive: Arc::new(()),
             labels: Arc::new(LabelTable::new()),
             path,
-            #[cfg(all(
-                any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-                tokio_unstable
-            ))]
             lifecycle_events: false,
         })
     }
@@ -1881,24 +1931,9 @@ impl TaskStitchRecorder {
     ///
     /// Disabled by default so poll-only `HOTLAP_STITCH_LOG` captures stay minimal.
     #[must_use]
-    pub fn with_lifecycle_events(self, enabled: bool) -> Self {
-        #[cfg(all(
-            any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-            tokio_unstable
-        ))]
-        {
-            let mut this = self;
-            this.lifecycle_events = enabled;
-            this
-        }
-        #[cfg(not(all(
-            any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-            tokio_unstable
-        )))]
-        {
-            let _ = enabled;
-            self
-        }
+    pub fn with_lifecycle_events(mut self, enabled: bool) -> Self {
+        self.lifecycle_events = enabled;
+        self
     }
 
     #[must_use]
@@ -2014,27 +2049,12 @@ impl TaskStitchRecorder {
                 let id = task_id_u64(meta.id());
                 spawn_labels.on_spawn(id);
                 if let Some(sink) = &spawn_sink {
-                    if sink.summary_only.load(Ordering::Acquire) {
-                        if let Ok(mut summary) = sink.summary.lock() {
-                            summary.spawn_events += 1;
-                        }
-                        return;
-                    }
-                    let ts_ns = sink.now_unix_ns();
-                    let loc = meta.spawned_at();
-                    TLS_HOT.with(|tls| {
-                        let state = &mut *tls.state.borrow_mut();
-                        let Some(label_id) = state.resolve_location_label(sink, loc) else {
-                            return;
-                        };
-                        let tid = current_os_tid();
-                        let mut rec = [0_u8; 37];
-                        rec[0] = TAG_SPAWN;
-                        rec[1..5].copy_from_slice(&label_id.to_le_bytes());
-                        rec[5..13].copy_from_slice(&tid.to_le_bytes());
-                        rec[13..21].copy_from_slice(&id.to_le_bytes());
-                        rec[21..37].copy_from_slice(&ts_ns.to_le_bytes());
-                        sink.write_record_atomic(&rec);
+                    sink.write_spawn(id, || {
+                        TLS_HOT.with(|tls| {
+                            tls.state
+                                .borrow_mut()
+                                .resolve_location_label(sink, meta.spawned_at())
+                        })
                     });
                 }
             })
@@ -2044,20 +2064,7 @@ impl TaskStitchRecorder {
                 TLS_HOT.with(|tls| {
                     tls.state.borrow_mut().evict_label(terminate_sink_id, id);
                     if let Some(sink) = &terminate_sink {
-                        if sink.summary_only.load(Ordering::Acquire) {
-                            if let Ok(mut summary) = sink.summary.lock() {
-                                summary.terminate_events += 1;
-                            }
-                            return;
-                        }
-                        let ts_ns = sink.now_unix_ns();
-                        let tid = current_os_tid();
-                        let mut rec = [0_u8; 33];
-                        rec[0] = TAG_TERMINATE;
-                        rec[1..9].copy_from_slice(&tid.to_le_bytes());
-                        rec[9..17].copy_from_slice(&id.to_le_bytes());
-                        rec[17..33].copy_from_slice(&ts_ns.to_le_bytes());
-                        sink.write_record_atomic(&rec);
+                        sink.write_terminate(id);
                     }
                 });
             })
