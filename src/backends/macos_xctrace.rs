@@ -537,7 +537,8 @@ fn summarize_cpu(
         &cpu.locations,
         cpu.missing,
         cpu.count_name,
-    );
+    )
+    .with_rayon(cpu.rayon);
     let mut summary_text = profile.text();
     let mut summary_json = serde_json::to_value(&profile)?;
     if kind == ProfileKind::Async {
@@ -595,6 +596,7 @@ pub(crate) struct FoldedCpu {
     missing: usize,
     pub(crate) folded: String,
     count_name: &'static str,
+    rayon: Option<crate::summary::rayon::RayonProfileSummary>,
 }
 
 impl FoldedCpu {
@@ -609,6 +611,7 @@ pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
     let mut fractional = false;
     let mut locations = Vec::new();
     let mut missing = 0;
+    let mut rayon_acc = crate::summary::rayon::RayonSampleAccumulator::new();
     let profile = visit_cpu_profile(xml, Some(pid), |frames, raw, mut location| {
         if frames.is_empty() {
             missing += 1;
@@ -622,17 +625,25 @@ pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
             let demangled = crate::parsers::xctrace::demangle_symbol(frame);
             crate::folded::append_escaped_spans(&mut key, &demangled, ":");
         }
-        let (weight, samples) = stacks.entry(key).or_default();
-        *samples += 1;
         // Native weights are integral. Older exports can contain fractional
         // weights, which Inferno cannot represent. Count samples in that case.
-        if let Some(value) = parse_integral_weight(raw) {
+        let sample_weight = if let Some(value) = parse_integral_weight(raw) {
             total = total.checked_add(value).ok_or("xctrace weight overflow")?;
-            *weight += value;
             location.weight = value;
+            value
         } else {
             fractional = true;
-        }
+            0
+        };
+        rayon_acc.record_sample(
+            key.split(';'),
+            sample_weight,
+            location.tid,
+            location.name.as_deref(),
+        );
+        let (weight, samples) = stacks.entry(key).or_default();
+        *samples += 1;
+        *weight += sample_weight;
         locations.push(location);
         Ok(())
     })?;
@@ -651,12 +662,14 @@ pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
     } else {
         profile.weight_unit.as_str()
     };
+    let rayon = rayon_acc.finish(fractional);
     Ok(FoldedCpu {
         profile,
         locations,
         missing,
         folded,
         count_name,
+        rayon,
     })
 }
 

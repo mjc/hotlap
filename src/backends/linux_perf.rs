@@ -30,17 +30,15 @@ pub enum PerfRecordTarget {
     Threads(Vec<u32>),
 }
 
+const PERF_PROFILE_THREAD_LIMIT: usize = 20;
+
 #[derive(serde::Serialize)]
 struct CpuProfileSummary<'a> {
     #[serde(flatten)]
     folded: &'a FoldedStackSummary,
     profile: &'a PerfProfileSummary,
-}
-
-impl<'a> CpuProfileSummary<'a> {
-    fn new(folded: &'a FoldedStackSummary, profile: &'a PerfProfileSummary) -> Self {
-        Self { folded, profile }
-    }
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rayon: Option<crate::summary::rayon::RayonProfileSummary>,
 }
 
 pub fn build_perf_record_command(
@@ -174,6 +172,13 @@ where
         )?;
         let folded_summary = summarize_folded_stacks(&folded_stacks);
         std::fs::write(layout.stacks_folded(), &folded_stacks)?;
+        write_profile_summary(
+            &layout,
+            &profile_summary,
+            &folded_summary,
+            &folded_stacks,
+            request.event,
+        )?;
         let flamegraph_output = match self.flamegraph_renderer.render(&FlamegraphRequest {
             title: INFERNO_DEFAULT_TITLE.to_string(),
             folded_stacks,
@@ -191,7 +196,6 @@ where
         stderr.extend(flamegraph_output.stderr);
         crate::beam::detect::write_log(layout.stderr_log(), &stderr)?;
         std::fs::write(layout.command_txt(), command_text(request, &target))?;
-        write_profile_summary(&layout, &profile_summary, &folded_summary)?;
         write_tool_errors(&layout, output.status_code, &stderr, recorder_failed)?;
 
         let mut manifest = build_perf_manifest(
@@ -568,7 +572,7 @@ fn fold_with_logs<R: CommandRunner>(
         request.symbolizer,
         runner,
         1_000_000_000,
-        20,
+        PERF_PROFILE_THREAD_LIMIT,
     ) {
         Ok(result) => Ok(result),
         Err(error) => {
@@ -643,10 +647,26 @@ fn write_profile_summary(
     layout: &ArtifactLayout,
     profile: &PerfProfileSummary,
     folded: &FoldedStackSummary,
+    stacks: &str,
+    event: PerfEvent,
 ) -> BackendResult<()> {
     use std::fmt::Write as _;
 
-    let summary = CpuProfileSummary::new(folded, profile);
+    let rayon = crate::summary::rayon::summarize_folded_rayon_with_threads(
+        stacks,
+        &profile.threads,
+        profile.threads.len() >= PERF_PROFILE_THREAD_LIMIT,
+    );
+    let rayon_unit = match event {
+        PerfEvent::Cycles => "cycles",
+        PerfEvent::CpuClock | PerfEvent::TaskClock => "nanoseconds",
+        PerfEvent::Default => "units",
+    };
+    let summary = CpuProfileSummary {
+        folded,
+        profile,
+        rayon,
+    };
     let mut text = render_folded_stack_summary_text(folded);
     write_perf_loss_counters(
         &mut text,
@@ -665,6 +685,12 @@ fn write_profile_summary(
             "thread {} ({}): {} samples, {} weighted samples",
             thread.tid, thread.comm, thread.samples, thread.weighted_samples
         )?;
+    }
+    if let Some(rayon) = &summary.rayon {
+        text.push('\n');
+        text.push_str(&crate::summary::rayon::render_rayon_summary_text(
+            rayon, rayon_unit,
+        ));
     }
     std::fs::write(layout.summary_txt(), text)?;
     std::fs::write(
@@ -1029,7 +1055,11 @@ mod tests {
             [] as [crate::summary::timeline::TimelineBucket; 0]
         );
 
-        let summary = CpuProfileSummary::new(&folded, &profile);
+        let summary = CpuProfileSummary {
+            folded: &folded,
+            profile: &profile,
+            rayon: None,
+        };
         let mut expected = serde_json::to_value(&folded).expect("folded JSON");
         expected.as_object_mut().unwrap().insert(
             "profile".into(),
@@ -1038,7 +1068,8 @@ mod tests {
         assert_eq!(serde_json::to_value(&summary).unwrap(), expected);
         let out = tempfile::tempdir().expect("artifact directory");
         let layout = ArtifactLayout::new(out.path().to_path_buf());
-        write_profile_summary(&layout, &profile, &folded).expect("write profile summary");
+        write_profile_summary(&layout, &profile, &folded, "", PerfEvent::Default)
+            .expect("write profile summary");
         let actual: serde_json::Value = serde_json::from_slice(
             &std::fs::read(layout.summary_json()).expect("read summary JSON"),
         )

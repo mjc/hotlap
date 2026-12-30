@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 pub enum AsyncInstrumentationKind {
     InstrumentedFutures,
     RayonJobs,
+    RayonScheduler,
     TracingSpans,
     RuntimeMetrics,
     RuntimeHooks,
@@ -28,6 +29,7 @@ impl AsyncInstrumentationKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::RayonScheduler => "rayon_scheduler",
             Self::RayonJobs => "rayon_jobs",
             Self::InstrumentedFutures => "instrumented_futures",
             Self::TracingSpans => "tracing_spans",
@@ -46,6 +48,7 @@ impl AsyncInstrumentationKind {
 pub enum AsyncCoverageKind {
     SelectedFutures,
     SelectedJobs,
+    SchedulerEvents,
     EnabledSpans,
     RuntimeWide,
     OsThreadsOnly,
@@ -56,6 +59,7 @@ impl AsyncCoverageKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::SchedulerEvents => "scheduler_events",
             Self::SelectedJobs => "selected_jobs",
             Self::SelectedFutures => "selected_futures",
             Self::EnabledSpans => "enabled_spans",
@@ -290,8 +294,11 @@ impl AsyncInstrumentationInfo {
             );
         }
         match self.coverage {
+            AsyncCoverageKind::SchedulerEvents => {
+                warnings.push("Experimental scheduler counts cover observed rayon-core events. Worker indices are local to their pool.".to_owned());
+            }
             AsyncCoverageKind::SelectedJobs => {
-                warnings.push("Rayon covers only instrumented jobs. Busy time includes waits inside those jobs. Queue depth counts pending external submissions through the wrapper. Worker parks and steals are unavailable.".to_owned());
+                warnings.push("Rayon covers only instrumented jobs. Busy time includes waits inside those jobs. Queue depth counts pending external submissions through the wrapper. Only the optional scheduler trace observes parks and steals.".to_owned());
                 if self.runtime == "mixed" {
                     warnings.push(
                         "This capture combines Rayon and Tokio. Their activity may overlap."

@@ -1067,6 +1067,12 @@ fn build_dual_wrapped_command(
         backends::runtime_metrics::RUNTIME_METRICS_LOG_ENV,
         metrics_log.display()
     ));
+    if console_bind.is_none() {
+        for (key, filename) in backends::rayon_events::LOGS {
+            let path = stitch_log.with_file_name(format!("profile.raw.{filename}"));
+            wrapped.push(format!("{key}={}", path.display()));
+        }
+    }
     wrapped.extend(command.iter().cloned());
     wrapped
 }
@@ -1091,6 +1097,13 @@ fn finalize_dual_hstl(
         && std::fs::rename(os_metrics_log, &dst_metrics).is_err()
     {
         std::fs::copy(os_metrics_log, &dst_metrics)?;
+    }
+    for (_, filename) in backends::rayon_events::LOGS {
+        let src = os_stitch_log.with_file_name(format!("profile.raw.{filename}"));
+        let dst = task_result.layout.raw_profile(filename);
+        if src != dst && src.is_file() && std::fs::rename(&src, &dst).is_err() {
+            std::fs::copy(src, dst)?;
+        }
     }
     task_result.manifest.started_at_unix_ms = started_at_unix_ms;
     task_result.manifest.command.clone_from(&request.command);

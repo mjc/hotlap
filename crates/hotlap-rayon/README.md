@@ -43,16 +43,49 @@ hotlap async --async-backend hstl --out hotlap-runs/rayon -- ./my-app
 hotlap plumbing summarize hotlap-runs/rayon
 ```
 
-Hot Lap sets `HOTLAP_STITCH_LOG` and `HOTLAP_RUNTIME_METRICS_LOG`. Without
-either output, the wrappers run your code without recording it. To reduce
+Hot Lap sets `HOTLAP_STITCH_LOG`, `HOTLAP_RUNTIME_METRICS_LOG` and
+`HOTLAP_RAYON_LOG`. With all three unset, the wrappers run your code without recording it. To reduce
 disk usage, set `HOTLAP_STITCH_MODE=summary`. Summary mode keeps duration
 distributions and worker totals but discards the individual intervals needed
 for OS stack stitching.
 
+## Measure workers, joins and partitions
+
+Create the pool through the recorder to capture worker startup and exit.
+Run the iterator inside the registered pool. Put `profile` after the last
+adapter whose output you want to count.
+
+```rust
+let jobs = recorder.build_pool("images", 4)?;
+let total = jobs.install("render", || {
+    jobs.profile("squares", (0..1024_u64).into_par_iter().map(|x| x * x))
+        .sum::<u64>()
+});
+let (left, right) = jobs.join("halves", || total / 2, || total / 2);
+jobs.finish()?;
+```
+
+`join` enters the pool before checking which branches migrated. Calling it
+from the main thread does not count as a steal. Local queue observations tell
+you whether the worker saw pending work at that instant. They give no queue
+length or history.
+
+`summary.json` groups observations by pool under `rayon.pools`. Look for
+large partitions on a single worker and compare time in reductions with time
+in partitions. Durations can overlap across workers. The raw observations
+are in `profile.raw.rayon.jsonl`. Summary mode still writes these events.
+
+Worker CPU time comes from the OS thread clock. Linux can also report runnable
+delay and timeslices from `schedstat`. With a borrowed pool, counters cover
+only the window between the first and last observed job boundaries. Add
+`--with-os-threads` to capture waits. Hot Lap attaches per-thread blocked
+time when the OS totals reconcile and a thread ID matches one pool. That
+value covers the OS capture and can include waits outside labeled jobs.
+
 ## Profile an existing pool
 
 Register a named pool once and reuse the registration. The
-[example](examples/profile.rs) combines a parallel iterator with a join.
+[example](examples/profile.rs) shows the equivalent owned pool.
 
 ```rust
 let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
@@ -78,7 +111,8 @@ jobs.finish()?;
   in an `Arc`. Iterator items have no separate submission or termination.
 - If your app uses Tokio too, open each output once. Use `with_stitch` and
   `with_metrics` to share the same `Arc` writers across runtimes. Opening an
-  output twice truncates it. The optional `tracing` feature exposes the
+  output twice truncates it. Use `EventLog::from_env()` and `with_events` to
+  add the Rayon event stream to a shared recorder. The optional `tracing` feature exposes the
   tracing layer for the same writer.
 
 ## Read the measurements

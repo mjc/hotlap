@@ -1,4 +1,5 @@
 pub mod heap;
+pub mod rayon;
 mod streaming;
 pub mod syscalls;
 pub mod threads;

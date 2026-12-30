@@ -61,7 +61,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(feature = "rayon-jobs")]
 mod jobs;
 #[cfg(feature = "rayon-jobs")]
-pub use jobs::JobLabel;
+pub use jobs::{JobLabel, worker_tid};
 
 pub const STITCH_LOG_ENV: &str = "HOTLAP_STITCH_LOG";
 pub const STITCH_MODE_ENV: &str = "HOTLAP_STITCH_MODE";

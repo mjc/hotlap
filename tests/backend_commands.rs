@@ -181,6 +181,7 @@ fn builds_bpftrace_offcpu_command() {
     assert!(program.contains("pid == cpid"));
     assert!(program.contains("@stack[args->prev_pid] = kstack"));
     assert!(program.contains("@offcpu[@stack[args->next_pid]]"));
+    assert!(program.contains("@thread_offcpu[args->next_pid] = sum"));
     assert!(!program.contains("@offcpu[kstack]"));
 }
 

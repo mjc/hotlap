@@ -1,0 +1,7 @@
+[package]
+name = "rayon-scheduler-smoke"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rayon-core = "=1.13.0"

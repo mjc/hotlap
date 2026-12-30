@@ -255,6 +255,7 @@ fn hstl_dual_capture_preserves_metadata_distinct_completion_and_stitch_log() {
         &script,
         r#"#!/bin/sh
 set -eu
+printf '%s\n' '{"kind":"pool","pool_id":"rayon:1","name":"images","tid":1,"unix_ns":0,"workers":2}' '{"kind":"worker_start","pool_id":"rayon:1","tid":8,"worker":0,"unix_ns":1,"os":{"cpu_ns":1}}' '{"kind":"worker_exit","pool_id":"rayon:1","tid":8,"worker":0,"unix_ns":2001,"os":{"cpu_ns":301}}' > "$HOTLAP_RAYON_LOG"
 printf '{"tid":1,"start_ns":0,"end_ns":1000,"task_id":7,"label":"worker"}\n' > "$HOTLAP_STITCH_LOG"
 printf '{"schema_version":1,"unix_ns":1700000000000000000,"num_workers":1,"num_alive_tasks":2,"global_queue_depth":0,"workers":[{"worker":0,"total_busy_ns":1000,"park_count":1,"park_unpark_count":1}]}\n' > "$HOTLAP_RUNTIME_METRICS_LOG"
 exit 7
@@ -318,6 +319,10 @@ exit 7
     let summary_json: Value =
         serde_json::from_str(&std::fs::read_to_string(out.join("summary.json")).expect("summary"))
             .expect("valid summary.json");
+    let worker = &summary_json["rayon"]["pools"]["rayon:1"]["workers"]["8"];
+    assert_eq!(worker["cpu_ns"], 300);
+    assert_eq!(worker["os_capture"]["blocked_ns"], 1300);
+    assert_eq!(summary_json["instrumentation"]["runtime"], "mixed");
     assert_eq!(summary_json["stitch"]["overall"]["count"], 1);
     assert_eq!(summary_json["runtime_metrics"]["snapshot_count"], 1);
 }
@@ -375,7 +380,10 @@ impl CommandRunner for DualBpftraceRunner {
             .find(|pair| pair[0] == "-o")
             .map(|pair| &pair[1])
         {
-            std::fs::write(output_path, "")?;
+            std::fs::write(
+                output_path,
+                "@offcpu[\n    55 kernel_wait+12 ([kernel.kallsyms])\n]: 1500\n@thread_offcpu[8]: 1300\n@thread_offcpu[9]: 200\n",
+            )?;
         }
         if let Some(cmd_arg) = command
             .args
@@ -432,4 +440,48 @@ echo '{"schema_version":1,"runtime_id":"rayon:1","runtime_name":"images","unix_n
     let text = std::fs::read_to_string(out.join("summary.txt")).unwrap();
     assert!(text.contains("instrumented jobs"));
     assert!(!text.contains("poll intervals"));
+}
+
+#[test]
+fn rayon_scheduler_capture_preserves_raw_events_and_reports_partial_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("run");
+    let script = dir.path().join("scheduler.sh");
+    write_executable(
+        &script,
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' '{"kind":"enqueue","job_id":2}' '{"kind":"steal","job_id":2,"worker":1}' > "$HOTLAP_RAYON_SCHEDULER_LOG"
+printf '{"kind":' >> "$HOTLAP_RAYON_SCHEDULER_LOG"
+"#,
+    );
+    let output = hotlap::run_cli([
+        "hotlap",
+        "async",
+        "--async-backend",
+        "hstl",
+        "--out",
+        out.to_str().unwrap(),
+        "--",
+        script.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(output.exit_code, 0, "{}", output.stderr);
+    let summary: Value =
+        serde_json::from_slice(&std::fs::read(out.join("summary.json")).unwrap()).unwrap();
+    assert_eq!(summary["instrumentation"]["runtime"], "rayon");
+    assert_eq!(summary["instrumentation"]["coverage"], "scheduler_events");
+    assert_eq!(summary["rayon"]["scheduler_events"]["steal"], 1);
+    assert_eq!(summary["rayon"]["truncated_tail"], true);
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(out.join("run.json")).unwrap()).unwrap();
+    assert_eq!(manifest["measurement"]["method"], "rayon_events");
+    assert!(
+        manifest["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|s| s.ends_with("rayon-scheduler.jsonl"))
+    );
 }

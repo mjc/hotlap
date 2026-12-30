@@ -5,8 +5,6 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-static NEXT_POOL: AtomicUsize = AtomicUsize::new(1);
-
 pub(crate) struct Counters {
     id: String,
     name: Option<String>,
@@ -31,9 +29,9 @@ impl Worker {
 }
 
 impl Counters {
-    pub(crate) fn new(name: &str, workers: usize) -> Self {
+    pub(crate) fn new(id: &str, name: &str, workers: usize) -> Self {
         Self {
-            id: format!("rayon:{}", NEXT_POOL.fetch_add(1, Relaxed)),
+            id: id.to_owned(),
             name: (!name.is_empty()).then(|| name.to_owned()),
             alive: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),

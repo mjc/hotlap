@@ -106,3 +106,9 @@ impl JobLabel {
         work()
     }
 }
+
+/// Returns the current worker's OS thread ID using the HSTL clock domain's thread mapping.
+#[must_use]
+pub fn worker_tid() -> u64 {
+    super::current_os_tid()
+}

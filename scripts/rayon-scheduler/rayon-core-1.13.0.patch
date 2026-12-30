@@ -1,0 +1,205 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -74,0 +75 @@
++mod instrumentation;
+--- a/src/job.rs
++++ b/src/job.rs
+@@ -35,0 +36,2 @@
++    job_id: u64,
++    parent_id: Option<u64>,
+@@ -48,0 +51 @@
++        let (job_id, parent_id) = crate::instrumentation::new_job();
+@@ -51,0 +55,2 @@
++            job_id,
++            parent_id,
+@@ -64 +69,7 @@
+-        (self.execute_fn)(self.pointer)
++        let guard = crate::instrumentation::JobGuard::start(self.job_id, self.parent_id);
++        (self.execute_fn)(self.pointer);
++        drop(guard);
++    }
++
++    pub(super) fn trace_ids(&self) -> (u64, Option<u64>) {
++        (self.job_id, self.parent_id)
+--- a/src/registry.rs
++++ b/src/registry.rs
+@@ -440,0 +441,2 @@
++        let (job_id, parent_id) = injected_job.trace_ids();
++        crate::instrumentation::enqueue(job_id, parent_id);
+@@ -453 +455,4 @@
+-                Steal::Success(job) => return Some(job),
++                Steal::Success(job) => {
++                    crate::instrumentation::dequeue(job.trace_ids().0);
++                    return Some(job);
++                }
+@@ -482,0 +488,2 @@
++                let (job_id, parent_id) = job_ref.trace_ids();
++                crate::instrumentation::enqueue(job_id, parent_id);
+@@ -729,0 +737,2 @@
++        let (job_id, parent_id) = job.trace_ids();
++        crate::instrumentation::enqueue(job_id, parent_id);
+@@ -750,4 +759,3 @@
+-        let popped_job = self.worker.pop();
+-
+-        if popped_job.is_some() {
+-            return popped_job;
++        if let Some(job) = self.worker.pop() {
++            crate::instrumentation::dequeue(job.trace_ids().0);
++            return Some(job);
+@@ -758 +766,4 @@
+-                Steal::Success(job) => return Some(job),
++                Steal::Success(job) => {
++                    crate::instrumentation::dequeue(job.trace_ids().0);
++                    return Some(job);
++                }
+@@ -893 +904,4 @@
+-                        Steal::Success(job) => Some(job),
++                        Steal::Success(job) => {
++                            crate::instrumentation::steal(job.trace_ids().0);
++                            Some(job)
++                        }
+@@ -914,0 +929 @@
++    crate::instrumentation::set_worker(index);
+--- a/src/join/mod.rs
++++ b/src/join/mod.rs
+@@ -164,0 +165,2 @@
++                let (id, parent) = job.trace_ids();
++                let _guard = crate::instrumentation::JobGuard::start(id, parent);
+--- a/src/sleep/mod.rs
++++ b/src/sleep/mod.rs
+@@ -185,0 +186 @@
++            crate::instrumentation::park(worker_index);
+@@ -293,0 +295 @@
++            crate::instrumentation::wake(index);
+--- /dev/null
++++ b/src/instrumentation.rs
+@@ -0,0 +1,129 @@
++//! Opt-in scheduler event logging for the Hot Lap prototype.
++//!
++//! This module is intentionally private and has no dependencies. With the
++//! environment variable unset, each hook exits after a cached `OnceLock` check.
++
++use std::cell::Cell;
++use std::fs::{File, OpenOptions};
++use std::io::{BufWriter, Write};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Mutex, OnceLock};
++use std::time::{SystemTime, UNIX_EPOCH};
++
++static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
++static OUTPUT: OnceLock<Option<Mutex<BufWriter<File>>>> = OnceLock::new();
++
++thread_local! {
++    static WORKER: Cell<Option<usize>> = const { Cell::new(None) };
++    static CURRENT_JOB: Cell<Option<u64>> = const { Cell::new(None) };
++}
++
++fn output() -> Option<&'static Mutex<BufWriter<File>>> {
++    OUTPUT
++        .get_or_init(|| {
++            let path = std::env::var_os("HOTLAP_RAYON_SCHEDULER_LOG")?;
++            OpenOptions::new()
++                .create(true)
++                .append(true)
++                .open(path)
++                .ok()
++                .map(|file| Mutex::new(BufWriter::new(file)))
++        })
++        .as_ref()
++}
++
++pub(crate) fn new_job() -> (u64, Option<u64>) {
++    if output().is_none() {
++        return (0, None);
++    }
++    let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
++    let parent = CURRENT_JOB.with(Cell::get);
++    (id, parent)
++}
++
++pub(crate) fn enqueue(job_id: u64, parent_id: Option<u64>) {
++    event("enqueue", worker(), Some(job_id), parent_id);
++}
++
++pub(crate) fn dequeue(job_id: u64) {
++    event("dequeue", worker(), Some(job_id), None);
++}
++
++pub(crate) fn steal(job_id: u64) {
++    event("steal", worker(), Some(job_id), None);
++}
++
++pub(crate) fn park(worker: usize) {
++    event("park", Some(worker), None, None);
++}
++
++pub(crate) fn wake(worker: usize) {
++    event("wake", Some(worker), None, None);
++}
++
++pub(crate) struct JobGuard {
++    previous: Option<u64>,
++    job_id: u64,
++    active: bool,
++}
++
++impl JobGuard {
++    pub(crate) fn start(job_id: u64, parent_id: Option<u64>) -> Self {
++        if output().is_none() {
++            return Self {
++                previous: None,
++                job_id,
++                active: false,
++            };
++        }
++        let previous = CURRENT_JOB.with(|current| current.replace(Some(job_id)));
++        event("start", worker(), Some(job_id), parent_id);
++        Self {
++            previous,
++            job_id,
++            active: true,
++        }
++    }
++}
++
++impl Drop for JobGuard {
++    fn drop(&mut self) {
++        if !self.active {
++            return;
++        }
++        event("end", worker(), Some(self.job_id), None);
++        CURRENT_JOB.with(|current| current.set(self.previous));
++    }
++}
++
++pub(crate) fn set_worker(index: usize) {
++    WORKER.with(|worker| worker.set(Some(index)));
++}
++
++fn worker() -> Option<usize> {
++    WORKER.with(Cell::get)
++}
++
++fn event(kind: &str, worker: Option<usize>, job_id: Option<u64>, parent_id: Option<u64>) {
++    let Some(output) = output() else { return };
++    let unix_ns = SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_nanos();
++    let mut line = format!("{{\"kind\":\"{kind}\",\"worker\":");
++    match worker {
++        Some(worker) => line.push_str(&worker.to_string()),
++        None => line.push_str("null"),
++    }
++    if let Some(job_id) = job_id {
++        line.push_str(&format!(",\"job_id\":{job_id}"));
++    }
++    if let Some(parent_id) = parent_id {
++        line.push_str(&format!(",\"parent_id\":{parent_id}"));
++    }
++    line.push_str(&format!(",\"unix_ns\":{unix_ns}}}\n"));
++    if let Ok(mut output) = output.lock() {
++        let _ = output.write_all(line.as_bytes());
++        let _ = output.flush();
++    }
++}

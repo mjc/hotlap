@@ -21,6 +21,7 @@ exclude = [
     "flake.*",
     "nix/**",
     "scripts/check-*",
+    "scripts/rayon-scheduler/**",
     "scripts/generate-perf-parity",
     "scripts/hotlap-bench",
     "scripts/install-hooks",

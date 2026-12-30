@@ -18,7 +18,13 @@ for mode in full summary; do
         .instrumentation.capabilities.job_intervals and
         (.instrumentation.capabilities.poll_intervals | not) and
         .stitch.has_rayon_jobs and
-        ([.stitch.by_task[].label] | sort == ["left", "render", "right", "tile"]) and
+        ([.stitch.by_task[].label] | contains(["left", "render", "right", "tile"])) and
+        (.rayon.pools["rayon:1"] |
+            .operations.squares.items == 1024 and
+            .operations.squares.partitions > 0 and
+            .operations.squares.reductions > 0 and
+            .operations.halves.join_branches == 2 and
+            (.workers | length == 2 and all(.started and .exited and .cpu_ns != null))) and
         ([.stitch.by_task[] | select(.label == "tile").stats.count] == [1024]) and
         .runtime_metrics.snapshot_count >= 2 and
         .runtime_metrics.runtimes[0].runtime_name == "images" and

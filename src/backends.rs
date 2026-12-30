@@ -8,6 +8,8 @@ pub mod linux_perf;
 pub(crate) mod macos_heap;
 pub mod macos_xctrace;
 pub mod offcpu;
+pub(crate) mod rayon_events;
+mod rayon_offcpu;
 pub mod runtime_metrics;
 pub mod strace;
 pub mod task_stitch;

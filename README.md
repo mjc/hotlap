@@ -275,6 +275,12 @@ does not provide folded stacks. On macOS, Hot Lap records System Trace with
 
 #### Profile Rayon jobs on stable Rust
 
+Start with a normal CPU capture. When Hot Lap recognizes Rayon symbols, the
+report breaks down sampled work into scheduler, iterator and application code.
+It also shows worker balance when the capture identifies workers. Linux perf
+may group unrelated work under the same thread name. Check the reported basis
+before interpreting a skew.
+
 Use [`hotlap-rayon`](https://github.com/mjc/hotlap/tree/main/crates/hotlap-rayon)
 to label parallel iterator callbacks, joins and jobs submitted to a thread pool.
 For the global pool, register it before the first parallel operation.
@@ -295,7 +301,10 @@ hotlap plumbing summarize hotlap-runs/rayon
 
 The report shows duration percentiles by label, OS thread balance and sampled
 pool utilization. Coverage is `selected_jobs`. Queue depth counts external
-submissions through the wrapper. Stable Rayon exposes no worker park counts.
+submissions through the wrapper. Use `build_pool` for worker CPU time, `join`
+for branch migration and `profile` for partition sizes and reduction timing.
+The [experimental scheduler patch](https://github.com/mjc/hotlap/tree/main/scripts/rayon-scheduler) can
+record individual steals, parks and wakes in a separate build.
 
 #### Optional `hotlap-tokio` upgrades: `tracing` and `runtime-hooks`
 

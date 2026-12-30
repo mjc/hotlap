@@ -253,6 +253,10 @@ pub struct ProfileAnalysis {
     pub categories: Vec<FlamegraphCategory>,
     pub syscalls: Vec<FlamegraphEntry>,
     pub any_syscall_samples: u64,
+    /// Automatically detected native Rayon sampled work and worker imbalance.
+    /// Omitted for non-Rayon profiles, legacy SVGs, and non-CPU lanes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rayon: Option<crate::summary::rayon::RayonProfileSummary>,
 }
 
 impl ProfileAnalysis {
@@ -303,6 +307,7 @@ impl ProfileAnalysis {
             categories: profile.categories,
             syscalls: profile.syscalls,
             any_syscall_samples: profile.any_syscall_samples,
+            rayon: None,
         }
     }
 
@@ -542,6 +547,9 @@ fn analyze_folded_stacks_inner(
         );
     }
 
+    let rayon = should_analyze_rayon(&source)
+        .then(|| crate::summary::rayon::summarize_folded_rayon(folded))
+        .flatten();
     let mut analysis = ProfileAnalysis {
         schema_version: PROFILE_REPORT_SCHEMA_VERSION,
         source,
@@ -559,6 +567,7 @@ fn analyze_folded_stacks_inner(
         categories: Vec::new(),
         syscalls,
         any_syscall_samples: acc.any_syscall_samples,
+        rayon,
     };
     analysis.recategorize(&[], 0, 0.0);
     Ok(analysis)
@@ -1401,7 +1410,19 @@ pub fn analyze_input(input: &Path, lane: Option<&str>) -> io::Result<ProfileAnal
         } => {
             let folded = std::fs::read_to_string(&path)?;
             let normalization = FrameNormalization::from_source(&source);
-            analyze_folded_stacks_inner(&folded, source, capabilities, normalization, warnings)
+            let mut analysis = analyze_folded_stacks_inner(
+                &folded,
+                source,
+                capabilities,
+                normalization,
+                warnings,
+            )?;
+            if let Some(rayon) = &mut analysis.rayon
+                && let Some(balance) = load_summary_rayon_worker_balance(input, &analysis.source)
+            {
+                crate::summary::rayon::merge_worker_balance(rayon, balance);
+            }
+            Ok(analysis)
         }
         ResolvedAnalysisInput::LegacySvg { path, lane } => {
             let svg = std::fs::read_to_string(&path)?;
@@ -1527,6 +1548,13 @@ pub fn render_analysis_report(
             "Any syscall: {} {unit_label}",
             analysis.any_syscall_samples
         );
+    }
+    if let Some(rayon) = &analysis.rayon {
+        output.push('\n');
+        output.push_str(&crate::summary::rayon::render_rayon_summary_text(
+            rayon,
+            &unit_label,
+        ));
     }
     Ok(output)
 }
@@ -2791,6 +2819,53 @@ fn extract_summary_unit(summary: &serde_json::Value) -> Option<&str> {
                 .and_then(serde_json::Value::as_str)
                 .filter(|value| !value.trim().is_empty())
         })
+}
+
+fn should_analyze_rayon(source: &AnalysisSource) -> bool {
+    if source.kind != AnalysisSourceKind::FoldedStacks || source.quantity == "off_cpu_wait" {
+        return false;
+    }
+    if !matches!(source.lane.as_deref(), None | Some("os_threads")) {
+        return false;
+    }
+    !matches!(
+        source.scope.as_deref(),
+        Some(
+            "beam"
+                | "tasks_busy"
+                | "tasks_scheduled"
+                | "stitched_os_threads"
+                | "workload_process_and_threads"
+        )
+    )
+}
+
+fn load_summary_rayon_worker_balance(
+    input: &Path,
+    source: &AnalysisSource,
+) -> Option<crate::summary::rayon::RayonWorkerBalance> {
+    if !input.is_dir() {
+        return None;
+    }
+    let os_summary = input.join("os_threads").join(artifacts::SUMMARY_JSON);
+    let summary_path = if source.lane.as_deref() == Some("os_threads") && os_summary.is_file() {
+        os_summary
+    } else {
+        input.join(artifacts::SUMMARY_JSON)
+    };
+    let summary = read_optional_json(&summary_path).ok()??;
+    let rayon = summary.get("rayon")?;
+    if rayon
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        != Some(u64::from(
+            crate::summary::rayon::RAYON_SUMMARY_SCHEMA_VERSION,
+        ))
+    {
+        return None;
+    }
+    let balance = rayon.get("worker_balance")?;
+    serde_json::from_value(balance.clone()).ok()
 }
 
 fn read_optional_json(path: &Path) -> io::Result<Option<serde_json::Value>> {

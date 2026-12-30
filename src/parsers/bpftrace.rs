@@ -1,4 +1,29 @@
+use std::collections::BTreeMap;
+
 use crate::folded::render_folded_stack;
+
+/// Parses a bpftrace scalar map keyed by TID into decimal-string JSON keys.
+/// Older captures do not contain this map and therefore produce an empty map.
+#[must_use]
+pub fn parse_thread_offcpu_ns(input: &str) -> BTreeMap<String, u64> {
+    let mut totals = BTreeMap::new();
+    for line in input.lines() {
+        let Some(entry) = line.strip_prefix("@thread_offcpu[") else {
+            continue;
+        };
+        let Some((tid, value)) = entry.split_once("]: ") else {
+            continue;
+        };
+        if tid.is_empty() || !tid.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(value) = value.trim().parse::<u64>() else {
+            continue;
+        };
+        totals.insert(tid.to_owned(), value);
+    }
+    totals
+}
 
 pub fn collapse_offcpu(input: &str) -> Vec<String> {
     let mut collapsed = Vec::new();

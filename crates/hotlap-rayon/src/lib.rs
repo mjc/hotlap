@@ -18,6 +18,13 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod events;
+mod iterator;
+pub use iterator::ProfiledIterator;
+mod pool;
+pub use pool::{OwnedProfiledPool, PoolBuilder};
+mod worker_time;
+pub use events::{EventLog, RAYON_LOG_ENV};
 use hotlap_tokio::JobLabel;
 use rayon::ThreadPool;
 use std::{
@@ -46,6 +53,7 @@ use std::time::Duration;
 /// Shared recording outputs. Create one per process and reuse it for all pools.
 #[derive(Default)]
 pub struct RayonRecorder {
+    events: Option<Arc<EventLog>>,
     stitch: Option<Arc<TaskStitchRecorder>>,
     #[cfg(feature = "runtime-metrics")]
     metrics: Option<Arc<RuntimeMetricsRecorder>>,
@@ -60,12 +68,20 @@ impl RayonRecorder {
     /// Returns an error if a configured output cannot be opened.
     pub fn from_env() -> io::Result<Self> {
         Ok(Self {
+            events: EventLog::from_env()?.map(Arc::new),
             stitch: TaskStitchRecorder::from_env()?.map(Arc::new),
             #[cfg(feature = "runtime-metrics")]
             metrics: RuntimeMetricsRecorder::from_env()?.map(Arc::new),
             #[cfg(feature = "runtime-metrics")]
             interval: None,
         })
+    }
+
+    /// Writes job, partition and worker observations to a shared event log.
+    #[must_use]
+    pub fn with_events(mut self, events: Arc<EventLog>) -> Self {
+        self.events = Some(events);
+        self
     }
 
     /// Reuses a stitch writer, including its summary and lifecycle configuration.
@@ -130,15 +146,17 @@ impl RayonRecorder {
         if self.metrics.is_some() {
             return true;
         }
-        self.stitch.is_some()
+        self.stitch.is_some() || self.events.is_some()
     }
 
     fn register(&self, name: &str, workers: usize) -> Arc<Session> {
+        static NEXT_POOL: AtomicU64 = AtomicU64::new(1);
+        let pool_id = format!("rayon:{}", NEXT_POOL.fetch_add(1, Relaxed));
         #[cfg(feature = "runtime-metrics")]
         let counters = self
             .metrics
             .as_ref()
-            .map(|_| Arc::new(metrics::Counters::new(name, workers)));
+            .map(|_| Arc::new(metrics::Counters::new(&pool_id, name, workers)));
         #[cfg(feature = "runtime-metrics")]
         let sampler = self
             .metrics
@@ -151,20 +169,31 @@ impl RayonRecorder {
                     move || source.snapshot(),
                 )
             });
-        #[cfg(not(feature = "runtime-metrics"))]
-        let _ = (name, workers);
-        Arc::new(Session {
+        let session = Arc::new(Session {
+            pool_id,
+            events: self.events.clone(),
             enabled: self.enabled(),
             stitch: self.stitch.clone(),
             #[cfg(feature = "runtime-metrics")]
             counters,
             #[cfg(feature = "runtime-metrics")]
             sampler,
-        })
+        });
+        if session.events.is_some() {
+            session.event(serde_json::json!({
+                "kind": "pool",
+                "name": name,
+                "workers": workers,
+                "available_parallelism": std::thread::available_parallelism().ok(),
+            }));
+        }
+        session
     }
 }
 
 struct Session {
+    pool_id: String,
+    events: Option<Arc<EventLog>>,
     enabled: bool,
     stitch: Option<Arc<TaskStitchRecorder>>,
     #[cfg(feature = "runtime-metrics")]
@@ -180,31 +209,31 @@ pub struct ProfiledPool<P> {
     session: Arc<Session>,
 }
 
-impl ProfiledPool<&ThreadPool> {
+impl<P: std::borrow::Borrow<ThreadPool>> ProfiledPool<P> {
     fn submit(&self, name: &str) -> Job {
         Job::new(
             &self.session,
             self.label(name),
-            self.pool.current_thread_index().is_none(),
+            self.pool.borrow().current_thread_index().is_none(),
         )
     }
 
     /// Runs a labeled closure synchronously on this pool.
     pub fn install<R: Send>(&self, label: &str, work: impl FnOnce() -> R + Send) -> R {
         let job = self.submit(label);
-        self.pool.install(move || job.run(work))
+        self.pool.borrow().install(move || job.run(work))
     }
 
     /// Queues a detached job. Rayon retains its usual panic and scheduling policies.
     pub fn spawn(&self, label: &str, work: impl FnOnce() + Send + 'static) {
         let job = self.submit(label);
-        self.pool.spawn(move || job.run(work));
+        self.pool.borrow().spawn(move || job.run(work));
     }
 
     /// Queues a detached job using Rayon's FIFO scheduling preference.
     pub fn spawn_fifo(&self, label: &str, work: impl FnOnce() + Send + 'static) {
         let job = self.submit(label);
-        self.pool.spawn_fifo(move || job.run(work));
+        self.pool.borrow().spawn_fifo(move || job.run(work));
     }
 }
 
@@ -263,7 +292,13 @@ impl<P> ProfiledPool<P> {
     /// Reports outstanding jobs or the first sampling or write failure.
     /// Detached jobs retain the recording until they finish.
     pub fn finish(self) -> io::Result<()> {
-        let session = Arc::try_unwrap(self.session).map_err(|_| {
+        Session::finish(self.session)
+    }
+}
+
+impl Session {
+    fn finish(self: Arc<Self>) -> io::Result<()> {
+        let session = Arc::try_unwrap(self).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "Rayon jobs are still outstanding",
@@ -273,7 +308,9 @@ impl<P> ProfiledPool<P> {
         let result = session.sampler.map_or(Ok(()), RuntimeMetricsGuard::finish);
         #[cfg(not(feature = "runtime-metrics"))]
         let result = Ok(());
-        result.and(session.stitch.as_ref().map_or(Ok(()), |s| s.flush()))
+        result
+            .and(session.stitch.as_ref().map_or(Ok(()), |s| s.flush()))
+            .and(session.events.as_ref().map_or(Ok(()), |s| s.flush()))
     }
 }
 
@@ -323,6 +360,7 @@ impl Job {
     fn run<R>(self, work: impl FnOnce() -> R) -> R {
         #[cfg(feature = "runtime-metrics")]
         self.dequeue();
+        let _sample = self.session.observe_job();
         self.session.execute(self.label.as_ref(), self.id, work)
     }
 }
