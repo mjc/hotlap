@@ -44,7 +44,7 @@ pub struct RayonHardwareSummary {
     pub workers_observed_on_multiple_cpus: usize,
     pub observed_cpu_change_lower_bound: u64,
     #[serde(skip)]
-    pub(crate) ordered_cpu_transitions: Vec<(u32, u64, u32, u32)>,
+    pub(crate) ordered_cpu_transitions: Vec<(u32, u64, u32, u32, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub numa_locality: Option<NumaLocalitySummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -141,7 +141,7 @@ pub(crate) struct RayonCpuPlacementAccumulator {
     cpu_counts: BTreeMap<u32, u64>,
     workers: BTreeMap<(u32, u64), WorkerPlacement>,
     samples_without_time: u64,
-    transitions: BTreeMap<(u32, u64), Vec<(u32, u32)>>,
+    transitions: BTreeMap<(u32, u64), BTreeMap<(u32, u32), u64>>,
 }
 
 impl RayonCpuPlacementAccumulator {
@@ -164,15 +164,22 @@ impl RayonCpuPlacementAccumulator {
         if let Some(time) = time {
             if let Some(previous_time) = worker.previous_time {
                 if time > previous_time {
-                    if worker.previous_cpu != Some(cpu) {
+                    if let Some(prev_cpu) = worker.previous_cpu
+                        && prev_cpu != cpu
+                        && worker.changes.is_some()
+                    {
                         worker.changes = worker.changes.map(|count| count.saturating_add(1));
-                        self.transitions
+                        let entry = self
+                            .transitions
                             .entry((pid, tid))
                             .or_default()
-                            .push((worker.previous_cpu.unwrap_or(cpu), cpu));
+                            .entry((prev_cpu, cpu))
+                            .or_default();
+                        *entry = entry.saturating_add(1);
                     }
                 } else {
                     worker.changes = None;
+                    self.transitions.remove(&(pid, tid));
                 }
             }
             worker.previous_time = Some(time);
@@ -182,6 +189,7 @@ impl RayonCpuPlacementAccumulator {
             worker.changes = None;
             worker.previous_time = None;
             worker.previous_cpu = None;
+            self.transitions.remove(&(pid, tid));
         }
     }
 
@@ -211,8 +219,10 @@ impl RayonCpuPlacementAccumulator {
         let transitions = self
             .transitions
             .into_iter()
-            .flat_map(|((pid, tid), rows)| {
-                rows.into_iter().map(move |(from, to)| (pid, tid, from, to))
+            .flat_map(|((pid, tid), pairs)| {
+                pairs
+                    .into_iter()
+                    .map(move |((from, to), count)| (pid, tid, from, to, count))
             })
             .collect();
         let mut summary = build_summary(
@@ -281,6 +291,16 @@ impl RayonHardwareSummary {
         let metric = counter.metric;
         self.counters.push(counter);
         self.unavailable.retain(|entry| entry.metric != metric);
+    }
+
+    /// Record or replace the unavailability reason for a single metric so
+    /// generic defaults are never duplicated alongside platform-specific causes.
+    pub fn set_unavailable(&mut self, metric: HardwareMetric, reason: impl Into<String>) {
+        self.unavailable.retain(|entry| entry.metric != metric);
+        self.unavailable.push(UnavailableHardwareMetric {
+            metric,
+            reason: reason.into(),
+        });
     }
 }
 
@@ -369,26 +389,25 @@ pub fn map_numa_locality(
         }
     }
     let attribution_limit = "CPU execution-node residency does not establish memory-access node locality; memory-access counters are required".to_owned();
-    let ordered_node_changes = summary
-        .ordered_cpu_transitions
-        .iter()
-        .filter(|(_, _, from, to)| {
-            cpu_node
-                .get(from)
-                .zip(cpu_node.get(to))
-                .is_some_and(|(a, b)| a != b)
-        })
-        .count();
-    let ordered_node_changes = u64::try_from(ordered_node_changes).unwrap_or(u64::MAX);
-    let node_change_lower_bound = if summary
+    let ordered_workers: BTreeSet<(u32, u64)> = summary
         .workers
         .iter()
-        .all(|worker| worker.observed_cpu_change_lower_bound.is_some())
-    {
-        ordered_node_changes
-    } else {
-        0
-    };
+        .filter(|worker| worker.observed_cpu_change_lower_bound.is_some())
+        .map(|worker| (worker.pid, worker.tid))
+        .collect();
+    let node_change_lower_bound = summary
+        .ordered_cpu_transitions
+        .iter()
+        .filter(|(pid, tid, from, to, _)| {
+            ordered_workers.contains(&(*pid, *tid))
+                && cpu_node
+                    .get(from)
+                    .zip(cpu_node.get(to))
+                    .is_some_and(|(a, b)| a != b)
+        })
+        .fold(0_u64, |total, &(_, _, _, _, count)| {
+            total.saturating_add(count)
+        });
     NumaLocalitySummary {
         topology_source: source.into(),
         available_nodes: topology.len(),

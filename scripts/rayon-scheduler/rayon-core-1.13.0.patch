@@ -1,6 +1,6 @@
 --- a/src/hotlap_sink.rs
 +++ b/src/hotlap_sink.rs
-@@ -0,0 +1,656 @@
+@@ -0,0 +1,697 @@
 +//! Opt-in bounded, buffered JSONL writer sink for `HOTLAP_RAYON_SCHEDULER_LOG`.
 +//!
 +//! Kept separate from `crate::observer` so the core observer API stays free of
@@ -518,6 +518,13 @@
 +    push_opt_u64(out, b",\"job_id\":", event.job_id);
 +    push_opt_u64(out, b",\"parent_id\":", event.parent_id);
 +    push_opt_u64(out, b",\"child_id\":", event.child_id);
++    push_opt_u64(out, b",\"child_pool_id\":", event.child_pool_id);
++    push_opt_u64(out, b",\"scope_id\":", event.scope_id);
++    if let Some(status) = event.status {
++        out.extend_from_slice(b",\"status\":\"");
++        out.extend_from_slice(status.as_bytes());
++        out.extend_from_slice(b"\"");
++    }
 +    if event.kind == EventKind::Loss {
 +        out.extend_from_slice(b",\"dropped\":");
 +        push_u64(out, event.dropped);
@@ -634,6 +641,40 @@
 +    }
 +
 +    #[test]
++    fn cross_pool_scope_and_status_format_fields() {
++        let mut out = Vec::new();
++        format_event(
++            &mut out,
++            &Event::new(EventKind::JoinWait, Some(1), Some(0), Some(10), None, Some(20))
++                .with_child_pool_id(Some(2)),
++        );
++        format_event(
++            &mut out,
++            &Event::new(EventKind::ScopeSpawn, Some(2), Some(1), Some(20), None, Some(21))
++                .with_child_pool_id(Some(2))
++                .with_scope_id(Some(9)),
++        );
++        format_event(
++            &mut out,
++            &Event::new(EventKind::ScopeResume, Some(1), Some(0), Some(10), None, None)
++                .with_child_pool_id(Some(2))
++                .with_scope_id(Some(9))
++                .with_status(Some("panicked")),
++        );
++        let text = String::from_utf8(out).unwrap();
++        let lines: Vec<&str> = text.lines().collect();
++        assert!(lines[0].contains("\"child_pool_id\":2"), "{}", lines[0]);
++        assert!(!lines[0].contains("\"status\""), "{}", lines[0]);
++        assert!(lines[1].contains("\"kind\":\"scope_spawn\""), "{}", lines[1]);
++        assert!(lines[1].contains("\"scope_id\":9"), "{}", lines[1]);
++        assert!(lines[1].contains("\"child_id\":21"), "{}", lines[1]);
++        assert!(lines[2].contains("\"kind\":\"scope_resume\""), "{}", lines[2]);
++        assert!(lines[2].contains("\"child_pool_id\":2"), "{}", lines[2]);
++        assert!(lines[2].contains("\"scope_id\":9"), "{}", lines[2]);
++        assert!(lines[2].contains("\"status\":\"panicked\""), "{}", lines[2]);
++    }
++
++    #[test]
 +    fn observer_catches_panics_and_blocks_reentrancy() {
 +        use std::sync::atomic::AtomicUsize;
 +
@@ -698,6 +739,30 @@
      }
  }
 
+@@ -105,6 +117,11 @@
+     pub(super) unsafe fn into_result(self) -> R {
+         self.result.into_inner().into_return_value()
+     }
++
++    #[inline]
++    pub(super) unsafe fn is_panicked(&self) -> bool {
++        matches!(*self.result.get(), JobResult::Panic(_))
++    }
+ }
+
+ impl<L, F, R> Job for StackJob<L, F, R>
+@@ -217,7 +234,10 @@
+     fn call(func: impl FnOnce(bool) -> T) -> Self {
+         match unwind::halt_unwinding(|| func(true)) {
+             Ok(x) => JobResult::Ok(x),
+-            Err(x) => JobResult::Panic(x),
++            Err(x) => {
++                crate::observer::mark_current_job_panicked();
++                JobResult::Panic(x)
++            }
+         }
+     }
+
 --- a/src/join/mod.rs
 +++ b/src/join/mod.rs
 @@ -136,13 +136,14 @@
@@ -716,16 +781,18 @@
          };
 
          // Now that task A has finished, try to pop job B from the
-@@ -154,6 +155,8 @@
+@@ -154,14 +155,18 @@
              let Some(job) = worker_thread.take_local_job() else {
                  // Local deque is empty. Time to steal from other
                  // threads.
-+                let _wait =
++                let wait =
 +                    crate::observer::JoinWaitGuard::start(worker_thread.pool_id(), child_id);
                  worker_thread.wait_until(&job_b.latch);
                  debug_assert!(job_b.latch.probe());
++                wait.finish(job_b.is_panicked());
                  break;
-@@ -162,6 +165,7 @@
+             };
+             if job_b_id == job.id() {
                  // Found it! Let's run it.
                  //
                  // Note that this could panic, but it's ok if we unwind here.
@@ -733,16 +800,16 @@
                  let result_b = job_b.run_inline(injected);
                  return (result_a, result_b);
              }
-@@ -179,8 +183,11 @@
+@@ -179,8 +184,11 @@
  unsafe fn join_recover_from_panic(
      worker_thread: &WorkerThread,
      job_b_latch: &SpinLatch<'_>,
 +    child_id: u64,
      err: Box<dyn Any + Send>,
  ) -> ! {
-+    let _wait = crate::observer::JoinWaitGuard::start(worker_thread.pool_id(), child_id);
++    let wait = crate::observer::JoinWaitGuard::start(worker_thread.pool_id(), child_id);
      worker_thread.wait_until(job_b_latch);
-+    drop(_wait);
++    wait.finish(true);
      unwind::resume_unwinding(err)
  }
 --- a/src/lib.rs
@@ -759,7 +826,7 @@
  mod registry;
 --- a/src/observer.rs
 +++ b/src/observer.rs
-@@ -0,0 +1,524 @@
+@@ -0,0 +1,751 @@
 +//! Optional, sink-agnostic scheduler observation hooks.
 +//!
 +//! This module contains no sink, environment variable, or I/O dependencies.
@@ -774,6 +841,7 @@
 +
 +static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
 +static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
++static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 +static MONO_ORIGIN: OnceLock<Instant> = OnceLock::new();
 +static PID: OnceLock<u32> = OnceLock::new();
 +static OBSERVER: OnceLock<&'static dyn SchedulerObserver> = OnceLock::new();
@@ -781,6 +849,7 @@
 +thread_local! {
 +    static WORKER: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
 +    static CURRENT_JOB: Cell<Option<u64>> = const { Cell::new(None) };
++    static CURRENT_JOB_PANICKED: Cell<bool> = const { Cell::new(false) };
 +    static IN_OBSERVER: Cell<bool> = const { Cell::new(false) };
 +    static OS_TID: Option<u64> = fetch_os_tid();
 +}
@@ -803,10 +872,16 @@
 +    Park,
 +    /// A sleeping worker thread was notified to wake up.
 +    Wake,
-+    /// The waiting job began waiting on a child job's latch inside `join`.
++    /// The waiting job began waiting on a child job's latch inside `join` or cross-pool `install`.
 +    JoinWait,
-+    /// The waiting job resumed after waiting on a child job's latch inside `join`.
++    /// The waiting job resumed after waiting on a child job's latch inside `join` or cross-pool `install`.
 +    JoinResume,
++    /// A job was registered into a `scope` or `scope_fifo`.
++    ScopeSpawn,
++    /// The waiting job began waiting on a scope's completion latch.
++    ScopeWait,
++    /// The waiting job resumed after waiting on a scope's completion latch.
++    ScopeResume,
 +    /// One or more events were dropped or failed to write in the observer sink.
 +    Loss,
 +}
@@ -824,6 +899,9 @@
 +            Self::Wake => "wake",
 +            Self::JoinWait => "join_wait",
 +            Self::JoinResume => "join_resume",
++            Self::ScopeSpawn => "scope_spawn",
++            Self::ScopeWait => "scope_wait",
++            Self::ScopeResume => "scope_resume",
 +            Self::Loss => "loss",
 +        }
 +    }
@@ -847,8 +925,14 @@
 +    pub job_id: Option<u64>,
 +    /// Positive process-local parent job identifier (creation edge), when present.
 +    pub parent_id: Option<u64>,
-+    /// Positive process-local child job identifier for `JoinWait` and `JoinResume`.
++    /// Positive process-local child job identifier for `JoinWait`, `JoinResume`, and `ScopeSpawn`.
 +    pub child_id: Option<u64>,
++    /// Target pool identifier when a wait or scope spawn references a pool different from `pool_id`.
++    pub child_pool_id: Option<u64>,
++    /// Positive process-local scope identifier for `ScopeSpawn`, `ScopeWait`, and `ScopeResume`.
++    pub scope_id: Option<u64>,
++    /// Optional completion/unwind status (for example `"panicked"`). `None` indicates normal completion.
++    pub status: Option<&'static str>,
 +    /// Number of dropped events reported by a `Loss` record.
 +    pub dropped: u64,
 +    /// Number of I/O errors reported by a `Loss` record.
@@ -879,12 +963,33 @@
 +            job_id: job_id.filter(|&id| id > 0),
 +            parent_id: parent_id.filter(|&id| id > 0),
 +            child_id: child_id.filter(|&id| id > 0),
++            child_pool_id: None,
++            scope_id: None,
++            status: None,
 +            dropped: 0,
 +            io_errors: 0,
 +            pid: pid(),
 +            mono_ns: mono_ns(),
 +            unix_ns: unix_ns(),
 +        }
++    }
++
++    /// Attach an optional target pool identifier for cross-pool waits or scope edges.
++    pub fn with_child_pool_id(mut self, child_pool_id: Option<u64>) -> Self {
++        self.child_pool_id = child_pool_id.filter(|&id| id > 0);
++        self
++    }
++
++    /// Attach an optional scope identifier for scope events.
++    pub fn with_scope_id(mut self, scope_id: Option<u64>) -> Self {
++        self.scope_id = scope_id.filter(|&id| id > 0);
++        self
++    }
++
++    /// Attach an optional completion/unwind status string.
++    pub fn with_status(mut self, status: Option<&'static str>) -> Self {
++        self.status = status;
++        self
 +    }
 +
 +    /// Construct a `Loss` event reporting dropped events and/or I/O errors.
@@ -1049,6 +1154,25 @@
 +}
 +
 +#[inline]
++pub(crate) fn new_scope_id_if_in_job() -> u64 {
++    if active().is_none() {
++        return 0;
++    }
++    if CURRENT_JOB.with(Cell::get).is_none() {
++        return 0;
++    }
++    NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed)
++}
++
++#[inline]
++pub(crate) fn mark_current_job_panicked() {
++    if active().is_none() {
++        return;
++    }
++    CURRENT_JOB_PANICKED.with(|flag| flag.set(true));
++}
++
++#[inline]
 +pub(crate) fn set_worker(pool_id: u64, index: usize) {
 +    WORKER.with(|worker| worker.set(Some((pool_id, index))));
 +}
@@ -1077,10 +1201,54 @@
 +    parent_id: Option<u64>,
 +    child_id: Option<u64>,
 +) {
++    emit_full(
++        kind, pool_id, worker, job_id, parent_id, child_id, None, None, None,
++    );
++}
++
++#[inline]
++#[allow(clippy::too_many_arguments)]
++fn emit_full(
++    kind: EventKind,
++    pool_id: Option<u64>,
++    worker: Option<usize>,
++    job_id: Option<u64>,
++    parent_id: Option<u64>,
++    child_id: Option<u64>,
++    child_pool_id: Option<u64>,
++    scope_id: Option<u64>,
++    status: Option<&'static str>,
++) {
 +    if active().is_none() {
 +        return;
 +    }
-+    with_observer(|obs| obs.on_event(Event::new(kind, pool_id, worker, job_id, parent_id, child_id)));
++    with_observer(|obs| {
++        obs.on_event(
++            Event::new(kind, pool_id, worker, job_id, parent_id, child_id)
++                .with_child_pool_id(child_pool_id)
++                .with_scope_id(scope_id)
++                .with_status(status),
++        );
++    });
++}
++
++#[inline]
++pub(crate) fn scope_spawn(scope_pool_id: u64, scope_id: u64, child_id: u64) {
++    if active().is_none() || scope_id == 0 || child_id == 0 {
++        return;
++    }
++    let spawner_job_id = CURRENT_JOB.with(Cell::get);
++    emit_full(
++        EventKind::ScopeSpawn,
++        Some(scope_pool_id),
++        worker_for_pool(scope_pool_id),
++        spawner_job_id,
++        None,
++        Some(child_id),
++        Some(scope_pool_id),
++        Some(scope_id),
++        None,
++    );
 +}
 +
 +#[inline]
@@ -1170,6 +1338,7 @@
 +
 +pub(crate) struct JobGuard {
 +    previous: Option<u64>,
++    previous_panicked: bool,
 +    pool_id: Option<u64>,
 +    worker: Option<usize>,
 +    job_id: u64,
@@ -1182,6 +1351,7 @@
 +        if active().is_none() {
 +            return Self {
 +                previous: None,
++                previous_panicked: false,
 +                pool_id: None,
 +                worker: None,
 +                job_id,
@@ -1192,6 +1362,7 @@
 +        let pool_id = current.map(|(p, _)| p);
 +        let worker = current.map(|(_, w)| w);
 +        let previous = CURRENT_JOB.with(|slot| slot.replace((job_id > 0).then_some(job_id)));
++        let previous_panicked = CURRENT_JOB_PANICKED.with(|flag| flag.replace(false));
 +        emit(
 +            EventKind::Start,
 +            pool_id,
@@ -1202,6 +1373,7 @@
 +        );
 +        Self {
 +            previous,
++            previous_panicked,
 +            pool_id,
 +            worker,
 +            job_id,
@@ -1216,13 +1388,19 @@
 +        if !self.active {
 +            return;
 +        }
-+        emit(
++        let panicked =
++            CURRENT_JOB_PANICKED.with(|flag| flag.replace(self.previous_panicked))
++                || std::thread::panicking();
++        emit_full(
 +            EventKind::End,
 +            self.pool_id,
 +            self.worker,
 +            (self.job_id > 0).then_some(self.job_id),
 +            None,
 +            None,
++            None,
++            None,
++            panicked.then_some("panicked"),
 +        );
 +        CURRENT_JOB.with(|slot| slot.set(self.previous));
 +    }
@@ -1233,38 +1411,63 @@
 +    worker: Option<usize>,
 +    waiting_job_id: Option<u64>,
 +    child_id: u64,
++    child_pool_id: Option<u64>,
++    panicked: bool,
 +    active: bool,
 +}
 +
 +impl JoinWaitGuard {
 +    #[inline]
 +    pub(crate) fn start(pool_id: u64, child_id: u64) -> Self {
++        Self::start_inner(pool_id, None, child_id)
++    }
++
++    #[inline]
++    pub(crate) fn start_cross(pool_id: u64, child_pool_id: u64, child_id: u64) -> Self {
++        let cross = (child_pool_id != pool_id).then_some(child_pool_id);
++        Self::start_inner(pool_id, cross, child_id)
++    }
++
++    #[inline]
++    fn start_inner(pool_id: u64, child_pool_id: Option<u64>, child_id: u64) -> Self {
 +        if active().is_none() {
 +            return Self {
 +                pool_id,
 +                worker: None,
 +                waiting_job_id: None,
 +                child_id,
++                child_pool_id,
++                panicked: false,
 +                active: false,
 +            };
 +        }
 +        let worker = worker_for_pool(pool_id);
 +        let waiting_job_id = CURRENT_JOB.with(Cell::get);
-+        emit(
++        emit_full(
 +            EventKind::JoinWait,
 +            Some(pool_id),
 +            worker,
 +            waiting_job_id,
 +            None,
 +            (child_id > 0).then_some(child_id),
++            child_pool_id,
++            None,
++            None,
 +        );
 +        Self {
 +            pool_id,
 +            worker,
 +            waiting_job_id,
 +            child_id,
++            child_pool_id,
++            panicked: false,
 +            active: true,
 +        }
++    }
++
++    #[inline]
++    pub(crate) fn finish(mut self, panicked: bool) {
++        self.panicked = panicked;
 +    }
 +}
 +
@@ -1274,13 +1477,104 @@
 +        if !self.active {
 +            return;
 +        }
-+        emit(
++        let panicked = self.panicked || std::thread::panicking();
++        emit_full(
 +            EventKind::JoinResume,
 +            Some(self.pool_id),
 +            self.worker,
 +            self.waiting_job_id,
 +            None,
 +            (self.child_id > 0).then_some(self.child_id),
++            self.child_pool_id,
++            None,
++            panicked.then_some("panicked"),
++        );
++    }
++}
++
++pub(crate) struct ScopeWaitGuard {
++    pool_id: u64,
++    worker: Option<usize>,
++    waiting_job_id: Option<u64>,
++    scope_id: u64,
++    child_pool_id: Option<u64>,
++    panicked: bool,
++    active: bool,
++}
++
++impl ScopeWaitGuard {
++    #[inline]
++    pub(crate) fn start(owner_pool_id: u64, scope_pool_id: u64, scope_id: u64) -> Self {
++        if active().is_none() || scope_id == 0 {
++            return Self {
++                pool_id: owner_pool_id,
++                worker: None,
++                waiting_job_id: None,
++                scope_id,
++                child_pool_id: None,
++                panicked: false,
++                active: false,
++            };
++        }
++        let waiting_job_id = CURRENT_JOB.with(Cell::get);
++        if waiting_job_id.is_none() {
++            return Self {
++                pool_id: owner_pool_id,
++                worker: None,
++                waiting_job_id: None,
++                scope_id,
++                child_pool_id: None,
++                panicked: false,
++                active: false,
++            };
++        }
++        let worker = worker_for_pool(owner_pool_id);
++        let child_pool_id = (scope_pool_id != owner_pool_id).then_some(scope_pool_id);
++        emit_full(
++            EventKind::ScopeWait,
++            Some(owner_pool_id),
++            worker,
++            waiting_job_id,
++            None,
++            None,
++            child_pool_id,
++            Some(scope_id),
++            None,
++        );
++        Self {
++            pool_id: owner_pool_id,
++            worker,
++            waiting_job_id,
++            scope_id,
++            child_pool_id,
++            panicked: false,
++            active: true,
++        }
++    }
++
++    #[inline]
++    pub(crate) fn finish(mut self, panicked: bool) {
++        self.panicked = panicked;
++    }
++}
++
++impl Drop for ScopeWaitGuard {
++    #[inline]
++    fn drop(&mut self) {
++        if !self.active {
++            return;
++        }
++        let panicked = self.panicked || std::thread::panicking();
++        emit_full(
++            EventKind::ScopeResume,
++            Some(self.pool_id),
++            self.worker,
++            self.waiting_job_id,
++            None,
++            None,
++            self.child_pool_id,
++            Some(self.scope_id),
++            panicked.then_some("panicked"),
 +        );
 +    }
 +}
@@ -1317,7 +1611,20 @@
                      Latch::set(&registry.thread_infos[index].primed);
                  }
                  continue;
-@@ -439,6 +445,8 @@
+@@ -408,6 +414,12 @@
+     // So long as all of the worker threads are hanging out in their
+     // top-level loop, there is no work to be done.
+
++    /// Returns the monotonic process-local pool ID of this registry.
++    #[inline]
++    pub(super) fn pool_id(&self) -> u64 {
++        self.pool_id
++    }
++
+     /// Push a job into the given `registry`. If we are running on a
+     /// worker thread for the registry, this will push onto the
+     /// deque. Else, it will inject from the outside (which is slower).
+@@ -439,6 +451,8 @@
 
          let queue_was_empty = self.injected_jobs.is_empty();
 
@@ -1326,7 +1633,7 @@
          self.injected_jobs.push(injected_job);
          self.sleep.new_injected_jobs(1, queue_was_empty);
      }
-@@ -450,7 +458,10 @@
+@@ -450,7 +464,10 @@
      fn pop_injected_job(&self) -> Option<JobRef> {
          loop {
              match self.injected_jobs.steal() {
@@ -1338,7 +1645,7 @@
                  Steal::Empty => return None,
                  Steal::Retry => {}
              }
-@@ -480,6 +491,8 @@
+@@ -480,6 +497,8 @@
 
              assert_eq!(broadcasts.len(), injected_jobs.len());
              for (worker, job_ref) in broadcasts.iter().zip(injected_jobs) {
@@ -1347,7 +1654,7 @@
                  worker.push(job_ref);
              }
          }
-@@ -534,6 +547,7 @@
+@@ -534,6 +553,7 @@
              );
              self.inject(job.as_job_ref());
              job.latch.wait_and_reset(); // Make sure we can use the same latch again next time.
@@ -1355,7 +1662,25 @@
 
              job.into_result()
          })
-@@ -596,6 +610,7 @@
+@@ -557,8 +577,16 @@
+             },
+             latch,
+         );
+-        self.inject(job.as_job_ref());
++        let job_ref = job.as_job_ref();
++        let child_id = job_ref.trace_ids().0;
++        let wait = crate::observer::JoinWaitGuard::start_cross(
++            current_thread.pool_id(),
++            self.pool_id,
++            child_id,
++        );
++        self.inject(job_ref);
+         current_thread.wait_until(&job.latch);
++        wait.finish(job.is_panicked());
+         job.into_result()
+     }
+
+@@ -596,6 +624,7 @@
              for (i, thread_info) in self.thread_infos.iter().enumerate() {
                  unsafe { OnceLatch::set_and_tickle_one(&thread_info.terminate, self, i) };
              }
@@ -1363,7 +1688,7 @@
          }
      }
 
-@@ -686,6 +701,8 @@
+@@ -686,6 +715,8 @@
 
  impl Drop for WorkerThread {
      fn drop(&mut self) {
@@ -1372,7 +1697,7 @@
          // Undo `set_current`
          WORKER_THREAD_STATE.with(|t| {
              assert!(t.get().eq(&(self as *const _)));
-@@ -718,6 +735,12 @@
+@@ -718,6 +749,12 @@
          &self.registry
      }
 
@@ -1385,7 +1710,7 @@
      /// Our index amongst the worker threads (ranges from `0..self.num_threads()`).
      #[inline]
      pub(super) fn index(&self) -> usize {
-@@ -727,6 +750,8 @@
+@@ -727,12 +764,16 @@
      #[inline]
      pub(super) unsafe fn push(&self, job: JobRef) {
          let queue_was_empty = self.worker.is_empty();
@@ -1394,7 +1719,15 @@
          self.worker.push(job);
          self.registry.sleep.new_internal_jobs(1, queue_was_empty);
      }
-@@ -747,15 +772,17 @@
+
+     #[inline]
+     pub(super) unsafe fn push_fifo(&self, job: JobRef) {
++        let (job_id, parent_id) = job.trace_ids();
++        crate::observer::enqueue(self.pool_id(), job_id, parent_id);
+         self.push(self.fifo.push(job));
+     }
+
+@@ -747,15 +788,17 @@
      /// bottom.
      #[inline]
      pub(super) fn take_local_job(&self) -> Option<JobRef> {
@@ -1417,7 +1750,7 @@
                  Steal::Empty => return None,
                  Steal::Retry => {}
              }
-@@ -826,6 +853,8 @@
+@@ -826,6 +869,8 @@
          // Should not be any work left in our queue.
          debug_assert!(self.take_local_job().is_none());
 
@@ -1426,7 +1759,7 @@
          // Let registry know we are done
          Latch::set(&registry.thread_infos[index].stopped);
      }
-@@ -890,7 +919,10 @@
+@@ -890,7 +935,10 @@
                  .find_map(|victim_index| {
                      let victim = &thread_infos[victim_index];
                      match victim.stealer.steal() {
@@ -1438,7 +1771,7 @@
                          Steal::Empty => None,
                          Steal::Retry => {
                              retry = true;
-@@ -912,6 +944,7 @@
+@@ -912,6 +960,7 @@
      WorkerThread::set_current(worker_thread);
      let registry = &*worker_thread.registry;
      let index = worker_thread.index;
@@ -1446,6 +1779,121 @@
 
      // let registry know we are ready to do work
      Latch::set(&registry.thread_infos[index].primed);
+--- a/src/scope/mod.rs
++++ b/src/scope/mod.rs
+@@ -38,6 +38,9 @@
+     /// should spawn jobs.
+     registry: Arc<Registry>,
+
++    /// Process-local observer scope ID (0 when disabled or outside a Rayon job).
++    scope_id: u64,
++
+     /// if some job panicked, the error is stored here; it will be
+     /// propagated to the one who created the scope
+     panic: AtomicPtr<Box<dyn Any + Send + 'static>>,
+@@ -596,6 +599,8 @@
+         match self.base.registry.current_thread() {
+             Some(worker) => {
+                 let fifo = &self.fifos[worker.index()];
++                let (child_id, child_parent) = job_ref.trace_ids();
++                crate::observer::enqueue(worker.pool_id(), child_id, child_parent);
+                 // SAFETY: this job will execute before the scope ends.
+                 unsafe { worker.push(fifo.push(job_ref)) };
+             }
+@@ -633,6 +638,7 @@
+
+         ScopeBase {
+             registry: Arc::clone(registry),
++            scope_id: crate::observer::new_scope_id_if_in_job(),
+             panic: AtomicPtr::new(ptr::null_mut()),
+             job_completed_latch: CountLatch::new(owner),
+             marker: PhantomData,
+@@ -645,7 +651,15 @@
+     {
+         unsafe {
+             self.job_completed_latch.increment();
+-            job.into_job_ref()
++            let job_ref = job.into_job_ref();
++            if self.scope_id > 0 {
++                crate::observer::scope_spawn(
++                    self.registry.pool_id(),
++                    self.scope_id,
++                    job_ref.trace_ids().0,
++                );
++            }
++            job_ref
+         }
+     }
+
+@@ -656,7 +670,15 @@
+         let n_threads = self.registry.num_threads();
+         let job_refs = (0..n_threads).map(|_| unsafe {
+             self.job_completed_latch.increment();
+-            ArcJob::as_job_ref(&job)
++            let job_ref = ArcJob::as_job_ref(&job);
++            if self.scope_id > 0 {
++                crate::observer::scope_spawn(
++                    self.registry.pool_id(),
++                    self.scope_id,
++                    job_ref.trace_ids().0,
++                );
++            }
++            job_ref
+         });
+
+         self.registry.inject_broadcast(job_refs);
+@@ -668,8 +690,21 @@
+     where
+         FUNC: FnOnce() -> R,
+     {
+-        let result = unsafe { Self::execute_job_closure(self, func) };
++        let result = unsafe { Self::execute_job_closure(self, func, false) };
++        let wait_guard = owner.and_then(|worker| {
++            (self.scope_id > 0).then(|| {
++                crate::observer::ScopeWaitGuard::start(
++                    worker.pool_id(),
++                    self.registry.pool_id(),
++                    self.scope_id,
++                )
++            })
++        });
+         self.job_completed_latch.wait(owner);
++        let panicked = !self.panic.load(Ordering::Acquire).is_null();
++        if let Some(wait_guard) = wait_guard {
++            wait_guard.finish(panicked);
++        }
+         self.maybe_propagate_panic();
+         result.unwrap() // only None if `op` panicked, and that would have been propagated
+     }
+@@ -680,19 +715,26 @@
+     where
+         FUNC: FnOnce(),
+     {
+-        let _: Option<()> = Self::execute_job_closure(this, func);
++        let _: Option<()> = Self::execute_job_closure(this, func, true);
+     }
+
+     /// Executes `func` as a job in scope. Adjusts the "job completed"
+     /// counters and also catches any panic and stores it into
+     /// `scope`.
+-    unsafe fn execute_job_closure<FUNC, R>(this: *const Self, func: FUNC) -> Option<R>
++    unsafe fn execute_job_closure<FUNC, R>(
++        this: *const Self,
++        func: FUNC,
++        mark_panicked: bool,
++    ) -> Option<R>
+     where
+         FUNC: FnOnce() -> R,
+     {
+         let result = match unwind::halt_unwinding(func) {
+             Ok(r) => Some(r),
+             Err(err) => {
++                if mark_panicked {
++                    crate::observer::mark_current_job_panicked();
++                }
+                 (*this).job_panicked(err);
+                 None
+             }
 --- a/src/sleep/mod.rs
 +++ b/src/sleep/mod.rs
 @@ -24,6 +24,8 @@
@@ -1489,7 +1937,7 @@
              *is_blocked = true;
              while *is_blocked {
                  is_blocked = sleep_state.condvar.wait(is_blocked).unwrap();
-@@ -288,25 +295,31 @@
+@@ -288,26 +295,32 @@
      fn wake_specific_thread(&self, index: usize) -> bool {
          let sleep_state = &self.worker_sleep_states[index];
 

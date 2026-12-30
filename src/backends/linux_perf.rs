@@ -680,10 +680,10 @@ fn write_profile_summary(
                         topology.len() == 1,
                     );
                     hardware.numa_locality = Some(locality);
-                    hardware.unavailable.retain(|entry| {
-                        entry.metric != crate::summary::rayon_hardware::HardwareMetric::NumaLocality
-                    });
-                    hardware.unavailable.push(crate::summary::rayon_hardware::UnavailableHardwareMetric { metric: crate::summary::rayon_hardware::HardwareMetric::NumaLocality, reason: "CPU execution-node residency observed; local versus remote memory access counters were not collected".into() });
+                    hardware.set_unavailable(
+                        crate::summary::rayon_hardware::HardwareMetric::NumaLocality,
+                        "CPU execution-node residency observed; local versus remote memory access counters were not collected",
+                    );
                 }
                 report.hardware = Some(hardware);
             }

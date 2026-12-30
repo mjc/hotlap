@@ -9,9 +9,9 @@ use crate::process::{CommandRunner, CommandSpec};
 use crate::summary::rayon_hardware::CounterAttribution;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use crate::summary::rayon_hardware::HardwareCounterMeasurement as Counter;
-use crate::summary::rayon_hardware::{
-    HardwareMetric, RayonHardwareSummary, UnavailableHardwareMetric,
-};
+#[cfg(any(target_os = "linux", test))]
+use crate::summary::rayon_hardware::UnavailableHardwareMetric;
+use crate::summary::rayon_hardware::{HardwareMetric, RayonHardwareSummary};
 
 #[cfg(any(target_os = "linux", test))]
 const PROCESS_CAVEAT: &str =
@@ -45,8 +45,28 @@ pub fn collect_linux<R: CommandRunner>(
             for counter in parsed.counters {
                 summary.attach_counter(counter);
             }
+            // Group unavailable per-event notes per metric, without overwriting
+            // a metric that already collected real counters.
+            let mut metric_notes =
+                std::collections::BTreeMap::<u8, (HardwareMetric, Vec<String>)>::new();
             for reason in parsed.unavailable {
-                summary.unavailable.push(reason);
+                let key = match reason.metric {
+                    HardwareMetric::Migrations => 0,
+                    HardwareMetric::NumaLocality => 1,
+                    HardwareMetric::CacheEffects => 2,
+                    HardwareMetric::MemoryBandwidth => 3,
+                    HardwareMetric::FalseSharing => 4,
+                };
+                metric_notes
+                    .entry(key)
+                    .or_insert_with(|| (reason.metric, Vec::new()))
+                    .1
+                    .push(reason.reason);
+            }
+            for (_, (metric, reasons)) in metric_notes {
+                if !summary.counters.iter().any(|c| c.metric == metric) {
+                    summary.set_unavailable(metric, reasons.join("; "));
+                }
             }
             for (metric, name) in [
                 (HardwareMetric::Migrations, "migrations"),
@@ -58,17 +78,17 @@ pub fn collect_linux<R: CommandRunner>(
                     .any(|counter| counter.metric == metric)
                     && !summary.unavailable.iter().any(|item| item.metric == metric)
                 {
-                    summary.unavailable.push(UnavailableHardwareMetric {
+                    summary.set_unavailable(
                         metric,
-                        reason: format!("perf stat returned no {name} measurement"),
-                    });
+                        format!("perf stat returned no {name} measurement"),
+                    );
                 }
             }
             let level = std::fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
                 .unwrap_or_else(|_| "unknown".into());
             let uncore = has_uncore_bandwidth_pmu(Path::new("/sys/bus/event_source/devices"));
-            if output.status_code != Some(0) || !uncore {
-                let reason = if uncore {
+            let bw_reason = if output.status_code != Some(0) || !uncore {
+                if uncore {
                     format!(
                         "perf counter collection failed with status {:?} (perf_event_paranoid={})",
                         output.status_code,
@@ -79,19 +99,15 @@ pub fn collect_linux<R: CommandRunner>(
                         "no readable uncore IMC/amd_df bandwidth PMU (perf_event_paranoid={})",
                         level.trim()
                     )
-                };
-                summary.unavailable.push(UnavailableHardwareMetric {
-                    metric: HardwareMetric::MemoryBandwidth,
-                    reason,
-                });
+                }
             } else {
-                summary.unavailable.push(UnavailableHardwareMetric {
-                    metric: HardwareMetric::MemoryBandwidth,
-                    reason: "uncore PMU exists, but no validated bandwidth event was collected"
-                        .into(),
-                });
-            }
-            summary.unavailable.push(UnavailableHardwareMetric { metric: HardwareMetric::FalseSharing, reason: "perf stat cache counts do not identify cache-line ownership; perf c2c/HITM evidence was not collected".into() });
+                "uncore PMU exists, but no validated bandwidth event was collected".into()
+            };
+            summary.set_unavailable(HardwareMetric::MemoryBandwidth, bw_reason);
+            summary.set_unavailable(
+                HardwareMetric::FalseSharing,
+                "perf stat cache counts do not identify cache-line ownership; perf c2c/HITM evidence was not collected",
+            );
         }
         Err(error) => {
             for metric in [
@@ -100,10 +116,7 @@ pub fn collect_linux<R: CommandRunner>(
                 HardwareMetric::MemoryBandwidth,
                 HardwareMetric::FalseSharing,
             ] {
-                summary.unavailable.push(UnavailableHardwareMetric {
-                    metric,
-                    reason: format!("Linux perf stat unavailable: {error}"),
-                });
+                summary.set_unavailable(metric, format!("Linux perf stat unavailable: {error}"));
             }
         }
     }
@@ -137,7 +150,8 @@ pub fn parse_perf_stat(csv: &str) -> PerfStatReport {
             continue;
         }
         let event = fields.get(2).copied().unwrap_or("").trim();
-        let (metric, unit) = match event {
+        let canonical = canonical_perf_event(event);
+        let (metric, unit) = match canonical {
             "migrations" => (HardwareMetric::Migrations, "events"),
             "cache-references" | "cache-misses" | "LLC-loads" | "LLC-load-misses" => {
                 (HardwareMetric::CacheEffects, "events")
@@ -232,6 +246,10 @@ pub fn collect_macos<R: CommandRunner>(
                         } else {
                             summary.numa_locality = Some(topology);
                         }
+                        summary.set_unavailable(
+                            HardwareMetric::NumaLocality,
+                            "UMA core topology observed via xctrace; memory-access node locality counters are not available",
+                        );
                     }
                     let mut measured = Vec::new();
                     for schema in counter_table_schemas(&xml) {
@@ -281,24 +299,21 @@ pub fn collect_macos<R: CommandRunner>(
                         ),
                     ] {
                         if !measured.contains(&metric) {
-                            summary.unavailable.push(UnavailableHardwareMetric {
-                                metric,
-                                reason: reason.into(),
-                            });
+                            summary.set_unavailable(metric, reason);
                         }
                     }
                 }
-                Ok(out) => summary.unavailable.push(UnavailableHardwareMetric {
-                    metric: HardwareMetric::CacheEffects,
-                    reason: format!(
+                Ok(out) => summary.set_unavailable(
+                    HardwareMetric::CacheEffects,
+                    format!(
                         "xctrace TOC export failed with status {:?}",
                         out.status_code
                     ),
-                }),
-                Err(error) => summary.unavailable.push(UnavailableHardwareMetric {
-                    metric: HardwareMetric::CacheEffects,
-                    reason: format!("xctrace TOC export unavailable: {error}"),
-                }),
+                ),
+                Err(error) => summary.set_unavailable(
+                    HardwareMetric::CacheEffects,
+                    format!("xctrace TOC export unavailable: {error}"),
+                ),
             }
         }
         Ok(output) => {
@@ -313,10 +328,7 @@ pub fn collect_macos<R: CommandRunner>(
                 HardwareMetric::MemoryBandwidth,
                 HardwareMetric::FalseSharing,
             ] {
-                summary.unavailable.push(UnavailableHardwareMetric {
-                    metric,
-                    reason: reason.clone(),
-                });
+                summary.set_unavailable(metric, reason.clone());
             }
         }
         Err(error) => {
@@ -326,10 +338,7 @@ pub fn collect_macos<R: CommandRunner>(
                 HardwareMetric::MemoryBandwidth,
                 HardwareMetric::FalseSharing,
             ] {
-                summary.unavailable.push(UnavailableHardwareMetric {
-                    metric,
-                    reason: format!("xctrace unavailable: {error}"),
-                });
+                summary.set_unavailable(metric, format!("xctrace unavailable: {error}"));
             }
         }
     }
@@ -368,18 +377,29 @@ fn counter_table_schemas(xml: &str) -> Vec<String> {
     let Ok(document) = roxmltree::Document::parse(xml) else {
         return Vec::new();
     };
-    document
-        .descendants()
-        .filter_map(|node| {
-            let schema = node.attribute("schema")?;
-            (node.has_tag_name("table")
-                && schema.to_ascii_lowercase().contains("counter")
-                && schema
-                    .chars()
-                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'))
-            .then(|| schema.to_owned())
-        })
-        .collect()
+    let mut schemas = Vec::new();
+    for node in document.descendants() {
+        let Some(schema) = node.attribute("schema") else {
+            continue;
+        };
+        let lower = schema.to_ascii_lowercase();
+        // Skip raw kdebug sample tables and Swift bottleneck-ratio tables that
+        // do not expose named cache/bandwidth/coherence counter rows.
+        if !node.has_tag_name("table")
+            || !lower.contains("counter")
+            || lower.starts_with("kdebug-")
+            || node.attribute("swift-table").is_some()
+            || !schema
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        {
+            continue;
+        }
+        if !schemas.iter().any(|existing| existing == schema) {
+            schemas.push(schema.to_owned());
+        }
+    }
+    schemas
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -442,10 +462,20 @@ pub fn unsupported(summary: &mut RayonHardwareSummary, platform: &str) {
         HardwareMetric::MemoryBandwidth,
         HardwareMetric::FalseSharing,
     ] {
-        summary.unavailable.push(UnavailableHardwareMetric {
+        summary.set_unavailable(
             metric,
-            reason: format!("native hardware counters are unsupported on {platform}"),
-        });
+            format!("native hardware counters are unsupported on {platform}"),
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn canonical_perf_event(raw: &str) -> &str {
+    let without_mod = raw.split(':').next().unwrap_or(raw);
+    if let Some((_, inner)) = without_mod.split_once('/') {
+        inner.trim_end_matches('/')
+    } else {
+        without_mod
     }
 }
 
@@ -625,6 +655,34 @@ mod tests {
                 .unavailable
                 .iter()
                 .any(|item| item.metric == HardwareMetric::FalseSharing)
+        );
+        // Unavailable metrics must never be duplicated after collector attachment.
+        let mut seen = std::collections::BTreeSet::new();
+        for item in &summary.unavailable {
+            assert!(
+                seen.insert(format!("{:?}", item.metric)),
+                "duplicate unavailable metric {:?}",
+                item.metric
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_pmu_prefixes_and_modifiers_and_skips_kdebug_swift_tables() {
+        let report = parse_perf_stat("5,,migrations:u,100,\n19,,cpu/cache-misses/:u,100,\n");
+        assert_eq!(report.counters.len(), 2);
+        assert_eq!(report.counters[0].metric, HardwareMetric::Migrations);
+        assert_eq!(report.counters[1].metric, HardwareMetric::CacheEffects);
+        assert_eq!(report.counters[1].event, "cpu/cache-misses/:u");
+
+        let toc = r#"<trace-toc><data>
+            <table schema="kdebug-counters-with-time-sample"/>
+            <table swift-table="CounterMetricByThread" schema="CounterMetricByThread"/>
+            <table schema="custom-counter-table"/>
+        </data></trace-toc>"#;
+        assert_eq!(
+            super::counter_table_schemas(toc),
+            vec!["custom-counter-table".to_owned()]
         );
     }
 }

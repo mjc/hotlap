@@ -1,5 +1,5 @@
 use rayon_core::observer::{self, Event, EventKind, SchedulerObserver};
-use rayon_core::{join, ThreadPoolBuilder};
+use rayon_core::{join, scope, scope_fifo, ThreadPoolBuilder};
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -42,6 +42,108 @@ fn run_explicit_join_wait() {
     });
 }
 
+fn run_scope_and_scope_fifo() {
+    let pool = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let done = AtomicUsize::new(0);
+    pool.install(|| {
+        scope(|s| {
+            for i in 0..4 {
+                let done = &done;
+                s.spawn(move |s_nested| {
+                    thread::sleep(Duration::from_millis(2 + i * 3));
+                    if i == 3 {
+                        s_nested.spawn(move |_| {
+                            thread::sleep(Duration::from_millis(3));
+                            done.fetch_add(1, Ordering::Relaxed);
+                        });
+                    }
+                    done.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+        });
+    });
+    assert_eq!(done.load(Ordering::Relaxed), 5);
+
+    let fifo_done = AtomicUsize::new(0);
+    pool.install(|| {
+        scope_fifo(|s| {
+            for i in 0..4 {
+                let fifo_done = &fifo_done;
+                s.spawn_fifo(move |_| {
+                    thread::sleep(Duration::from_millis(2 + i));
+                    fifo_done.fetch_add(1, Ordering::Relaxed);
+                });
+            }
+        });
+    });
+    assert_eq!(fifo_done.load(Ordering::Relaxed), 4);
+}
+
+fn run_cross_pool_install() {
+    let pool_a = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let pool_b = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+    let value = pool_a.install(|| {
+        pool_b.install(|| {
+            let (l, r) = join(
+                || {
+                    thread::sleep(Duration::from_millis(5));
+                    20
+                },
+                || {
+                    thread::sleep(Duration::from_millis(10));
+                    22
+                },
+            );
+            l + r
+        })
+    });
+    assert_eq!(value, 42);
+}
+
+fn run_nested_steals_and_diamond() {
+    let pool = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let count = AtomicUsize::new(0);
+    let res = pool.install(|| {
+        scope(|s| {
+            let (a_tx, a_rx) = channel();
+            let (b_tx, b_rx) = channel();
+            let count = &count;
+            s.spawn(move |_| {
+                a_tx.send(()).unwrap();
+                let (x, y) = join(
+                    || {
+                        thread::sleep(Duration::from_millis(5));
+                        1
+                    },
+                    || {
+                        thread::sleep(Duration::from_millis(5));
+                        2
+                    },
+                );
+                count.fetch_add(x + y, Ordering::Relaxed);
+            });
+            s.spawn(move |_| {
+                b_tx.send(()).unwrap();
+                let (x, y) = join(
+                    || {
+                        thread::sleep(Duration::from_millis(8));
+                        3
+                    },
+                    || {
+                        thread::sleep(Duration::from_millis(4));
+                        4
+                    },
+                );
+                count.fetch_add(x + y, Ordering::Relaxed);
+            });
+            a_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            b_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+        count.load(Ordering::Relaxed)
+    });
+    assert_eq!(res, 10);
+}
+
 fn run_panic_wait_recovery() {
     let pool = ThreadPoolBuilder::new().num_threads(2).build().unwrap();
     let (started_tx, started_rx) = channel();
@@ -64,6 +166,37 @@ fn run_panic_wait_recovery() {
     }));
     assert!(res.is_err());
     assert!(b_finished.load(Ordering::Acquire));
+
+    let child_done = AtomicBool::new(false);
+    let child_ref = &child_done;
+    let scope_res = catch_unwind(AssertUnwindSafe(|| {
+        pool.install(|| {
+            scope(|s| {
+                s.spawn(move |_| {
+                    thread::sleep(Duration::from_millis(5));
+                    child_ref.store(true, Ordering::Release);
+                    panic!("smoke-scope-child-panic");
+                });
+                s.spawn(move |_| {
+                    thread::sleep(Duration::from_millis(10));
+                });
+            });
+        })
+    }));
+    assert!(scope_res.is_err());
+    assert!(child_done.load(Ordering::Acquire));
+
+    let body_res = catch_unwind(AssertUnwindSafe(|| {
+        pool.install(|| {
+            scope(|s| {
+                s.spawn(|_| {
+                    thread::sleep(Duration::from_millis(5));
+                });
+                panic!("smoke-scope-body-panic");
+            });
+        })
+    }));
+    assert!(body_res.is_err());
 }
 
 fn run_park_wake_and_saturation() {
@@ -84,7 +217,7 @@ fn run_park_wake_and_saturation() {
         l + r
     }
 
-    // 2^10 leaves = 1024 leaves, 1023 joins (> WORKER_BUF_CAP of 256 events/worker).
+    // 2^10 leaves = 1024 leaves, 1023 joins (> WORKER_BUF_CAP of 512 events/worker).
     let total = pool.install(|| sum_tree(10));
     assert_eq!(total, 1024);
 }
@@ -94,6 +227,8 @@ fn run_observer_mode() {
     struct RecordingObserver {
         counts: Mutex<HashMap<&'static str, usize>>,
         last_mono: Mutex<HashMap<u64, u64>>,
+        cross_pool_waits: AtomicUsize,
+        panicked_events: AtomicUsize,
     }
 
     impl SchedulerObserver for RecordingObserver {
@@ -112,6 +247,15 @@ fn run_observer_mode() {
             if event.kind != EventKind::Loss {
                 assert!(event.pool_id.is_some());
             }
+            if matches!(event.kind, EventKind::JoinWait | EventKind::JoinResume)
+                && event.child_pool_id.is_some()
+                && event.child_pool_id != event.pool_id
+            {
+                self.cross_pool_waits.fetch_add(1, Ordering::Relaxed);
+            }
+            if event.status == Some("panicked") {
+                self.panicked_events.fetch_add(1, Ordering::Relaxed);
+            }
             *self
                 .counts
                 .lock()
@@ -126,6 +270,10 @@ fn run_observer_mode() {
     assert!(observer::is_enabled());
     run_inline_and_stolen();
     run_explicit_join_wait();
+    run_scope_and_scope_fifo();
+    run_cross_pool_install();
+    run_nested_steals_and_diamond();
+    run_panic_wait_recovery();
     run_park_wake_and_saturation();
     observer::flush();
 
@@ -138,13 +286,28 @@ fn run_observer_mode() {
         "end",
         "join_wait",
         "join_resume",
+        "scope_spawn",
+        "scope_wait",
+        "scope_resume",
     ] {
         assert!(
             counts.get(kind).copied().unwrap_or(0) > 0,
             "custom observer missed {kind}: {counts:?}"
         );
     }
-    println!("custom observer verified: {counts:?}");
+    assert!(
+        obs.cross_pool_waits.load(Ordering::Relaxed) >= 2,
+        "expected cross-pool wait/resume events"
+    );
+    assert!(
+        obs.panicked_events.load(Ordering::Relaxed) >= 3,
+        "expected panicked end/wait events"
+    );
+    println!(
+        "custom observer verified: {counts:?} cross_pool_waits={} panicked_events={}",
+        obs.cross_pool_waits.load(Ordering::Relaxed),
+        obs.panicked_events.load(Ordering::Relaxed)
+    );
 }
 
 fn run_observer_panic_mode() {
@@ -167,7 +330,10 @@ fn run_observer_panic_mode() {
     assert!(observer::set_observer(obs).is_ok());
     run_inline_and_stolen();
     let calls = obs.calls.load(Ordering::Relaxed);
-    assert!(calls > 1, "expected observer to keep receiving events: {calls}");
+    assert!(
+        calls > 1,
+        "expected observer to keep receiving events: {calls}"
+    );
     println!("observer panic recovery verified: calls={calls}");
 }
 
@@ -179,6 +345,9 @@ fn main() {
         None | Some("trace") => {
             run_inline_and_stolen();
             run_explicit_join_wait();
+            run_scope_and_scope_fifo();
+            run_cross_pool_install();
+            run_nested_steals_and_diamond();
             run_panic_wait_recovery();
             run_park_wake_and_saturation();
         }

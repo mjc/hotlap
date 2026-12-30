@@ -32,10 +32,14 @@ The CLI sets `HOTLAP_RAYON_SCHEDULER_LOG`. It saves the event stream in
 `profile.raw.rayon-scheduler.jsonl` and reports counts in
 `summary.json` under `rayon.scheduler_events`. Inspect `rayon.scheduler` for queue
 delays, park durations, stolen jobs, incomplete pairs and dropped events.
-When the trace contains complete, timed join dependencies, run
+When the trace contains complete, timed dependency edges, run
 `hotlap analyze hotlap-runs/scheduler --lane rayon_critical` to explore
-the longest observed join chain. Child time is limited to the interval
-when its parent waited. This covers instrumented joins only.
+the longest observed acyclic dependency chain. Child time is limited to the
+interval when its parent waited; concurrent multi-child waits (`scope` /
+`scope_fifo`) attribute only the dominant child so siblings are not double
+counted. Cross-pool hops emit a `pool-<id>` frame. Uninstrumented external
+synchronization is excluded. Panicked or cancelled waits and jobs are flagged
+in `critical_path_status` and `critical_path_bounds`.
 
 Check the selected dependency with `cargo tree -i rayon-core` and inspect the
 JSONL file. Cargo path overrides require the replacement crate's version to
@@ -77,7 +81,8 @@ Each line holds one JSON object.
 ```
 
 - `kind`: one of `enqueue`, `dequeue`, `steal`, `start`, `end`, `park`,
-  `wake`, `join_wait`, `join_resume`, or `loss`.
+  `wake`, `join_wait`, `join_resume`, `scope_spawn`, `scope_wait`,
+  `scope_resume`, or `loss`.
 - `worker`: zero-based Rayon worker index in `pool_id`, or `null` for
   non-worker threads, cross-pool injections, and sink-wide `loss` records.
 - `pool_id`: optional positive monotonic numeric process-local pool ID (omitted
@@ -86,21 +91,32 @@ Each line holds one JSON object.
   Linux). A wake records the caller’s TID and the target worker’s index.
 - `job_id`, `parent_id`: optional positive process-local job IDs. `parent_id`
   is a creation edge emitted on `enqueue` and `start`.
-- `child_id`: present alongside the waiting `job_id` on `join_wait` and
-  `join_resume`, recording explicit `join()` wait edges around `wait_until`.
+- `child_id`: present alongside the waiting/spawning `job_id` on `join_wait`,
+  `join_resume`, and `scope_spawn`.
+- `child_pool_id`: optional target pool ID emitted on cross-pool `join_wait` /
+  `join_resume` (`in_worker_cross`), `scope_spawn`, and cross-pool
+  `scope_wait` / `scope_resume`. Defaults to `pool_id` when omitted.
+- `scope_id`: positive process-local scope ID emitted on `scope_spawn`,
+  `scope_wait`, and `scope_resume` for `scope` and `scope_fifo` created inside
+  a Rayon job.
+- `status`: optional unwind status (currently `"panicked"`) emitted on `end`,
+  `join_resume`, and `scope_resume` when a job or waited scope unwinds; omitted
+  on normal completion.
 - `dropped`, `io_errors`: emitted on `loss` records reporting events dropped
   due to writer contention or failed I/O and failed open/write/flush operations.
 - `pid`: OS process ID.
 - `mono_ns`: monotonic nanoseconds since the first observation in the process.
 - `unix_ns`: wall-clock nanoseconds since the Unix epoch.
 
-Job IDs are unique within one process, not stable across runs. Queue events
-describe `rayon-core`'s instrumented `JobRef` boundaries; FIFO wrapper jobs can
-appear as their own events. `oper_a` in `join()` runs inline under the calling
-job's `job_id`, so `join_wait`/`join_resume` edges link that waiting job to
-stolen `job_b`'s `child_id`. Non-`join` latch waits (such as `scope` or
-cross-pool `in_worker_cross`) are not instrumented. `end` and `join_resume` are
-emitted by drop guards, including when a job unwinds.
+Job and scope IDs are unique within one process, not stable across runs. Queue
+events describe `rayon-core`'s instrumented `JobRef` boundaries; FIFO wrapper
+jobs can appear as their own events, and inner `scope_fifo` / `spawn_fifo` jobs
+emit their own `enqueue` when queued into the FIFO. `oper_a` in `join()` runs
+inline under the calling job's `job_id`, so `join_wait`/`join_resume` edges
+link that waiting job to stolen `job_b`'s `child_id`. Cross-pool
+`in_worker_cross` (for example `ThreadPool::install` called from another pool)
+emits `join_wait`/`join_resume` with `child_pool_id`. `end`, `join_resume`,
+and `scope_resume` are emitted by drop guards, including on panic recovery.
 
 Run `scripts/rayon-scheduler/bench.sh` to compare unpatched baseline, disabled,
 and enabled overhead under `target/rayon-scheduler` without building root or

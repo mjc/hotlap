@@ -556,17 +556,10 @@ fn summarize_cpu(
             true,
         );
         summary.numa_locality = Some(locality);
-        summary.unavailable.retain(|item| {
-            item.metric != crate::summary::rayon_hardware::HardwareMetric::NumaLocality
-        });
-        summary
-            .unavailable
-            .push(crate::summary::rayon_hardware::UnavailableHardwareMetric {
-            metric: crate::summary::rayon_hardware::HardwareMetric::NumaLocality,
-            reason:
-                "UMA CPU residency observed; memory-access node locality counters are not available"
-                    .into(),
-        });
+        summary.set_unavailable(
+            crate::summary::rayon_hardware::HardwareMetric::NumaLocality,
+            "UMA CPU residency observed; memory-access node locality counters are not available",
+        );
     }
     let profile = crate::summary::xctrace::CpuSummary::new(
         &cpu.profile,

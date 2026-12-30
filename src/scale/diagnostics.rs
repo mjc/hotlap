@@ -235,15 +235,28 @@ impl Diagnostics {
                         std::env::consts::OS,
                     );
                     let placement = serde_json::to_value(placement).unwrap_or(Value::Null);
-                    let unavailable = placement["unavailable"].clone();
-                    let counters = placement["counters"].clone();
+                    let unavailable = placement
+                        .get("unavailable")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Array(Vec::new()));
+                    let counters = placement
+                        .get("counters")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Array(Vec::new()));
+                    let provenance = if cfg!(target_os = "linux") {
+                        "Linux perf record and perf stat"
+                    } else if cfg!(target_os = "macos") {
+                        "macOS xctrace CPU Profiler and CPU Counters"
+                    } else {
+                        "no native hardware backend"
+                    };
                     result.hardware = Some(serde_json::json!({
                         "sampled_weight":cpu["total_weight"].as_u64().or_else(||cpu["profile"]["weighted_samples"].as_u64()),
                         "unit": if cfg!(target_os="linux") {Value::from("cycles")} else {cpu["weight_unit"].clone()},
                         "rayon_placement":placement,
                         "counters":counters,
                         "unavailable":unavailable,
-                        "provenance":if cfg!(target_os="linux") {"Linux perf record and perf stat"} else {"macOS xctrace CPU Profiler and CPU Counters"},
+                        "provenance":provenance,
                         "attribution_limits":["CPU placement counts are samples, not utilization", "process-wide counters include non-Rayon threads", "CPU residency does not prove memory access locality"],
                         "artifact_dir":artifact_dir,
                     }));
@@ -396,8 +409,8 @@ impl Diagnostics {
                         out,
                         "  hardware {} {} {} [{}] via {}",
                         counter["value"],
-                        counter["unit"],
-                        counter["event"],
+                        counter["unit"].as_str().unwrap_or("units"),
+                        counter["event"].as_str().unwrap_or("unknown"),
                         scope,
                         counter["provenance"].as_str().unwrap_or("unknown")
                     );
@@ -407,11 +420,11 @@ impl Diagnostics {
                 }
             }
             if let Some(unavailable) = h["unavailable"].as_array() {
-                for item in unavailable.iter().take(5) {
+                for item in unavailable {
                     let _ = writeln!(
                         out,
-                        "  unavailable {:?}: {}",
-                        item["metric"],
+                        "  unavailable {}: {}",
+                        item["metric"].as_str().unwrap_or("unknown"),
                         item["reason"].as_str().unwrap_or("unavailable")
                     );
                 }
@@ -428,5 +441,57 @@ impl Diagnostics {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Diagnostics;
+
+    #[test]
+    fn hardware_text_renders_units_scope_and_unavailable_without_json_quotes() {
+        let diagnostics = Diagnostics {
+            hardware: Some(serde_json::json!({
+                "sampled_weight": 4200,
+                "unit": "cycles",
+                "rayon_placement": {
+                    "sampled_workers": 2,
+                    "samples_with_cpu": 40,
+                    "cpus": [{"cpu": 0, "samples": 20}, {"cpu": 1, "samples": 20}],
+                    "numa_locality": {
+                        "available_nodes": 1,
+                        "workers_observed_on_multiple_nodes": 0
+                    }
+                },
+                "counters": [{
+                    "metric": "cache_effects",
+                    "event": "cache-misses",
+                    "value": 71520,
+                    "unit": "events",
+                    "provenance": "Linux perf stat -x ,",
+                    "attribution": "process_wide",
+                    "caveat": "process-wide workload count includes non-Rayon threads"
+                }],
+                "unavailable": [{
+                    "metric": "false_sharing",
+                    "reason": "perf c2c/HITM evidence was not collected"
+                }]
+            })),
+            ..Diagnostics::default()
+        };
+        let mut text = String::new();
+        diagnostics.write_text(&mut text);
+        assert!(
+            text.contains(
+                "hardware 71520 events cache-misses [process-wide] via Linux perf stat -x ,"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("unavailable false_sharing: perf c2c/HITM evidence was not collected"),
+            "{text}"
+        );
+        assert!(!text.contains("String("), "{text}");
+        assert!(!text.contains("\"events\""), "{text}");
     }
 }
