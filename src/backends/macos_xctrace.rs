@@ -544,6 +544,30 @@ fn summarize_cpu(
         &layout.flamegraph_svg(),
         crate::flamegraph::INFERNO_DEFAULT_TITLE,
     )?;
+    let mut rayon = cpu.rayon;
+    if let Some(summary) = rayon.as_mut().and_then(|rayon| rayon.hardware.as_mut()) {
+        let cpus: std::collections::BTreeSet<_> =
+            summary.cpus.iter().map(|sample| sample.cpu).collect();
+        let topology = std::collections::BTreeMap::from([(0, cpus)]);
+        let locality = crate::summary::rayon_hardware::map_numa_locality(
+            summary,
+            &topology,
+            "macOS CPU profile core IDs (UMA)",
+            true,
+        );
+        summary.numa_locality = Some(locality);
+        summary.unavailable.retain(|item| {
+            item.metric != crate::summary::rayon_hardware::HardwareMetric::NumaLocality
+        });
+        summary
+            .unavailable
+            .push(crate::summary::rayon_hardware::UnavailableHardwareMetric {
+            metric: crate::summary::rayon_hardware::HardwareMetric::NumaLocality,
+            reason:
+                "UMA CPU residency observed; memory-access node locality counters are not available"
+                    .into(),
+        });
+    }
     let profile = crate::summary::xctrace::CpuSummary::new(
         &cpu.profile,
         &cpu.folded,
@@ -552,7 +576,7 @@ fn summarize_cpu(
         cpu.missing,
         cpu.count_name,
     )
-    .with_rayon(cpu.rayon);
+    .with_rayon(rayon);
     let mut summary_text = profile.text();
     let mut summary_json = serde_json::to_value(&profile)?;
     if kind == ProfileKind::Async {

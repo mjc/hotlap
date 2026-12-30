@@ -2,6 +2,7 @@ pub mod async_runtime;
 pub mod async_scope;
 pub mod capabilities;
 pub mod fake;
+pub(crate) mod hardware_counters;
 pub mod heaptrack;
 pub mod hstl;
 pub mod linux_perf;

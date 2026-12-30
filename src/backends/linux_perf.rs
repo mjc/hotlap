@@ -668,7 +668,23 @@ fn write_profile_summary(
             let hardware = rows
                 .placement
                 .finish(crate::summary::rayon_hardware::CpuPlacementSource::LinuxPerf);
+            let mut hardware = hardware;
             if hardware.sampled_workers > 0 {
+                if let Ok(topology) = crate::summary::rayon_hardware::read_linux_numa_topology(
+                    Path::new("/sys/devices/system/node"),
+                ) {
+                    let locality = crate::summary::rayon_hardware::map_numa_locality(
+                        &hardware,
+                        &topology,
+                        "/sys/devices/system/node",
+                        topology.len() == 1,
+                    );
+                    hardware.numa_locality = Some(locality);
+                    hardware.unavailable.retain(|entry| {
+                        entry.metric != crate::summary::rayon_hardware::HardwareMetric::NumaLocality
+                    });
+                    hardware.unavailable.push(crate::summary::rayon_hardware::UnavailableHardwareMetric { metric: crate::summary::rayon_hardware::HardwareMetric::NumaLocality, reason: "CPU execution-node residency observed; local versus remote memory access counters were not collected".into() });
+                }
                 report.hardware = Some(hardware);
             }
             let workers = render_rayon_worker_folded(&rows.stacks)?;

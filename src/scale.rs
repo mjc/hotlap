@@ -429,7 +429,7 @@ fn render_json(
                 "scheduler": requested(detailed),
                 "allocations": requested(detailed && args.heap),
                 "context_switches": requested(detailed),
-                "hardware_counters": requested(detailed && args.hardware),
+                "hardware_counters": if detailed && args.hardware {"see per-metric measured and unavailable evidence in diagnostics"} else {"not_collected"},
                 "requested_pool_size": "RAYON_NUM_THREADS environment variable",
                 "observed_pool_size": if detailed {"separate runtime profiles only"} else {"unverified"},
                 "directory":args.diagnostics,

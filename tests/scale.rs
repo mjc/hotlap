@@ -142,6 +142,28 @@ fn scale_rejects_invalid_comparison_without_running_a_command() {
     assert_eq!(runner.commands.lock().unwrap().len(), 0);
 }
 
+#[test]
+fn scale_json_marks_hardware_evidence_not_collected_when_not_requested() {
+    let runner = RecordingRunner::default();
+    let output = hotlap::run_parsed_cli_with_runner(
+        parsed(&[
+            "hotlap",
+            "scale",
+            "--threads",
+            "1",
+            "--trials",
+            "1",
+            "--json",
+            "--",
+            "fixture",
+        ]),
+        &runner,
+    )
+    .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(report["evidence"]["hardware_counters"], "not_collected");
+}
+
 #[derive(Default)]
 struct PoolRunner {
     commands: Mutex<Vec<CommandSpec>>,

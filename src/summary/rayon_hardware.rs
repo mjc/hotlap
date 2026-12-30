@@ -1,9 +1,7 @@
 //! Hardware and locality observations backed by per-sample CPU placement.
 //!
-//! CPU IDs and core IDs establish where samples ran, not NUMA-node locality,
-//! cache behavior, memory bandwidth, or false sharing. Those require topology
-//! and counter sources that current Linux perf and macOS CPU captures do not
-//! retain.
+//! CPU placement is kept separate from memory-access locality and hardware
+//! counters: the latter require independent platform evidence.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +15,8 @@ pub enum CpuPlacementSource {
     LinuxPerf,
     /// `core`, `thread/tid`, and `sample-time` from an xctrace CPU sample.
     MacosXctrace,
+    /// No native CPU-placement backend is available.
+    Unsupported,
 }
 
 impl CpuPlacementSource {
@@ -25,6 +25,7 @@ impl CpuPlacementSource {
         match self {
             Self::LinuxPerf => "linux perf",
             Self::MacosXctrace => "macOS xctrace",
+            Self::Unsupported => "unsupported platform",
         }
     }
 }
@@ -42,7 +43,52 @@ pub struct RayonHardwareSummary {
     /// changes, not an exact scheduler migration count.
     pub workers_observed_on_multiple_cpus: usize,
     pub observed_cpu_change_lower_bound: u64,
+    #[serde(skip)]
+    pub(crate) ordered_cpu_transitions: Vec<(u32, u64, u32, u32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numa_locality: Option<NumaLocalitySummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub counters: Vec<HardwareCounterMeasurement>,
     pub unavailable: Vec<UnavailableHardwareMetric>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NumaLocalitySummary {
+    pub topology_source: String,
+    pub available_nodes: usize,
+    pub is_uma: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_topology: Option<String>,
+    pub nodes: Vec<NumaNodeSampleCount>,
+    pub workers_observed_on_multiple_nodes: usize,
+    pub observed_node_change_lower_bound: u64,
+    pub attribution_limit: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NumaNodeSampleCount {
+    pub node: u32,
+    pub samples: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HardwareCounterMeasurement {
+    pub metric: HardwareMetric,
+    pub event: String,
+    pub value: u64,
+    pub unit: String,
+    pub provenance: String,
+    pub attribution: CounterAttribution,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caveat: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CounterAttribution {
+    PerRayonWorker,
+    ProcessWide,
+    SystemWide,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -72,6 +118,7 @@ pub struct UnavailableHardwareMetric {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HardwareMetric {
+    Migrations,
     NumaLocality,
     CacheEffects,
     MemoryBandwidth,
@@ -94,6 +141,7 @@ pub(crate) struct RayonCpuPlacementAccumulator {
     cpu_counts: BTreeMap<u32, u64>,
     workers: BTreeMap<(u32, u64), WorkerPlacement>,
     samples_without_time: u64,
+    transitions: BTreeMap<(u32, u64), Vec<(u32, u32)>>,
 }
 
 impl RayonCpuPlacementAccumulator {
@@ -118,6 +166,10 @@ impl RayonCpuPlacementAccumulator {
                 if time > previous_time {
                     if worker.previous_cpu != Some(cpu) {
                         worker.changes = worker.changes.map(|count| count.saturating_add(1));
+                        self.transitions
+                            .entry((pid, tid))
+                            .or_default()
+                            .push((worker.previous_cpu.unwrap_or(cpu), cpu));
                     }
                 } else {
                     worker.changes = None;
@@ -156,14 +208,24 @@ impl RayonCpuPlacementAccumulator {
                 }
             })
             .collect::<Vec<_>>();
-        build_summary(
+        let transitions = self
+            .transitions
+            .into_iter()
+            .flat_map(|((pid, tid), rows)| {
+                rows.into_iter().map(move |(from, to)| (pid, tid, from, to))
+            })
+            .collect();
+        let mut summary = build_summary(
             source,
             self.cpu_counts,
             workers,
             self.samples_without_time,
             observed_cpu_change_lower_bound,
             workers_observed_on_multiple_cpus,
-        )
+        );
+        summary.numa_locality = None;
+        summary.ordered_cpu_transitions = transitions;
+        summary
     }
 }
 
@@ -187,7 +249,11 @@ fn build_summary(
         workers,
         workers_observed_on_multiple_cpus,
         observed_cpu_change_lower_bound,
+        ordered_cpu_transitions: Vec::new(),
+        numa_locality: None,
+        counters: Vec::new(),
         unavailable: vec![
+            UnavailableHardwareMetric { metric: HardwareMetric::Migrations, reason: "CPU placement changes are lower bounds; exact scheduler migration counters were not collected".to_owned() },
             UnavailableHardwareMetric {
                 metric: HardwareMetric::NumaLocality,
                 reason: "capture records CPU/core placement but no CPU-to-NUMA-node topology or memory-node access data".to_owned(),
@@ -205,6 +271,136 @@ fn build_summary(
                 reason: "capture has no cache-line ownership or coherence evidence".to_owned(),
             },
         ],
+    }
+}
+
+impl RayonHardwareSummary {
+    /// Attach a measured counter without treating unrelated events as evidence
+    /// for another metric.
+    pub fn attach_counter(&mut self, counter: HardwareCounterMeasurement) {
+        let metric = counter.metric;
+        self.counters.push(counter);
+        self.unavailable.retain(|entry| entry.metric != metric);
+    }
+}
+
+/// Parse Linux node cpulists such as `0-5,12-17`.
+///
+/// # Errors
+/// Returns a message for malformed CPU IDs, ranges or empty entries.
+pub fn parse_cpu_list(input: &str) -> Result<BTreeSet<u32>, String> {
+    let mut cpus = BTreeSet::new();
+    for part in input.trim().split(',') {
+        if part.is_empty() {
+            return Err("empty CPU range".into());
+        }
+        let (start, end) = part.split_once('-').map_or((part, part), |(a, b)| (a, b));
+        let start = start.parse::<u32>().map_err(|_| "invalid CPU number")?;
+        let end = end.parse::<u32>().map_err(|_| "invalid CPU range end")?;
+        if end < start || end - start > 1_000_000 {
+            return Err("invalid CPU range".into());
+        }
+        cpus.extend(start..=end);
+    }
+    Ok(cpus)
+}
+
+/// Read topology from a caller supplied sysfs root for deterministic tests.
+///
+/// # Errors
+/// Returns a message when sysfs cannot be read or has no populated nodes.
+pub fn read_linux_numa_topology(
+    root: &std::path::Path,
+) -> Result<BTreeMap<u32, BTreeSet<u32>>, String> {
+    let mut nodes = BTreeMap::new();
+    for entry in std::fs::read_dir(root).map_err(|e| format!("cannot read NUMA topology: {e}"))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let Some(number) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("node"))
+            .and_then(|id| id.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let cpulist = std::fs::read_to_string(entry.path().join("cpulist")).map_err(|e| {
+            format!(
+                "cannot read {}: {e}",
+                entry.path().join("cpulist").display()
+            )
+        })?;
+        let cpus = parse_cpu_list(&cpulist)?;
+        if !cpus.is_empty() {
+            nodes.insert(number, cpus);
+        }
+    }
+    if nodes.is_empty() {
+        return Err("NUMA topology has no populated nodes".into());
+    }
+    Ok(nodes)
+}
+
+#[must_use]
+pub fn map_numa_locality(
+    summary: &RayonHardwareSummary,
+    topology: &BTreeMap<u32, BTreeSet<u32>>,
+    source: impl Into<String>,
+    is_uma: bool,
+) -> NumaLocalitySummary {
+    let mut node_samples = BTreeMap::<u32, u64>::new();
+    let cpu_node: BTreeMap<_, _> = topology
+        .iter()
+        .flat_map(|(node, cpus)| cpus.iter().map(move |cpu| (*cpu, *node)))
+        .collect();
+    for sample in &summary.cpus {
+        if let Some(node) = cpu_node.get(&sample.cpu) {
+            *node_samples.entry(*node).or_default() += sample.samples;
+        }
+    }
+    let mut multiple = 0;
+    for worker in &summary.workers {
+        let nodes: BTreeSet<_> = worker
+            .distinct_cpus
+            .iter()
+            .filter_map(|cpu| cpu_node.get(cpu))
+            .collect();
+        if nodes.len() > 1 {
+            multiple += 1;
+        }
+    }
+    let attribution_limit = "CPU execution-node residency does not establish memory-access node locality; memory-access counters are required".to_owned();
+    let ordered_node_changes = summary
+        .ordered_cpu_transitions
+        .iter()
+        .filter(|(_, _, from, to)| {
+            cpu_node
+                .get(from)
+                .zip(cpu_node.get(to))
+                .is_some_and(|(a, b)| a != b)
+        })
+        .count();
+    let ordered_node_changes = u64::try_from(ordered_node_changes).unwrap_or(u64::MAX);
+    let node_change_lower_bound = if summary
+        .workers
+        .iter()
+        .all(|worker| worker.observed_cpu_change_lower_bound.is_some())
+    {
+        ordered_node_changes
+    } else {
+        0
+    };
+    NumaLocalitySummary {
+        topology_source: source.into(),
+        available_nodes: topology.len(),
+        is_uma,
+        core_topology: None,
+        nodes: node_samples
+            .into_iter()
+            .map(|(node, samples)| NumaNodeSampleCount { node, samples })
+            .collect(),
+        workers_observed_on_multiple_nodes: multiple,
+        observed_node_change_lower_bound: node_change_lower_bound,
+        attribution_limit,
     }
 }
 
@@ -250,6 +446,50 @@ mod tests {
         let summary = RayonCpuPlacementAccumulator::new().finish(CpuPlacementSource::LinuxPerf);
         assert_eq!(summary.samples_with_cpu, 0);
         assert_eq!(summary.workers.len(), 0);
-        assert_eq!(summary.unavailable.len(), 4);
+        assert_eq!(summary.unavailable.len(), 5);
+    }
+
+    #[test]
+    fn parses_linux_cpu_lists_and_maps_cross_node_changes() {
+        use super::{map_numa_locality, parse_cpu_list};
+        use std::collections::{BTreeMap, BTreeSet};
+        assert_eq!(
+            parse_cpu_list("0-5,12-13,17").unwrap(),
+            BTreeSet::from([0, 1, 2, 3, 4, 5, 12, 13, 17])
+        );
+        let mut samples = RayonCpuPlacementAccumulator::new();
+        samples.record(1, 4, 1, Some(10));
+        samples.record(1, 4, 8, Some(20));
+        let summary = samples.finish(CpuPlacementSource::LinuxPerf);
+        let topology = BTreeMap::from([(0, BTreeSet::from([1, 2])), (1, BTreeSet::from([8, 9]))]);
+        let locality = map_numa_locality(&summary, &topology, "/sys/devices/system/node", false);
+        assert_eq!(locality.nodes.len(), 2);
+        assert_eq!(locality.workers_observed_on_multiple_nodes, 1);
+        assert_eq!(locality.observed_node_change_lower_bound, 1);
+        assert!(locality.attribution_limit.contains("memory-access"));
+    }
+
+    #[test]
+    fn reads_sysfs_topology_and_reports_missing_root() {
+        use super::read_linux_numa_topology;
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("node0")).unwrap();
+        std::fs::write(temp.path().join("node0/cpulist"), "0-3,8\n").unwrap();
+        assert_eq!(read_linux_numa_topology(temp.path()).unwrap()[&0].len(), 5);
+        assert!(read_linux_numa_topology(&temp.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn unordered_worker_samples_withhold_node_transition_bound() {
+        use super::map_numa_locality;
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut samples = RayonCpuPlacementAccumulator::new();
+        samples.record(1, 4, 1, Some(20));
+        samples.record(1, 4, 8, Some(10));
+        let summary = samples.finish(CpuPlacementSource::LinuxPerf);
+        let topology = BTreeMap::from([(0, BTreeSet::from([1])), (1, BTreeSet::from([8]))]);
+        let locality = map_numa_locality(&summary, &topology, "fixture", false);
+        assert_eq!(locality.workers_observed_on_multiple_nodes, 1);
+        assert_eq!(locality.observed_node_change_lower_bound, 0);
     }
 }

@@ -155,6 +155,7 @@ impl<R: CommandRunner> SizedRun<'_, R> {
 }
 
 impl Diagnostics {
+    #[allow(clippy::too_many_lines)]
     pub fn capture(
         args: &ScaleArgs,
         runner: &impl CommandRunner,
@@ -194,10 +195,79 @@ impl Diagnostics {
             };
             match scaled.profile(&dir.join("hardware"), options, &args.command) {
                 Ok(cpu) => {
+                    let artifact_dir = dir.join("hardware");
+                    let source = if cfg!(target_os = "macos") {
+                        crate::summary::rayon_hardware::CpuPlacementSource::MacosXctrace
+                    } else if cfg!(target_os = "linux") {
+                        crate::summary::rayon_hardware::CpuPlacementSource::LinuxPerf
+                    } else {
+                        crate::summary::rayon_hardware::CpuPlacementSource::Unsupported
+                    };
+                    let mut placement = cpu["rayon"]["hardware"]
+                        .as_object()
+                        .and_then(|_| {
+                            serde_json::from_value::<
+                                crate::summary::rayon_hardware::RayonHardwareSummary,
+                            >(cpu["rayon"]["hardware"].clone())
+                            .ok()
+                        })
+                        .unwrap_or_else(|| {
+                            crate::summary::rayon_hardware::RayonCpuPlacementAccumulator::new()
+                                .finish(source)
+                        });
+                    #[cfg(target_os = "linux")]
+                    crate::backends::hardware_counters::collect_linux(
+                        &scaled,
+                        &args.command,
+                        &artifact_dir,
+                        &mut placement,
+                    );
+                    #[cfg(target_os = "macos")]
+                    crate::backends::hardware_counters::collect_macos(
+                        &scaled,
+                        &args.command,
+                        &artifact_dir,
+                        &mut placement,
+                    );
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    crate::backends::hardware_counters::unsupported(
+                        &mut placement,
+                        std::env::consts::OS,
+                    );
+                    let placement = serde_json::to_value(placement).unwrap_or(Value::Null);
+                    let unavailable = placement["unavailable"].clone();
+                    let counters = placement["counters"].clone();
                     result.hardware = Some(serde_json::json!({
                         "sampled_weight":cpu["total_weight"].as_u64().or_else(||cpu["profile"]["weighted_samples"].as_u64()),
                         "unit": if cfg!(target_os="linux") {Value::from("cycles")} else {cpu["weight_unit"].clone()},
-                        "rayon_placement":cpu["rayon"]["hardware"],
+                        "rayon_placement":placement,
+                        "counters":counters,
+                        "unavailable":unavailable,
+                        "provenance":if cfg!(target_os="linux") {"Linux perf record and perf stat"} else {"macOS xctrace CPU Profiler and CPU Counters"},
+                        "attribution_limits":["CPU placement counts are samples, not utilization", "process-wide counters include non-Rayon threads", "CPU residency does not prove memory access locality"],
+                        "artifact_dir":artifact_dir,
+                    }));
+                }
+                Err(e) if !cfg!(any(target_os = "linux", target_os = "macos")) => {
+                    let mut summary =
+                        crate::summary::rayon_hardware::RayonCpuPlacementAccumulator::new().finish(
+                            crate::summary::rayon_hardware::CpuPlacementSource::Unsupported,
+                        );
+                    crate::backends::hardware_counters::unsupported(
+                        &mut summary,
+                        std::env::consts::OS,
+                    );
+                    let unavailable = summary.unavailable.clone();
+                    result.hardware = Some(serde_json::json!({
+                        "sampled_weight":Value::Null,
+                        "unit":"unavailable",
+                        "rayon_placement":summary,
+                        "counters":[],
+                        "unavailable":unavailable,
+                        "provenance":"no native hardware backend",
+                        "attribution_limits":["platform has no supported native CPU or hardware counter backend"],
+                        "artifact_dir":dir.join("hardware"),
+                        "capture_error":e.to_string(),
                     }));
                 }
                 Err(e) => result.errors.push(format!("hardware profile failed: {e}")),
@@ -247,6 +317,7 @@ impl Diagnostics {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn write_text(&self, out: &mut String) {
         use std::fmt::Write as _;
         if let Some(r) = &self.resources {
@@ -293,6 +364,58 @@ impl Diagnostics {
                 h["sampled_weight"],
                 h["unit"].as_str().unwrap_or("unknown unit")
             );
+            let placement = &h["rayon_placement"];
+            if !placement.is_null() {
+                let _ = writeln!(
+                    out,
+                    "  Rayon placement: {} workers, {} CPU samples across {} CPU/core IDs",
+                    placement["sampled_workers"],
+                    placement["samples_with_cpu"],
+                    placement["cpus"].as_array().map_or(0, Vec::len),
+                );
+            }
+            if let Some(locality) = h
+                .pointer("/rayon_placement/numa_locality")
+                .filter(|v| !v.is_null())
+            {
+                let _ = writeln!(
+                    out,
+                    "  NUMA/UMA: {} node(s), {} workers observed across nodes",
+                    locality["available_nodes"], locality["workers_observed_on_multiple_nodes"]
+                );
+            }
+            if let Some(counters) = h["counters"].as_array() {
+                for counter in counters {
+                    let scope = match counter["attribution"].as_str().unwrap_or("unknown") {
+                        "per_rayon_worker" => "per-Rayon-worker",
+                        "process_wide" => "process-wide",
+                        "system_wide" => "system-wide",
+                        other => other,
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  hardware {} {} {} [{}] via {}",
+                        counter["value"],
+                        counter["unit"],
+                        counter["event"],
+                        scope,
+                        counter["provenance"].as_str().unwrap_or("unknown")
+                    );
+                    if let Some(caveat) = counter["caveat"].as_str() {
+                        let _ = writeln!(out, "    caveat: {caveat}");
+                    }
+                }
+            }
+            if let Some(unavailable) = h["unavailable"].as_array() {
+                for item in unavailable.iter().take(5) {
+                    let _ = writeln!(
+                        out,
+                        "  unavailable {:?}: {}",
+                        item["metric"],
+                        item["reason"].as_str().unwrap_or("unavailable")
+                    );
+                }
+            }
         }
         for message in &self.errors {
             let _ = writeln!(out, "  {}", crate::folded::printable_field(message));

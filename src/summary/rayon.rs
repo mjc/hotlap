@@ -817,6 +817,7 @@ fn build_worker_balance(
 /// Renders a human-readable Rayon summary section with external strings
 /// sanitized via [`printable_field`].
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn render_rayon_summary_text(summary: &RayonProfileSummary, unit: &str) -> String {
     let unit = printable_field(unit);
     let mut out = String::new();
@@ -893,6 +894,47 @@ pub fn render_rayon_summary_text(summary: &RayonProfileSummary, unit: &str) -> S
         }
         for cpu in &hardware.cpus {
             let _ = writeln!(out, "    CPU/core {}: {} samples", cpu.cpu, cpu.samples);
+        }
+        if let Some(locality) = &hardware.numa_locality {
+            let _ = writeln!(
+                out,
+                "    topology: {} ({} node(s){}); {} workers sampled across nodes",
+                printable_field(&locality.topology_source),
+                locality.available_nodes,
+                if locality.is_uma { ", UMA" } else { "" },
+                locality.workers_observed_on_multiple_nodes
+            );
+            for node in &locality.nodes {
+                let _ = writeln!(
+                    out,
+                    "    NUMA node {}: {} CPU samples",
+                    node.node, node.samples
+                );
+            }
+            let _ = writeln!(
+                out,
+                "    locality limit: {}",
+                printable_field(&locality.attribution_limit)
+            );
+        }
+        for counter in &hardware.counters {
+            let scope = match counter.attribution {
+                super::rayon_hardware::CounterAttribution::PerRayonWorker => "per-Rayon-worker",
+                super::rayon_hardware::CounterAttribution::ProcessWide => "process-wide",
+                super::rayon_hardware::CounterAttribution::SystemWide => "system-wide",
+            };
+            let _ = writeln!(
+                out,
+                "    counter {:?} {} {} [{}], via {}",
+                counter.metric,
+                counter.value,
+                printable_field(&counter.unit),
+                scope,
+                printable_field(&counter.provenance)
+            );
+            if let Some(caveat) = &counter.caveat {
+                let _ = writeln!(out, "      caveat: {}", printable_field(caveat));
+            }
         }
         for unavailable in &hardware.unavailable {
             let _ = writeln!(
