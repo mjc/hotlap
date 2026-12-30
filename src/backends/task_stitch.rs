@@ -48,6 +48,7 @@ const TAG_TID_DEF: u8 = 5;
 const TAG_TERMINATE: u8 = 6;
 const TAG_POLL_CHUNK_16: u8 = 7;
 const TAG_SUMMARY_SNAPSHOT: u8 = 8;
+const TAG_RAYON_LABEL_DEF: u8 = 9;
 
 const DURATION_OVERFLOW_BIT: u32 = 1_u32 << 31;
 const MAX_BLOCK_POLLS: u16 = 4_096;
@@ -958,6 +959,9 @@ struct PollChunk16<'a> {
 
 trait StitchSink {
     fn define_binary_label(&mut self, label: &str);
+    fn define_rayon_label(&mut self, label: &str) {
+        self.define_binary_label(label);
+    }
     fn define_binary_tid(&mut self, tid: u64);
     fn on_binary_poll(
         &mut self,
@@ -1134,10 +1138,15 @@ fn decode_hstl_label_def<R: Read>(
             format!("invalid UTF-8 in HSTL label at offset {}: {err}", *offset),
         )
     })?;
-    if text.starts_with("[span] ") {
-        meta.provenance_flags |= HSTL_FLAG_TRACING_SPANS;
+    if r.slice(1)[0] == TAG_RAYON_LABEL_DEF {
+        meta.provenance_flags |= HSTL_FLAG_RAYON_JOBS;
+        sink.define_rayon_label(text);
+    } else {
+        if text.starts_with("[span] ") {
+            meta.provenance_flags |= HSTL_FLAG_TRACING_SPANS;
+        }
+        sink.define_binary_label(text);
     }
-    sink.define_binary_label(text);
     r.consume(total);
     *label_count += 1;
     *offset += total as u64;
@@ -1543,7 +1552,7 @@ fn stream_hstl_body<R: Read>(
             TAG_POLL_WIDE => {
                 decode_hstl_wide_poll(&mut r, &mut offset, label_count, &mut meta, sink)?
             }
-            TAG_LABEL_DEF => {
+            TAG_LABEL_DEF | TAG_RAYON_LABEL_DEF => {
                 decode_hstl_label_def(&mut r, &mut offset, &mut label_count, &mut meta, sink)?
             }
             TAG_TID_DEF => decode_hstl_tid_def(&mut r, &mut offset, &mut tids, &mut meta, sink)?,
@@ -3298,6 +3307,7 @@ pub fn analyze_stitch_jsonl(
 #[allow(clippy::struct_excessive_bools)] // Independent stream status and provenance flags.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) struct IntervalSweep {
+    pub mixed: Option<MixedActivity>,
     pub min_start_ns: u128,
     pub max_end_ns: u128,
     pub interval_count: usize,
@@ -3326,11 +3336,85 @@ pub(super) struct IntervalSweep {
     pub has_rayon_jobs: bool,
 }
 
+/// Wall-clock unions of instrumented intervals. Activity is not CPU time.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub(super) struct MixedActivity {
+    pub tokio_active_ns: u128,
+    pub rayon_active_ns: u128,
+    pub concurrent_ns: u128,
+    pub peak_concurrent_workers: usize,
+    pub peak_window_unix_ns: Option<[u128; 2]>,
+    pub concurrent_windows: usize,
+    pub shared_thread_ns: u128,
+}
+
+// Keep both depths per OS thread. Nested jobs in a poll on the same thread
+// cannot establish competition between workers.
+#[derive(Default)]
+struct RuntimeDepth {
+    depths: [usize; 2],
+}
+
+#[derive(Default)]
+struct MixedSweep {
+    active: [usize; 2],
+    shared: usize,
+    concurrent: bool,
+    activity: MixedActivity,
+}
+
+impl MixedSweep {
+    fn apply(&mut self, thread: &mut RuntimeDepth, event: SweepEvent) {
+        let index = usize::from(event.rayon);
+        let other = thread.depths[1 - index] > 0;
+        let depth = &mut thread.depths[index];
+        if event.delta > 0 {
+            if *depth == 0 {
+                self.active[index] += 1;
+                self.shared += usize::from(other);
+            }
+            *depth += 1;
+        } else {
+            *depth -= 1;
+            if *depth == 0 {
+                self.active[index] -= 1;
+                self.shared -= usize::from(other);
+            }
+        }
+    }
+
+    fn observe(&mut self, start: u128, ns: u128) {
+        let [tokio, rayon] = self.active;
+        let a = &mut self.activity;
+        if tokio > 0 {
+            a.tokio_active_ns += ns;
+        }
+        if rayon > 0 {
+            a.rayon_active_ns += ns;
+        }
+        if self.shared > 0 {
+            a.shared_thread_ns += ns;
+        }
+        let concurrent = tokio > self.shared && rayon > self.shared;
+        if concurrent {
+            a.concurrent_ns += ns;
+            a.concurrent_windows += usize::from(!self.concurrent);
+            let distinct = tokio + rayon - self.shared;
+            if distinct > a.peak_concurrent_workers {
+                a.peak_concurrent_workers = distinct;
+                a.peak_window_unix_ns = Some([start, start + ns]);
+            }
+        }
+        self.concurrent = concurrent;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SweepEvent {
     ts_ns: u128,
     tid_idx: u32,
     delta: i8,
+    rayon: bool,
 }
 
 impl SweepEvent {
@@ -3344,6 +3428,7 @@ impl SweepEvent {
 }
 
 struct IntervalSweepSink {
+    rayon_labels: Vec<bool>,
     max_intervals: usize,
     sweep_intervals: usize,
     events: Vec<SweepEvent>,
@@ -3366,6 +3451,7 @@ struct IntervalSweepSink {
 impl IntervalSweepSink {
     fn new(max_intervals: usize) -> Self {
         Self {
+            rayon_labels: Vec::new(),
             max_intervals,
             sweep_intervals: 0,
             events: Vec::new(),
@@ -3386,7 +3472,7 @@ impl IntervalSweepSink {
         }
     }
 
-    fn push_interval(&mut self, tid: u64, start_ns: u128, end_ns: u128) {
+    fn push_interval(&mut self, tid: u64, start_ns: u128, end_ns: u128, rayon: bool) {
         self.interval_count += 1;
         self.min_start_ns = Some(self.min_start_ns.map_or(start_ns, |old| old.min(start_ns)));
         self.max_end_ns = Some(self.max_end_ns.map_or(end_ns, |old| old.max(end_ns)));
@@ -3418,22 +3504,24 @@ impl IntervalSweepSink {
         self.events.push(SweepEvent {
             ts_ns: start_ns,
             tid_idx,
+            rayon,
             delta: 1,
         });
         self.events.push(SweepEvent {
             ts_ns: end_ns,
             tid_idx,
+            rayon,
             delta: -1,
         });
         self.sweep_intervals += 1;
     }
 
-    fn finish(mut self, meta: &StreamMeta) -> IntervalSweep {
+    fn summary(&self, meta: &StreamMeta) -> IntervalSweep {
         let flags = self.provenance_flags | meta.provenance_flags;
         let has_rayon_jobs = flags & HSTL_FLAG_RAYON_JOBS != 0;
         let has_runtime_hooks =
             flags & HSTL_FLAG_RUNTIME_HOOKS != 0 || (self.spawn_events > 0 && !has_rayon_jobs);
-        let mut sweep = IntervalSweep {
+        IntervalSweep {
             min_start_ns: self.min_start_ns.unwrap_or(0),
             max_end_ns: self.max_end_ns.unwrap_or(0),
             interval_count: self.interval_count,
@@ -3451,7 +3539,11 @@ impl IntervalSweepSink {
             has_runtime_hooks,
             has_rayon_jobs,
             ..IntervalSweep::default()
-        };
+        }
+    }
+
+    fn finish(mut self, meta: &StreamMeta) -> IntervalSweep {
+        let mut sweep = self.summary(meta);
         if self.sweep_limit_hit || self.events.is_empty() {
             return sweep;
         }
@@ -3465,9 +3557,23 @@ impl IntervalSweepSink {
         let mut nested_tids = 0_usize;
         let mut in_idle = false;
 
+        let typed = self.rayon_labels.contains(&true)
+            && (sweep.has_runtime_hooks || sweep.has_instrumented_futures)
+            && !sweep.has_summary_snapshot
+            && !sweep.truncated_tail_dropped
+            && sweep.spawn_events == sweep.terminate_events
+            && !sweep.has_tracing_spans
+            && sweep.skipped_reversed_intervals == 0;
+        let mut depths: Vec<_> = (0..if typed { sweep.distinct_workers } else { 0 })
+            .map(|_| RuntimeDepth::default())
+            .collect();
+        let mut mixed = MixedSweep::default();
         for ev in self.events {
             let seg = ev.ts_ns.saturating_sub(prev_ts);
             if seg > 0 {
+                if typed {
+                    mixed.observe(prev_ts, seg);
+                }
                 if nested_tids > 0 {
                     sweep.same_worker_overlap_ns = sweep.same_worker_overlap_ns.saturating_add(seg);
                 }
@@ -3496,6 +3602,9 @@ impl IntervalSweepSink {
                 prev_ts = ev.ts_ns;
             }
 
+            if typed {
+                mixed.apply(&mut depths[ev.tid_idx as usize], ev);
+            }
             let count = &mut self.active_per_tid[ev.tid_idx as usize];
             if ev.delta > 0 {
                 if *count == 0 {
@@ -3520,12 +3629,18 @@ impl IntervalSweepSink {
                 }
             }
         }
+        sweep.mixed = typed.then_some(mixed.activity);
         sweep
     }
 }
 
 impl StitchSink for IntervalSweepSink {
+    fn define_rayon_label(&mut self, _: &str) {
+        self.rayon_labels.push(true);
+    }
+
     fn define_binary_label(&mut self, label: &str) {
+        self.rayon_labels.push(false);
         if label.starts_with("[span] ") {
             self.provenance_flags |= HSTL_FLAG_TRACING_SPANS;
         }
@@ -3543,9 +3658,14 @@ impl StitchSink for IntervalSweepSink {
         start_ns: u128,
         dur_ns: u64,
         _task_id: u64,
-        _bin_label_id: usize,
+        bin_label_id: usize,
     ) {
-        self.push_interval(tid, start_ns, start_ns.saturating_add(u128::from(dur_ns)));
+        self.push_interval(
+            tid,
+            start_ns,
+            start_ns.saturating_add(u128::from(dur_ns)),
+            self.rayon_labels[bin_label_id],
+        );
     }
 
     fn on_binary_poll_chunk_16(&mut self, chunk: &PollChunk16<'_>) -> io::Result<()> {
@@ -3582,7 +3702,12 @@ impl StitchSink for IntervalSweepSink {
                     chunk.header.ticks_to_ns_u64(dur_ticks),
                 )
             };
-            self.push_interval(tid, start_ns, start_ns.saturating_add(u128::from(dur_ns)));
+            self.push_interval(
+                tid,
+                start_ns,
+                start_ns.saturating_add(u128::from(dur_ns)),
+                self.rayon_labels[bin_label_id],
+            );
         }
         Ok(())
     }
@@ -3620,7 +3745,7 @@ impl StitchSink for IntervalSweepSink {
                 if label.starts_with("[span] ") {
                     self.provenance_flags |= HSTL_FLAG_TRACING_SPANS;
                 }
-                self.push_interval(tid, start_ns, end_ns);
+                self.push_interval(tid, start_ns, end_ns, false);
             }
         }
     }
@@ -4541,6 +4666,43 @@ mod tests {
         assert!(default_json.get("has_instrumented_futures").is_none());
         assert!(default_json.get("has_tracing_spans").is_none());
         assert!(default_json.get("has_runtime_hooks").is_none());
+    }
+
+    #[test]
+    fn typed_jobs_separate_same_named_futures_and_exclude_same_thread_nesting() {
+        let mut log = hstl_v2_header(100, 1, 1);
+        log[5] = HSTL_FLAG_INSTRUMENTED_FUTURES | HSTL_FLAG_RAYON_JOBS;
+        push_hstl_label(&mut log, 0, "same");
+        let tag = log.len();
+        push_hstl_label(&mut log, 1, "same");
+        log[tag] = TAG_RAYON_LABEL_DEF;
+        push_hstl_tid(&mut log, 0, 7);
+        push_hstl_tid(&mut log, 1, 8);
+        push_hstl_poll_compact(&mut log, 0, 0, 20, 1, 0);
+        push_hstl_poll_chunk_16(&mut log, 1, 20, &[(0, 10, 1, 1)]);
+        let activity = |bytes: &[u8]| {
+            sweep_stitch_reader(Cursor::new(bytes), 16)
+                .unwrap()
+                .mixed
+                .unwrap()
+        };
+        assert_eq!(activity(&log).concurrent_ns, 0);
+        push_hstl_poll_compact(&mut log, 0, 1, 5, 2, 0);
+        assert_eq!(activity(&log).shared_thread_ns, 5);
+        assert_eq!(activity(&log).concurrent_ns, 0);
+        push_hstl_poll_chunk_16(&mut log, 1, 10, &[(0, 5, 2, 1), (6, 4, 3, 1)]);
+        let a = activity(&log);
+        assert_eq!((a.tokio_active_ns, a.rayon_active_ns), (20, 24));
+        assert_eq!((a.concurrent_ns, a.concurrent_windows), (9, 2));
+        assert_eq!(a.peak_window_unix_ns, Some([110, 115]));
+        assert_eq!(a.peak_concurrent_workers, 2);
+        log[tag] = TAG_LABEL_DEF;
+        assert!(
+            sweep_stitch_reader(Cursor::new(&log), 16)
+                .unwrap()
+                .mixed
+                .is_none()
+        );
     }
 
     #[test]

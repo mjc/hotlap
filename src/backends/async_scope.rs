@@ -301,7 +301,7 @@ impl AsyncInstrumentationInfo {
                 warnings.push("Rayon covers only instrumented jobs. Busy time includes waits inside those jobs. Queue depth counts pending external submissions through the wrapper. Only the optional scheduler trace observes parks and steals.".to_owned());
                 if self.runtime == "mixed" {
                     warnings.push(
-                        "This capture combines Rayon and Tokio. Their activity may overlap."
+                        "Tokio polls and Rayon jobs share one timeline. See the parallelism report for measured overlap when available."
                             .to_owned(),
                     );
                 }

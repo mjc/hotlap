@@ -81,6 +81,9 @@ const HSTL_FLAG_TRACING_SPANS: u8 = 1 << 1;
 const HSTL_FLAG_RUNTIME_HOOKS: u8 = 1 << 2;
 
 const TAG_LABEL_DEF: u8 = 1;
+// Typed definitions keep provenance out of the hot poll path. The payload
+// matches LABEL_DEF, including when a future and job share a display label.
+const TAG_RAYON_LABEL_DEF: u8 = 9;
 const TAG_POLL_WIDE: u8 = 3;
 #[cfg(any(
     feature = "rayon-jobs",
@@ -526,6 +529,7 @@ impl InProcessSummary {
 
 struct BinaryRegistry {
     labels: HashMap<Box<str>, u32>,
+    rayon_labels: HashMap<Box<str>, u32>,
     label_is_default: Vec<bool>,
     next_label_id: u32,
     tids: HashMap<u64, u16>,
@@ -536,6 +540,7 @@ impl BinaryRegistry {
     fn new() -> Self {
         Self {
             labels: HashMap::new(),
+            rayon_labels: HashMap::new(),
             label_is_default: Vec::new(),
             next_label_id: 0,
             tids: HashMap::new(),
@@ -924,9 +929,18 @@ impl SharedSink {
     /// while holding `self.registry` so no thread can flush a record referencing `label_id`
     /// before its definition appears in the file.
     fn intern_label(&self, label: &str) -> Option<u32> {
+        self.intern_typed_label(label, TAG_LABEL_DEF)
+    }
+
+    fn intern_typed_label(&self, label: &str, tag: u8) -> Option<u32> {
         let clamped = clamp_utf8_len(label, usize::from(u16::MAX));
         let mut reg = self.registry.lock().ok()?;
-        if let Some(&id) = reg.labels.get(clamped) {
+        let labels = if tag == TAG_RAYON_LABEL_DEF {
+            &reg.rayon_labels
+        } else {
+            &reg.labels
+        };
+        if let Some(&id) = labels.get(clamped) {
             return Some(id);
         }
         if reg.next_label_id == u32::MAX {
@@ -935,7 +949,7 @@ impl SharedSink {
         let id = reg.next_label_id;
         let len_u16 = u16::try_from(clamped.len()).ok()?;
         let mut hdr = [0_u8; 7];
-        hdr[0] = TAG_LABEL_DEF;
+        hdr[0] = tag;
         hdr[1..5].copy_from_slice(&id.to_le_bytes());
         hdr[5..7].copy_from_slice(&len_u16.to_le_bytes());
         {
@@ -948,7 +962,12 @@ impl SharedSink {
         reg.next_label_id += 1;
         reg.label_is_default
             .push(is_default_location_label(clamped));
-        reg.labels.insert(Box::from(clamped), id);
+        let labels = if tag == TAG_RAYON_LABEL_DEF {
+            &mut reg.rayon_labels
+        } else {
+            &mut reg.labels
+        };
+        labels.insert(Box::from(clamped), id);
         Some(id)
     }
 
@@ -2157,7 +2176,7 @@ mod tests {
         let mut pos = HSTL_HEADER_LEN;
         while pos < bytes.len() {
             match bytes[pos] {
-                TAG_LABEL_DEF => {
+                TAG_LABEL_DEF | TAG_RAYON_LABEL_DEF => {
                     let id = u32::from_le_bytes(bytes[pos + 1..pos + 5].try_into().unwrap());
                     let len = usize::from(u16::from_le_bytes(
                         bytes[pos + 5..pos + 7].try_into().unwrap(),
@@ -2477,6 +2496,26 @@ mod tests {
         assert_eq!(decoded.polls.len(), 2);
         assert_eq!(decoded.flags, HSTL_FLAG_INSTRUMENTED_FUTURES);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "rayon-jobs")]
+    #[test]
+    fn identical_job_and_future_names_keep_distinct_label_ids() {
+        let dir = unique_temp_dir("mixed-labels");
+        let path = dir.join("stitch.hstl");
+        let recorder = TaskStitchRecorder::to_path(&path).unwrap();
+        let job = recorder.rayon_job_label("same").unwrap();
+        job.run(1, || {});
+        let mut future = std::pin::pin!(recorder.instrument("same", async {}));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(future.as_mut().poll(&mut cx).is_ready());
+        recorder.flush().unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let log = decode_hstl_v2(&bytes);
+        assert_eq!(log.labels, ["same", "same"]);
+        assert_eq!(bytes[32], TAG_RAYON_LABEL_DEF);
+        assert_eq!(log.polls.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(feature = "rayon-jobs")]

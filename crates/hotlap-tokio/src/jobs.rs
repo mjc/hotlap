@@ -26,7 +26,9 @@ impl TaskStitchRecorder {
         Some(JobLabel {
             sink: Arc::clone(&self.sink),
             alive: Arc::clone(&self.alive),
-            id: self.sink.intern_label(label)?,
+            id: self
+                .sink
+                .intern_typed_label(label, super::TAG_RAYON_LABEL_DEF)?,
             lifecycle: self.lifecycle_events,
         })
     }

@@ -1,0 +1,309 @@
+//! Keep diagnostic launches separate from timing. Each goes through the normal
+//! profile backend so retained recordings can be analyzed independently.
+use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
+
+use clap::Parser;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::backends::BackendResult;
+use crate::cli::{Cli, ScaleArgs};
+use crate::process::{CommandOutput, CommandRunner, CommandSpec};
+use crate::tools::{ResolvedTool, ToolSpec};
+
+#[derive(Debug, Default, Serialize)]
+pub(super) struct Diagnostics {
+    pub pools: BTreeMap<String, usize>,
+    pub resources: Option<Resources>,
+    pub parallelism: Option<Value>,
+    pub heap: Option<Value>,
+    pub hardware: Option<Value>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct Resources {
+    pub user_cpu_us: u64,
+    pub system_cpu_us: u64,
+    pub voluntary_switches: u64,
+    pub involuntary_switches: u64,
+}
+
+impl Resources {
+    #[cfg(unix)]
+    fn snapshot() -> Option<Self> {
+        fn micros(value: libc::timeval) -> Option<u64> {
+            u64::try_from(value.tv_sec)
+                .ok()?
+                .checked_mul(1_000_000)?
+                .checked_add(u64::try_from(value.tv_usec).ok()?)
+        }
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        // SAFETY: usage is aligned writable storage for exactly one rusage.
+        // The syscall does not retain the pointer and initializes it on success.
+        if unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, usage.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: getrusage succeeded above.
+        let usage = unsafe { usage.assume_init() };
+        Some(Self {
+            user_cpu_us: micros(usage.ru_utime)?,
+            system_cpu_us: micros(usage.ru_stime)?,
+            voluntary_switches: usage.ru_nvcsw.try_into().ok()?,
+            involuntary_switches: usage.ru_nivcsw.try_into().ok()?,
+        })
+    }
+    #[cfg(not(unix))]
+    fn snapshot() -> Option<Self> {
+        None
+    }
+
+    fn since(self, start: &Self) -> Option<Self> {
+        Some(Self {
+            user_cpu_us: self.user_cpu_us.checked_sub(start.user_cpu_us)?,
+            system_cpu_us: self.system_cpu_us.checked_sub(start.system_cpu_us)?,
+            voluntary_switches: self
+                .voluntary_switches
+                .checked_sub(start.voluntary_switches)?,
+            involuntary_switches: self
+                .involuntary_switches
+                .checked_sub(start.involuntary_switches)?,
+        })
+    }
+}
+
+// Apply the override to the recorder's environment without prefixing the
+// workload with a shell or changing the command seen by the native profiler.
+struct SizedRun<'a, R> {
+    runner: &'a R,
+    threads: usize,
+}
+impl<R> SizedRun<'_, R> {
+    fn configured(&self, command: &CommandSpec) -> CommandSpec {
+        let mut cmd = command
+            .clone()
+            .env("RAYON_NUM_THREADS", self.threads.to_string());
+        if cmd.program == "xctrace"
+            && let Some(index) = cmd.args.iter().position(|arg| arg == "--launch")
+        {
+            cmd.args.splice(
+                index..index,
+                [
+                    "--env".to_owned(),
+                    format!("RAYON_NUM_THREADS={}", self.threads),
+                ],
+            );
+        }
+        if cmd.interactive {
+            cmd = cmd.capture_output();
+        }
+        cmd
+    }
+}
+
+impl<R: CommandRunner> CommandRunner for SizedRun<'_, R> {
+    fn run(&self, command: &CommandSpec) -> io::Result<CommandOutput> {
+        self.runner.run(&self.configured(command))
+    }
+    fn run_with_stop_hook(
+        &self,
+        command: &CommandSpec,
+        hook: &mut dyn FnMut(u32) -> io::Result<()>,
+    ) -> io::Result<CommandOutput> {
+        self.runner
+            .run_with_stop_hook(&self.configured(command), hook)
+    }
+    fn cancellation_signal(&self) -> Option<i32> {
+        self.runner.cancellation_signal()
+    }
+    fn resolve_tool(&self, tool: &ToolSpec) -> io::Result<ResolvedTool> {
+        self.runner.resolve_tool(tool)
+    }
+    fn probes_on_resolve(&self) -> bool {
+        self.runner.probes_on_resolve()
+    }
+}
+
+impl<R: CommandRunner> SizedRun<'_, R> {
+    fn profile(&self, dir: &Path, options: &[&str], command: &[String]) -> BackendResult<Value> {
+        let cli = Cli::try_parse_from(
+            std::iter::once("hotlap")
+                .chain(options.iter().copied())
+                .chain(["--json", "--"])
+                .chain(command.iter().map(String::as_str)),
+        )?;
+        let mut invocation = cli
+            .command
+            .profile_invocation()
+            .ok_or("expected a profile command")?;
+        invocation.out = Some(dir.to_owned());
+        let output = crate::run_profile_invocation(
+            invocation,
+            self,
+            crate::BuiltinFlamegraphRenderer,
+            std::env::consts::OS,
+        )?;
+        if output.exit_code != 0 {
+            return Err(format!("profile exited with status {}", output.exit_code).into());
+        }
+        Ok(serde_json::from_reader(std::fs::File::open(
+            dir.join(crate::artifacts::SUMMARY_JSON),
+        )?)?)
+    }
+}
+
+impl Diagnostics {
+    pub fn capture(
+        args: &ScaleArgs,
+        runner: &impl CommandRunner,
+        threads: usize,
+        root: &Path,
+    ) -> Self {
+        let mut result = Self::default();
+        let scaled = SizedRun { runner, threads };
+        let dir = root.join(threads.to_string());
+        // The CLI runs one child at a time. RUSAGE_CHILDREN is process-wide
+        // and includes descendants reaped by the workload.
+        let start = Resources::snapshot();
+        match scaled.profile(
+            &dir.join("runtime"),
+            &["async", "--async-backend", "hstl"],
+            &args.command,
+        ) {
+            Ok(summary) => {
+                result.resources = Resources::snapshot()
+                    .zip(start)
+                    .and_then(|(end, start)| end.since(&start));
+                result.observe(&summary);
+            }
+            Err(e) => result.errors.push(format!("runtime profile failed: {e}")),
+        }
+        if args.heap && runner.cancellation_signal().is_none() {
+            match scaled.profile(&dir.join("heap"), &["memory"], &args.command) {
+                Ok(heap) => result.heap = Some(heap),
+                Err(e) => result.errors.push(format!("heap profile failed: {e}")),
+            }
+        }
+        if args.hardware && runner.cancellation_signal().is_none() {
+            let options: &[&str] = if cfg!(target_os = "linux") {
+                &["cpu", "--event", "cycles"]
+            } else {
+                &["cpu"]
+            };
+            match scaled.profile(&dir.join("hardware"), options, &args.command) {
+                Ok(cpu) => {
+                    result.hardware = Some(serde_json::json!({
+                        "sampled_weight":cpu["total_weight"].as_u64().or_else(||cpu["profile"]["weighted_samples"].as_u64()),
+                        "unit": if cfg!(target_os="linux") {Value::from("cycles")} else {cpu["weight_unit"].clone()},
+                        "rayon_placement":cpu["rayon"]["hardware"],
+                    }));
+                }
+                Err(e) => result.errors.push(format!("hardware profile failed: {e}")),
+            }
+        }
+        result
+    }
+
+    fn observe(&mut self, summary: &Value) {
+        if summary["rayon"]["truncated_tail"] == true
+            || summary["runtime_metrics"]["truncated_tail_dropped"] == true
+        {
+            self.errors
+                .push("Incomplete runtime records prevent pool verification".into());
+            return;
+        }
+        self.parallelism = summary
+            .get("parallelism")
+            .filter(|p| p.is_object())
+            .cloned();
+        if let Some(pools) = summary["rayon"]["pools"].as_object() {
+            for (id, pool) in pools {
+                self.pool(id, &pool["num_workers"]);
+            }
+        }
+        if let Some(runtimes) = summary["runtime_metrics"]["runtimes"].as_array() {
+            for runtime in runtimes {
+                if let Some(id) = runtime["runtime_id"].as_str()
+                    && crate::backends::runtime_metrics::rayon_id(Some(id))
+                {
+                    self.pool(id, &runtime["num_workers"]);
+                }
+            }
+        }
+    }
+
+    fn pool(&mut self, id: &str, size: &Value) {
+        if let Some(n) = size
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            && let Some(old) = self.pools.insert(id.to_owned(), n)
+            && old != n
+        {
+            self.errors
+                .push(format!("Conflicting sizes for {id}: {old} and {n}"));
+        }
+    }
+
+    pub fn write_text(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        if let Some(r) = &self.resources {
+            let _ = writeln!(
+                out,
+                "  CPU {} us user, {} us system. Context switches {} voluntary, {} involuntary",
+                r.user_cpu_us, r.system_cpu_us, r.voluntary_switches, r.involuntary_switches
+            );
+        }
+        if let Some(p) = &self.parallelism {
+            let counter = |v: &Value| {
+                v.as_u64()
+                    .map_or_else(|| "unavailable".to_owned(), |n| n.to_string())
+            };
+            let _ = writeln!(
+                out,
+                "  scheduling pressure {}, runnable delay {} ns, peak Tokio queue {}, peak external Rayon queue {}",
+                p["scheduling_pressure"].as_str().unwrap_or("unknown"),
+                counter(&p["runnable_delay_ns"]),
+                counter(&p["peak_queue_depth"]),
+                counter(&p["rayon_pending_external_peak"])
+            );
+            if let Some(a) = p.get("mixed_activity").filter(|a| !a.is_null()) {
+                let _ = writeln!(
+                    out,
+                    "  concurrent {} ns, peak {} workers, exceeded available CPUs {}",
+                    a["concurrent_ns"],
+                    a["peak_concurrent_workers"],
+                    p["mixed_workers_exceeded_cpus"]
+                );
+            }
+        }
+        if let Some(h) = &self.heap {
+            let _ = writeln!(
+                out,
+                "  allocations {}, peak heap {} bytes",
+                h["total_allocations"], h["peak_heap_bytes"]
+            );
+        }
+        if let Some(h) = &self.hardware {
+            let _ = writeln!(
+                out,
+                "  sampled CPU weight {} {}",
+                h["sampled_weight"],
+                h["unit"].as_str().unwrap_or("unknown unit")
+            );
+        }
+        for message in &self.errors {
+            let _ = writeln!(out, "  {}", crate::folded::printable_field(message));
+        }
+    }
+
+    pub fn observed(&self) -> Option<usize> {
+        if self.pools.len() == 1 {
+            self.pools.values().next().copied()
+        } else {
+            None
+        }
+    }
+}

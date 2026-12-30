@@ -145,3 +145,15 @@ or `snapshot` to inspect a pool directly. Peaks between samples can be missed.
 
 Stable Rayon exposes no pool-wide job hooks, steal counters or per-worker
 queue histories. Hot Lap cannot infer those from the wrapped callbacks.
+
+## Sharing a recorder with Tokio
+
+Open each output once. Pass the same `Arc<TaskStitchRecorder>` to
+`RayonRecorder::with_stitch` and use it to instrument futures. Share the
+metrics writer with `with_metrics` as well. Calling both adapters' `from_env`
+constructors independently can truncate a shared file.
+
+Full HSTL recordings use label definition tag 9 for Rayon jobs so a job
+and a future can share a name. Read these recordings with a matching Hot Lap
+build. Earlier readers reject the new tag. Summary mode retains totals
+without interval endpoints, so it cannot measure cross-runtime overlap.

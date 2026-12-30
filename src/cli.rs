@@ -66,6 +66,15 @@ pub struct ScaleArgs {
     /// Number of unprofiled repetitions for each requested pool size.
     #[arg(long, default_value_t = 5)]
     pub trials: usize,
+    /// After timing, capture one separate runtime profile per size in a new directory.
+    #[arg(long, value_name = "DIR")]
+    pub diagnostics: Option<PathBuf>,
+    /// Also run one separate native allocation profile per size.
+    #[arg(long, requires = "diagnostics")]
+    pub heap: bool,
+    /// Also run one separate CPU sampling profile per size (perf cycles or xctrace).
+    #[arg(long, requires = "diagnostics")]
+    pub hardware: bool,
     /// Print the scale report as JSON.
     #[arg(long)]
     pub json: bool,

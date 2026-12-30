@@ -303,6 +303,25 @@ the one-thread request. It sets `RAYON_NUM_THREADS`. Applications that build
 their own pools can override that value, so the table shows requested sizes.
 Use `--json` for machine-readable results.
 
+Add `--diagnostics DIR` to check the pool size and inspect scheduling pressure.
+Choose a new directory. After the timing trials, Hot Lap launches the command
+once more per size and saves a runtime profile under `DIR/<size>/runtime`.
+It reports child CPU time and context switches for that run. An instrumented
+app can also report its Rayon pools, queue depths and mixed runtime activity.
+If Hot Lap cannot verify a single matching pool for a comparison or its
+one-worker baseline, it withholds the diagnostic speedup and efficiency.
+
+```sh
+hotlap scale --threads 1,2,4 --trials 3 --diagnostics runs/scale -- ./my-app
+hotlap plumbing summarize runs/scale/2/runtime
+```
+
+With `--diagnostics`, each of `--heap` and `--hardware` adds another launch per
+size. They save native allocation and sampled CPU profiles under `heap` and
+`hardware`. The latter requests cycles on Linux and reports the xctrace
+weight unit on macOS. Only the original timing trials enter the wall-time
+statistics. Use a workload you can safely repeat.
+
 Use [`hotlap-rayon`](https://github.com/mjc/hotlap/tree/main/crates/hotlap-rayon)
 to label parallel iterator callbacks, joins and jobs submitted to a thread pool.
 For the global pool, register it before the first parallel operation.
@@ -332,7 +351,13 @@ For queued jobs, `hotlap analyze hotlap-runs/rayon --lane rayon_queue`
 shows total submission-to-start time by pool and label. Delays can overlap.
 Full HSTL captures also report concurrency and the final stretch with just
 one active worker. The timeline describes wrapped work, including any time
-spent waiting inside it. A mixed Tokio and Rayon timeline covers both runtimes.
+spent waiting inside it. For a mixed workload, share one
+`TaskStitchRecorder` with `RayonRecorder::with_stitch` and the instrumented
+Tokio futures. The report shows how long jobs and polls overlapped on
+distinct threads and the peak number of workers during that overlap.
+A runnable delay is a worker total. It cannot establish which runtime caused
+the wait. Older mixed recordings lack the labels needed to separate jobs
+from polls and retain their combined timeline.
 
 #### Optional `hotlap-tokio` upgrades: `tracing` and `runtime-hooks`
 

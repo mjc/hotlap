@@ -398,7 +398,7 @@ fn summarize_group(group: &[&RuntimeMetricsSnapshot]) -> (PerRuntimeMetricsSumma
     (per_runtime, utilizations)
 }
 
-fn rayon_id(id: Option<&str>) -> bool {
+pub(crate) fn rayon_id(id: Option<&str>) -> bool {
     id.is_some_and(|id| id.starts_with("rayon:"))
 }
 

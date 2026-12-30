@@ -1,8 +1,7 @@
-//! Repeated, unprofiled Rayon thread-count experiments.
-//!
-//! shortcut: OS resource counters and observed pool identity are unavailable
-//! without instrumenting the workload; upgrade when the process runner exposes
-//! child accounting or workloads provide verifiable pool metadata.
+//! Repeated unprofiled trials with optional, separate diagnostic captures.
+
+mod diagnostics;
+use diagnostics::Diagnostics;
 
 use std::time::{Duration, Instant};
 
@@ -27,6 +26,36 @@ struct Summary {
     max: Duration,
     mean: Duration,
     stddev: Duration,
+    diagnostics: Option<Diagnostics>,
+}
+
+impl Summary {
+    fn observed(&self) -> Option<usize> {
+        self.diagnostics.as_ref()?.observed()
+    }
+    fn status(&self) -> &'static str {
+        match self.observed() {
+            Some(n) if n == self.threads => "verified",
+            Some(_) => "overridden",
+            None if self.diagnostics.as_ref().is_some_and(|d| d.pools.len() > 1) => {
+                "multiple_pools"
+            }
+            None => "unverified",
+        }
+    }
+
+    fn speedup(&self, base: Option<&Self>, complete: bool) -> Option<f64> {
+        if !complete {
+            return None;
+        }
+        let base = base?;
+        if self.diagnostics.is_some()
+            && (self.status() != "verified" || base.status() != "verified")
+        {
+            return None;
+        }
+        measured_speedup(base.median, self.median)
+    }
 }
 
 /// Runs balanced unprofiled trials and reports measured wall-clock scaling.
@@ -39,14 +68,79 @@ pub fn run<R: CommandRunner>(
     runner: &R,
 ) -> crate::backends::BackendResult<CliOutput> {
     validate(args)?;
+    if let Some(root) = &args.diagnostics {
+        if let Some(parent) = root.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::create_dir(root).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "cannot create fresh diagnostic directory {}: {e}",
+                    root.display()
+                ),
+            )
+        })?;
+    }
 
+    let trials = timed_trials(args, runner);
+    let complete = args.threads.iter().all(|threads| {
+        trials
+            .iter()
+            .filter(|trial| trial.threads == *threads && trial.elapsed.is_some())
+            .count()
+            == args.trials
+    });
+    let mut summaries: Vec<_> = args
+        .threads
+        .iter()
+        .filter_map(|threads| summarize(*threads, &trials))
+        .collect();
+    if let Some(root) = &args.diagnostics
+        && complete
+    {
+        for summary in &mut summaries {
+            if runner.cancellation_signal().is_some() {
+                break;
+            }
+            summary.diagnostics = Some(Diagnostics::capture(args, runner, summary.threads, root));
+        }
+    }
+    if let Some(signal) = runner.cancellation_signal() {
+        let exit_code = u8::try_from(128 + signal).unwrap_or(1);
+        return Ok(CliOutput {
+            stderr: format!("scale experiment cancelled by signal {signal}\n"),
+            exit_code,
+            ..CliOutput::default()
+        });
+    }
+
+    let complete = complete
+        && summaries
+            .iter()
+            .all(|s| s.diagnostics.as_ref().is_none_or(|d| d.errors.is_empty()));
+    let baseline = summaries.iter().find(|summary| summary.threads == 1);
+
+    let stdout = if args.json {
+        render_json(args, &trials, &summaries, baseline, complete)
+    } else {
+        render_text(args, &trials, &summaries, baseline, complete)
+    };
+    Ok(CliOutput {
+        stdout,
+        exit_code: u8::from(!complete),
+        ..CliOutput::default()
+    })
+}
+
+fn timed_trials(args: &ScaleArgs, runner: &impl CommandRunner) -> Vec<Trial> {
     let mut trials = Vec::with_capacity(args.threads.len() * args.trials);
-    for ordinal in 0..args.trials {
+    'rounds: for ordinal in 0..args.trials {
         // Rotating each round balances each requested size across positions in
         // the run order, limiting systematic warm-up and thermal bias.
         for offset in 0..args.threads.len() {
             if runner.cancellation_signal().is_some() {
-                break;
+                break 'rounds;
             }
             let index = (ordinal + offset) % args.threads.len();
             let threads = args.threads[index];
@@ -90,39 +184,7 @@ pub fn run<R: CommandRunner>(
         }
     }
 
-    if let Some(signal) = runner.cancellation_signal() {
-        let exit_code = u8::try_from(128 + signal).unwrap_or(1);
-        return Ok(CliOutput {
-            stderr: format!("scale experiment cancelled by signal {signal}\n"),
-            exit_code,
-            ..CliOutput::default()
-        });
-    }
-
-    let complete = args.threads.iter().all(|threads| {
-        trials
-            .iter()
-            .filter(|trial| trial.threads == *threads && trial.elapsed.is_some())
-            .count()
-            == args.trials
-    });
-    let summaries: Vec<_> = args
-        .threads
-        .iter()
-        .filter_map(|threads| summarize(*threads, &trials))
-        .collect();
-    let baseline = summaries.iter().find(|summary| summary.threads == 1);
-
-    let stdout = if args.json {
-        render_json(args, &trials, &summaries, baseline, complete)
-    } else {
-        render_text(args, &trials, &summaries, baseline, complete)
-    };
-    Ok(CliOutput {
-        stdout,
-        exit_code: u8::from(!complete),
-        ..CliOutput::default()
-    })
+    trials
 }
 
 fn validate(args: &ScaleArgs) -> crate::backends::BackendResult<()> {
@@ -189,6 +251,7 @@ fn summarize(threads: usize, trials: &[Trial]) -> Option<Summary> {
         / values.len() as u128;
     Some(Summary {
         threads,
+        diagnostics: None,
         successful_trials: values.len(),
         median,
         min,
@@ -227,17 +290,13 @@ fn render_text(
         "requested	ok	median	min..max	stdev	speedup	efficiency	observed pool"
     );
     for summary in summaries {
-        let speedup = if complete {
-            baseline.and_then(|base| measured_speedup(base.median, summary.median))
-        } else {
-            None
-        };
+        let speedup = summary.speedup(baseline, complete);
         let efficiency = speedup.map(|value| {
             value / f64::from(u32::try_from(summary.threads).expect("validated pool size"))
         });
         let _ = writeln!(
             output,
-            "{}\t{}/{}\t{}\t{}..{}\t{}\t{}\t{}\tunverified",
+            "{}\t{}/{}\t{}\t{}..{}\t{}\t{}\t{}\t{}",
             summary.threads,
             summary.successful_trials,
             args.trials,
@@ -249,6 +308,10 @@ fn render_text(
             efficiency.map_or_else(
                 || "unavailable".to_owned(),
                 |value| format!("{:.1}%", value * 100.0)
+            ),
+            summary.observed().map_or_else(
+                || summary.status().to_owned(),
+                |n| format!("{n} ({})", summary.status())
             ),
         );
     }
@@ -264,14 +327,36 @@ fn render_text(
             );
         }
     }
-    let _ = writeln!(
-        output,
-        "\nevidence: wall time measured; CPU, scheduler, allocations, context switches, and hardware counters not collected"
-    );
-    let _ = writeln!(
-        output,
-        "warning: RAYON_NUM_THREADS is requested; explicit pools or application settings can override it, so observed pool size is unverified"
-    );
+    if let Some(root) = &args.diagnostics {
+        if !summaries.iter().any(|s| s.diagnostics.is_some()) {
+            output.push_str("Diagnostic runs skipped because timing trials failed.\n");
+            return output;
+        }
+        let _ = writeln!(output, "Separate diagnostic runs in {}", root.display());
+        for summary in summaries {
+            if let Some(d) = &summary.diagnostics {
+                let _ = writeln!(output, "{} requested workers", summary.threads);
+                if summary.status() != "verified" {
+                    let _ = writeln!(
+                        output,
+                        "  warning: {}. Observed Rayon pools {:?}. Comparison unavailable.",
+                        summary.status(),
+                        d.pools
+                    );
+                }
+                d.write_text(&mut output);
+            }
+        }
+    } else {
+        let _ = writeln!(
+            output,
+            "\nevidence: wall time measured; CPU, scheduler, allocations, context switches, and hardware counters not collected"
+        );
+        let _ = writeln!(
+            output,
+            "warning: RAYON_NUM_THREADS is requested; explicit pools or application settings can override it, so observed pool size is unverified"
+        );
+    }
     output
 }
 
@@ -285,13 +370,18 @@ fn render_json(
     let rows: Vec<_> = summaries
         .iter()
         .map(|summary| {
-            let speedup = complete
-                .then(|| baseline.and_then(|base| measured_speedup(base.median, summary.median)))
-                .flatten();
+            let speedup = summary.speedup(baseline, complete);
             serde_json::json!({
                 "requested_threads": summary.threads,
-                "observed_threads": null,
-                "observed_threads_status": "unverified",
+                "observed_threads": summary.observed(),
+                "observed_threads_status": summary.status(),
+                "diagnostics": summary.diagnostics,
+                "warning": match summary.status() {
+                    "overridden" => Some("Observed Rayon pool size differs from RAYON_NUM_THREADS"),
+                    "multiple_pools" => Some("Multiple Rayon pools recorded. No single pool size can be verified"),
+                    "unverified" => Some("No verified pool size"),
+                    _ => None,
+                },
                 "successful_trials": summary.successful_trials,
                 "expected_trials": args.trials,
                 "median_wall_seconds": summary.median.as_secs_f64(),
@@ -304,6 +394,14 @@ fn render_json(
             })
         })
         .collect();
+    let requested = |enabled| {
+        if enabled {
+            "see_independent_profile"
+        } else {
+            "not_collected"
+        }
+    };
+    let detailed = summaries.iter().any(|s| s.diagnostics.is_some());
     let failures: Vec<_> = trials
         .iter()
         .filter_map(|trial| {
@@ -327,13 +425,14 @@ fn render_json(
             "failures": failures,
             "evidence": {
                 "wall_time": "measured",
-                "cpu": "not_collected",
-                "scheduler": "not_collected",
-                "allocations": "not_collected",
-                "context_switches": "not_collected",
-                "hardware_counters": "not_collected",
+                "cpu": requested(detailed),
+                "scheduler": requested(detailed),
+                "allocations": requested(detailed && args.heap),
+                "context_switches": requested(detailed),
+                "hardware_counters": requested(detailed && args.hardware),
                 "requested_pool_size": "RAYON_NUM_THREADS environment variable",
-                "observed_pool_size": "unverified; explicit pools or application settings can override the request",
+                "observed_pool_size": if detailed {"separate runtime profiles only"} else {"unverified"},
+                "directory":args.diagnostics,
             }
         })
     )
@@ -346,4 +445,23 @@ fn format_duration(duration: Duration) -> String {
 fn measured_speedup(baseline: Duration, comparison: Duration) -> Option<f64> {
     (baseline > Duration::ZERO && comparison > Duration::ZERO)
         .then(|| baseline.as_secs_f64() / comparison.as_secs_f64())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_outlier_changes_dispersion_but_not_median() {
+        let trials = [10, 10, 100].map(|ms| Trial {
+            threads: 1,
+            ordinal: 1,
+            elapsed: Some(Duration::from_millis(ms)),
+            failure: None,
+        });
+        let summary = summarize(1, &trials).unwrap();
+        assert_eq!(summary.median, Duration::from_millis(10));
+        assert_eq!(summary.mean, Duration::from_millis(40));
+        assert!(summary.stddev > Duration::from_millis(40));
+    }
 }

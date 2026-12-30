@@ -28,6 +28,8 @@ pub(super) enum TimelineScope {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(super) struct Parallelism {
     pub timeline_scope: TimelineScope,
+    pub mixed_activity: Option<task_stitch::MixedActivity>,
+    pub mixed_workers_exceeded_cpus: Option<bool>,
     pub observed_busy_ns: u128,
     pub wall_window_ns: Option<u64>,
     pub wall_union_ns: Option<u128>,
@@ -73,6 +75,21 @@ impl Parallelism {
             opt_display(self.overlap_ns),
             opt_display(self.serial_tail_ns),
         );
+        if let Some(a) = self.mixed_activity {
+            let _ = writeln!(
+                out,
+                "Tokio active {} ns, Rayon active {} ns, concurrent on distinct threads {} ns in {} windows, peak {} workers, exceeded available CPUs {}",
+                a.tokio_active_ns,
+                a.rayon_active_ns,
+                a.concurrent_ns,
+                a.concurrent_windows,
+                a.peak_concurrent_workers,
+                opt_display(self.mixed_workers_exceeded_cpus)
+            );
+            if let Some([start, end]) = a.peak_window_unix_ns {
+                let _ = writeln!(out, "Peak mixed interval {start}..{end} Unix ns");
+            }
+        }
         if let Some(concurrency) = self.average_concurrency {
             let _ = writeln!(out, "average_concurrency={concurrency:.2}");
         }
@@ -258,9 +275,20 @@ fn explain(
     evidence: &mut Vec<String>,
     sweep: Option<&IntervalSweep>,
     scope: TimelineScope,
+    mixed_workers_exceeded_cpus: Option<bool>,
     metrics: Option<&RuntimeMetricsSummary>,
     rayon: Option<&RayonSummary>,
 ) {
+    if let Some(a) = sweep.and_then(|s| s.mixed) {
+        let message = if a.concurrent_ns == 0 {
+            "No overlapping Tokio and Rayon work was observed on distinct threads."
+        } else if mixed_workers_exceeded_cpus == Some(true) {
+            "Overlapping job and poll intervals exceeded the available CPUs. Compare a smaller pool under the same workload."
+        } else {
+            "Tokio and Rayon work overlapped on distinct threads."
+        };
+        evidence.push(message.into());
+    }
     if let Some(s) = sweep {
         if s.sweep_limit_hit {
             evidence.push(
@@ -284,6 +312,12 @@ fn explain(
             TimelineScope::Tokio => {
                 evidence.push("Tokio intervals are excluded from Rayon capacity estimates.".into());
             }
+            TimelineScope::Mixed if s.mixed.is_some() => evidence.push(
+                "Intervals can include waits. Worker delay is cumulative and cannot identify which runtime caused it.".into(),
+            ),
+            TimelineScope::Mixed if s.has_summary_snapshot || s.sweep_limit_hit || s.truncated_tail_dropped || s.has_tracing_spans => evidence.push(
+                "Cross-runtime overlap requires complete job and poll intervals without unclassified tracing spans.".into(),
+            ),
             TimelineScope::Mixed => evidence.push(
                 "Mixed intervals lack per-record runtime tags. The timeline covers both runtimes."
                     .into(),
@@ -299,7 +333,7 @@ fn explain(
     }
 }
 
-fn pressure(capacity: &WorkerEvidence) -> SchedulingPressure {
+fn pressure(capacity: &WorkerEvidence, mixed_excess: Option<bool>) -> SchedulingPressure {
     let oversubscribed = capacity
         .available_cpus
         .is_some_and(|cpus| capacity.worker_capacity.unwrap_or_default() > cpus);
@@ -307,11 +341,16 @@ fn pressure(capacity: &WorkerEvidence) -> SchedulingPressure {
         || capacity.rayon_pending_external_peak.unwrap_or_default() > 0
         || capacity.queue_nonempty_observations > 0;
     match capacity.runnable_delay_ns {
-        Some(delay) if delay > 0 && queued => SchedulingPressure::Confirmed,
+        Some(delay) if delay > 0 && (queued || mixed_excess == Some(true)) => {
+            SchedulingPressure::Confirmed
+        }
         Some(0) if !queued && capacity.local_queue_observations > 0 => {
             SchedulingPressure::NotObserved
         }
-        _ if oversubscribed || queued || capacity.runnable_delay_ns.is_some_and(|n| n > 0) => {
+        _ if mixed_excess.unwrap_or(oversubscribed)
+            || queued
+            || capacity.runnable_delay_ns.is_some_and(|n| n > 0) =>
+        {
             SchedulingPressure::Possible
         }
         _ => SchedulingPressure::Unknown,
@@ -410,16 +449,23 @@ pub(super) fn analyze(
         _ => None,
     };
 
-    let scheduling_pressure = pressure(&capacity);
+    let mixed_activity = complete_sweep.and_then(|s| s.mixed);
+    let mixed_workers_exceeded_cpus = mixed_activity
+        .zip(capacity.available_cpus)
+        .map(|(a, cpus)| a.peak_concurrent_workers as u64 > cpus);
+    let scheduling_pressure = pressure(&capacity, mixed_workers_exceeded_cpus);
     explain(
         &mut evidence,
         sweep.as_ref(),
         timeline_scope,
+        mixed_workers_exceeded_cpus,
         metrics,
         rayon,
     );
     Some(Parallelism {
         timeline_scope,
+        mixed_activity,
+        mixed_workers_exceeded_cpus,
         observed_busy_ns,
         wall_window_ns,
         wall_union_ns,
@@ -575,6 +621,27 @@ mod tests {
         let mut summary = RayonSummary::default();
         summary.pools.insert(pool_id.to_owned(), pool);
         summary
+    }
+
+    #[test]
+    fn excess_workers_need_measured_delay_to_confirm_pressure() {
+        let mut runtime = runtime_metrics(200, 2, 0);
+        runtime.runtimes = vec![per_runtime("tokio:1", 2, 0, 0)];
+        let mut pool = rayon_summary("rayon:1", Some(2), Some(1), 0, 0, None, None);
+        let pending = capacity(Some(&pool), Some(&runtime));
+        assert_eq!(pressure(&pending, Some(true)), SchedulingPressure::Possible);
+        // More configured workers than CPUs, but never active together.
+        assert_eq!(pressure(&pending, Some(false)), SchedulingPressure::Unknown);
+        pool = rayon_summary("rayon:1", Some(2), Some(1), 0, 0, None, Some(12));
+        let delayed = capacity(Some(&pool), Some(&runtime));
+        assert_eq!(
+            pressure(&delayed, Some(true)),
+            SchedulingPressure::Confirmed
+        );
+        assert_eq!(
+            pressure(&delayed, Some(false)),
+            SchedulingPressure::Possible
+        );
     }
 
     #[test]
