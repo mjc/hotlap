@@ -277,9 +277,10 @@ does not provide folded stacks. On macOS, Hot Lap records System Trace with
 
 Start with a normal CPU capture. When Hot Lap recognizes Rayon symbols, the
 report breaks down sampled work into scheduler, iterator and application code.
-It also shows worker balance when the capture identifies workers. Linux perf
-may group unrelated work under the same thread name. Check the reported basis
-before interpreting a skew.
+It also shows worker balance when the capture identifies workers. For Linux perf,
+worker balance uses sample counts. The report lists event weights separately
+because perf adjusts the sampling period. Threads with the same name can
+include unrelated work.
 
 Use [`hotlap-rayon`](https://github.com/mjc/hotlap/tree/main/crates/hotlap-rayon)
 to label parallel iterator callbacks, joins and jobs submitted to a thread pool.

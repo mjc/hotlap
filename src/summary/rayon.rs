@@ -20,7 +20,7 @@ use crate::summary::threads::ThreadProfileSummary;
 pub const RAYON_SUMMARY_SCHEMA_VERSION: u32 = 1;
 
 const BASE_SAMPLED_CAVEAT: &str = "sampled call stacks estimate time distribution only; exact steal, park, wake, and queue-depth counts are not observable without instrumentation";
-const THREAD_COMM_CAVEAT: &str = "worker imbalance uses profile.threads filtered by comm values observed with Rayon frames; threads sharing a comm include all sampled work on those threads";
+const THREAD_COMM_CAVEAT: &str = "worker balance uses sample counts from profile.threads matched by thread name. Shared names may include unrelated work. Event weights depend on sampling periods and can differ from CPU time.";
 const NO_WORKER_ID_CAVEAT: &str =
     "worker balance requires distinct per-worker thread identities and Rayon worker frames";
 const FOLDED_ROOT_CAVEAT: &str = "worker imbalance is grouped by folded root frame; threads sharing the same name cannot be separated without per-thread IDs";
@@ -109,6 +109,9 @@ pub struct RayonWorkerEntry {
     pub name: String,
     pub weight: u64,
     pub percent_of_workers: f64,
+    /// Sum of perf periods, kept separate from frequency-based sample counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_weight: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduler_weight: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -343,6 +346,7 @@ impl RayonSampleAccumulator {
                     name: counts.name,
                     weight,
                     percent_of_workers: 0.0,
+                    event_weight: None,
                     scheduler_weight: Some(pick(counts.scheduler_weight, counts.scheduler_samples)),
                     iterators_weight: Some(pick(counts.iterators_weight, counts.iterators_samples)),
                     application_weight: Some(pick(
@@ -569,8 +573,9 @@ fn profile_threads_balance(
                 id: format!("tid:{}", thread.tid),
                 tid: Some(u64::from(thread.tid)),
                 name: thread.comm.clone(),
-                weight: thread.weighted_samples,
+                weight: u64::try_from(thread.samples).unwrap_or(u64::MAX),
                 percent_of_workers: 0.0,
+                event_weight: Some(thread.weighted_samples),
                 scheduler_weight: None,
                 iterators_weight: None,
                 application_weight: None,
@@ -606,6 +611,7 @@ fn folded_root_balance(
             name: root.to_owned(),
             weight: counts.weight,
             percent_of_workers: 0.0,
+            event_weight: None,
             scheduler_weight: Some(counts.scheduler_weight),
             iterators_weight: Some(counts.iterators_weight),
             application_weight: Some(counts.application_weight),
@@ -781,8 +787,13 @@ pub fn render_rayon_summary_text(summary: &RayonProfileSummary, unit: &str) -> S
 fn render_balance(out: &mut String, balance: &RayonWorkerBalance) {
     let _ = writeln!(
         out,
-        "  worker imbalance (basis: {}, {} workers{}):",
+        "  worker imbalance (basis: {}{}, {} workers{}):",
         balance.basis.as_str(),
+        if balance.workers.iter().any(|w| w.event_weight.is_some()) {
+            " in samples"
+        } else {
+            ""
+        },
         balance.worker_count,
         if balance.possibly_truncated {
             ", possibly truncated"
@@ -816,6 +827,9 @@ fn render_balance(out: &mut String, balance: &RayonWorkerBalance) {
             "    {label}: {} ({:.2}%)",
             worker.weight, worker.percent_of_workers
         );
+        if let Some(weight) = worker.event_weight {
+            let _ = write!(out, ", event weight {weight}");
+        }
         if let (Some(sched), Some(iter), Some(app)) = (
             worker.scheduler_weight,
             worker.iterators_weight,
@@ -1244,6 +1258,30 @@ main;my_app::startup 10
         let caller =
             summarize_folded_rayon("main;rayon_core::thread_pool::ThreadPool::install 1").unwrap();
         assert!(caller.worker_balance.is_none());
+    }
+
+    #[test]
+    fn perf_worker_balance_separates_frequency_samples_from_adaptive_periods() {
+        let folded = "a;rayon_core::registry::main_loop;app::work 9000\nb;rayon_core::registry::main_loop;app::work 10";
+        let threads = [(1, "a", 9000), (2, "b", 10)].map(|(tid, comm, weighted_samples)| {
+            ThreadProfileSummary {
+                tid,
+                comm: comm.into(),
+                weighted_samples,
+                samples: 10,
+                pid: Some(5),
+                first_sample_ns: None,
+                last_sample_ns: None,
+                cpus: vec![],
+            }
+        });
+        let summary = summarize_folded_rayon_with_threads(folded, &threads, false).unwrap();
+        let text = render_rayon_summary_text(&summary, "cycles");
+        assert!(text.contains("event weight 9000"));
+        assert_eq!(summary.rayon_weight, 9010);
+        let balance = summary.worker_balance.unwrap();
+        assert_eq!(balance.total_weight, 20);
+        assert_eq!(balance.max_to_min_ratio, Some(1.0));
     }
 
     #[test]
