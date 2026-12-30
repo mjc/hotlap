@@ -30,7 +30,7 @@ use rayon::ThreadPool;
 use std::{
     io,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
 };
@@ -47,8 +47,7 @@ mod metrics;
 pub use hotlap_tokio::{
     RuntimeMetricsGuard, RuntimeMetricsRecorder, RuntimeMetricsSnapshot, WorkerMetricsSnapshot,
 };
-#[cfg(feature = "runtime-metrics")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Shared recording outputs. Create one per process and reuse it for all pools.
 #[derive(Default)]
@@ -210,29 +209,32 @@ pub struct ProfiledPool<P> {
 }
 
 impl<P: std::borrow::Borrow<ThreadPool>> ProfiledPool<P> {
-    fn submit(&self, name: &str) -> Job {
+    fn submit(&self, name: &str, always_enqueue: bool) -> Job {
+        let external = self.pool.borrow().current_thread_index().is_none();
         Job::new(
             &self.session,
+            name,
             self.label(name),
-            self.pool.borrow().current_thread_index().is_none(),
+            external,
+            always_enqueue || external,
         )
     }
 
     /// Runs a labeled closure synchronously on this pool.
     pub fn install<R: Send>(&self, label: &str, work: impl FnOnce() -> R + Send) -> R {
-        let job = self.submit(label);
+        let job = self.submit(label, false);
         self.pool.borrow().install(move || job.run(work))
     }
 
     /// Queues a detached job. Rayon retains its usual panic and scheduling policies.
     pub fn spawn(&self, label: &str, work: impl FnOnce() + Send + 'static) {
-        let job = self.submit(label);
+        let job = self.submit(label, true);
         self.pool.borrow().spawn(move || job.run(work));
     }
 
     /// Queues a detached job using Rayon's FIFO scheduling preference.
     pub fn spawn_fifo(&self, label: &str, work: impl FnOnce() + Send + 'static) {
-        let job = self.submit(label);
+        let job = self.submit(label, true);
         self.pool.borrow().spawn_fifo(move || job.run(work));
     }
 }
@@ -249,10 +251,18 @@ impl<P> ProfiledPool<P> {
         label: &str,
         work: F,
     ) -> impl FnOnce() -> R + use<'_, R, F, P> {
-        let label = self.label(label);
+        let job_label = self.label(label);
+        let name = self.session.events.as_ref().map(|_| label.to_owned());
         move || {
             if self.session.enabled && (self.contains_worker)(&self.pool) {
-                Job::new(&self.session, label, false).run(work)
+                Job::new(
+                    &self.session,
+                    name.as_deref().unwrap_or_default(),
+                    job_label,
+                    false,
+                    false,
+                )
+                .run(work)
             } else {
                 work()
             }
@@ -314,37 +324,71 @@ impl Session {
     }
 }
 
+pub(crate) fn duration_ns(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn mono_ns_now() -> u64 {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    duration_ns(ORIGIN.get_or_init(Instant::now).elapsed())
+}
+
 struct Job {
     session: Arc<Session>,
     label: Option<JobLabel>,
     id: u64,
     #[cfg(feature = "runtime-metrics")]
     queued: std::cell::Cell<bool>,
+    timing: Option<JobTiming>,
+}
+
+struct JobTiming {
+    label: String,
+    external: bool,
+    submit_ns: Option<u64>,
+    start_ns: Option<u64>,
+    end_ns: Option<u64>,
 }
 
 impl Job {
-    fn new(session: &Arc<Session>, label: Option<JobLabel>, queued: bool) -> Self {
+    fn new(
+        session: &Arc<Session>,
+        name: &str,
+        label: Option<JobLabel>,
+        external: bool,
+        enqueued: bool,
+    ) -> Self {
         static NEXT_JOB: AtomicU64 = AtomicU64::new(1 << 31);
-        let id = label.as_ref().map_or(0, |label| {
+        let id = if session.enabled {
             let id = NEXT_JOB.fetch_add(1, Relaxed);
-            label.submit(id);
+            if let Some(label) = &label {
+                label.submit(id);
+            }
             id
-        });
+        } else {
+            0
+        };
         #[cfg(feature = "runtime-metrics")]
         if let Some(counters) = &session.counters {
             counters.alive.fetch_add(1, Relaxed);
-            if queued {
+            if external {
                 counters.queued.fetch_add(1, Relaxed);
             }
         }
-        #[cfg(not(feature = "runtime-metrics"))]
-        let _ = queued;
+        let timing = session.events.is_some().then(|| JobTiming {
+            label: name.to_owned(),
+            external,
+            submit_ns: enqueued.then(mono_ns_now),
+            start_ns: None,
+            end_ns: None,
+        });
         Self {
             session: Arc::clone(session),
             label,
             id,
             #[cfg(feature = "runtime-metrics")]
-            queued: std::cell::Cell::new(queued),
+            queued: std::cell::Cell::new(external),
+            timing,
         }
     }
 
@@ -357,11 +401,18 @@ impl Job {
         }
     }
 
-    fn run<R>(self, work: impl FnOnce() -> R) -> R {
+    fn run<R>(mut self, work: impl FnOnce() -> R) -> R {
         #[cfg(feature = "runtime-metrics")]
         self.dequeue();
+        if let Some(timing) = &mut self.timing {
+            timing.start_ns = Some(mono_ns_now());
+        }
         let _sample = self.session.observe_job();
-        self.session.execute(self.label.as_ref(), self.id, work)
+        let result = self.session.execute(self.label.as_ref(), self.id, work);
+        if let Some(timing) = &mut self.timing {
+            timing.end_ns = Some(mono_ns_now());
+        }
+        result
     }
 }
 
@@ -386,12 +437,104 @@ impl Drop for Job {
     fn drop(&mut self) {
         #[cfg(feature = "runtime-metrics")]
         self.dequeue();
+        if let Some(timing) = &self.timing {
+            let (status, end_ns, queue_ns, duration_ns) = match (timing.start_ns, timing.end_ns) {
+                (None, _) => ("cancelled", mono_ns_now(), None, None),
+                (Some(start), end) => {
+                    let (status, end) = match end {
+                        Some(end) => ("completed", end),
+                        None => ("panicked", mono_ns_now()),
+                    };
+                    (
+                        status,
+                        end,
+                        timing.submit_ns.map(|submit| start.saturating_sub(submit)),
+                        Some(end.saturating_sub(start)),
+                    )
+                }
+            };
+            let mut event = serde_json::json!({
+                "kind": "job",
+                "label": timing.label,
+                "job_id": self.id,
+                "status": status,
+                "external": timing.external,
+                "end_ns": end_ns,
+            });
+            if let Some(submit_ns) = timing.submit_ns {
+                event["submit_ns"] = serde_json::json!(submit_ns);
+            }
+            if let Some(start_ns) = timing.start_ns {
+                event["start_ns"] = serde_json::json!(start_ns);
+            }
+            if let Some(queue_ns) = queue_ns {
+                event["queue_ns"] = serde_json::json!(queue_ns);
+            }
+            if let Some(duration_ns) = duration_ns {
+                event["duration_ns"] = serde_json::json!(duration_ns);
+            }
+            self.session.event(event);
+        }
         if let Some(label) = &self.label {
             label.terminate(self.id);
         }
         #[cfg(feature = "runtime-metrics")]
         if let Some(counters) = &self.session.counters {
             counters.alive.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_job_emits_cancelled_without_queue_or_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let events_path = dir.path().join("cancelled.jsonl");
+        let recorder = RayonRecorder::default()
+            .with_events(Arc::new(EventLog::to_path(&events_path).unwrap()));
+        let session = recorder.register("cancel", 1);
+
+        let ext = Job::new(&session, "cancelled_ext", None, true, true);
+        let int = Job::new(&session, "cancelled_int", None, false, false);
+        drop(ext);
+        drop(int);
+
+        #[cfg(feature = "runtime-metrics")]
+        if let Some(counters) = &session.counters {
+            let snap = counters.snapshot();
+            assert_eq!(snap.num_alive_tasks, 0);
+            assert_eq!(snap.global_queue_depth, 0);
+        }
+
+        Session::finish(session).unwrap();
+        let jobs: Vec<serde_json::Value> = std::fs::read_to_string(&events_path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|event: &serde_json::Value| event["kind"] == "job")
+            .collect();
+        assert_eq!(jobs.len(), 2);
+        assert_ne!(jobs[0]["job_id"], jobs[1]["job_id"]);
+        for (event, expected_label, expected_external, has_submit) in [
+            (&jobs[0], "cancelled_ext", true, true),
+            (&jobs[1], "cancelled_int", false, false),
+        ] {
+            assert_eq!(event["label"], expected_label);
+            assert_eq!(event["external"], expected_external);
+            assert_eq!(event["status"], "cancelled");
+            assert!(event["job_id"].as_u64().unwrap() >= 1 << 31);
+            assert!(event["tid"].as_u64().is_some());
+            assert!(event["end_ns"].as_u64().is_some());
+            assert_eq!(event.get("submit_ns").is_some(), has_submit);
+            if let Some(submit_ns) = event.get("submit_ns").and_then(serde_json::Value::as_u64) {
+                assert!(event["end_ns"].as_u64().unwrap() >= submit_ns);
+            }
+            assert!(event.get("start_ns").is_none());
+            assert!(event.get("queue_ns").is_none());
+            assert!(event.get("duration_ns").is_none());
         }
     }
 }

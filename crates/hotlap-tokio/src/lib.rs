@@ -2479,6 +2479,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "rayon-jobs")]
+    #[test]
+    fn summary_groups_rayon_jobs_by_label() {
+        let dir = unique_temp_dir("summary-rayon-jobs");
+        let path = dir.join("stitch.hstl");
+        let recorder = TaskStitchRecorder::to_path(&path)
+            .unwrap()
+            .with_summary_only(true);
+        let label = recorder.rayon_job_label("work").unwrap();
+        for id in 1..=16 {
+            label.run(id, || {});
+        }
+        recorder.flush().unwrap();
+        let decoded = decode_hstl_v2(&std::fs::read(path).unwrap());
+        assert_eq!(decoded.summary_tasks.len(), 1);
+        assert_eq!(decoded.summary_tasks[0].0, 0);
+    }
+
     #[test]
     fn summary_preserves_distinct_labels_on_task_zero_and_upgrades_default_labels() {
         let dir = unique_temp_dir("summary-multi-label");

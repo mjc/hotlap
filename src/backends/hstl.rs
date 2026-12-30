@@ -176,6 +176,8 @@ pub struct HstlSummary<'a> {
     pub runtime_metrics: Option<&'a RuntimeMetricsSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rayon: Option<&'a RayonSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallelism: Option<super::rayon_parallelism::Parallelism>,
     pub warnings: &'a [String],
     pub diagnostics: &'a [String],
     pub workload_outcome: WorkloadOutcome,
@@ -237,6 +239,8 @@ pub fn finalize_hstl_artifacts_with_os_threads(
     let mut instrumentation =
         hstl_instrumentation(stitch.as_ref(), runtime_metrics.as_ref(), has_os_threads);
     if let Some(trace) = &rayon {
+        trace.write_views(&layout)?;
+        instrumentation.capabilities.scheduling_delay |= trace.has_delay();
         if instrumentation.runtime == "tokio" {
             instrumentation.include_rayon(false, has_intervals || runtime_metrics.is_some());
         }
@@ -276,6 +280,16 @@ pub fn finalize_hstl_artifacts_with_os_threads(
     {
         let summary = HstlSummary {
             rayon: rayon.as_ref(),
+            parallelism: if instrumentation.runtime == "tokio" {
+                None
+            } else {
+                super::rayon_parallelism::analyze(
+                    stitch.as_ref(),
+                    runtime_metrics.as_ref(),
+                    rayon.as_ref(),
+                    stitch_path,
+                )
+            },
             instrumentation: &instrumentation,
             stitch: stitch.as_ref(),
             runtime_metrics: runtime_metrics.as_ref(),
@@ -291,12 +305,34 @@ pub fn finalize_hstl_artifacts_with_os_threads(
             runtime_metrics.as_ref(),
         )?;
     }
+    register_artifacts(&layout, &mut manifest, stitch_path, metrics_path);
+    let capture = CaptureRecord::from_legacy_manifest(&manifest);
+    capture.publish_manifest_and_capture(&layout, &mut manifest)?;
+    Ok(ProfileResult {
+        layout,
+        manifest,
+        completion,
+    })
+}
+
+fn register_artifacts(
+    layout: &ArtifactLayout,
+    manifest: &mut RunManifest,
+    stitch_path: &Path,
+    metrics_path: &Path,
+) {
     for path in [
         layout.run_json(),
         layout.summary_json(),
         layout.summary_txt(),
+        layout
+            .root()
+            .join(crate::summary::rayon_views::STACKS_RAYON_QUEUE_FOLDED),
+        layout
+            .root()
+            .join(crate::summary::rayon_views::STACKS_RAYON_CRITICAL_FOLDED),
     ] {
-        if !manifest.artifacts.contains(&path) {
+        if (path == layout.run_json() || path.is_file()) && !manifest.artifacts.contains(&path) {
             manifest.artifacts.push(path);
         }
     }
@@ -311,13 +347,6 @@ pub fn finalize_hstl_artifacts_with_os_threads(
             manifest.artifacts.push(path.to_path_buf());
         }
     }
-    let capture = CaptureRecord::from_legacy_manifest(&manifest);
-    capture.publish_manifest_and_capture(&layout, &mut manifest)?;
-    Ok(ProfileResult {
-        layout,
-        manifest,
-        completion,
-    })
 }
 
 fn hstl_instrumentation(
@@ -388,6 +417,7 @@ fn write_hstl_summary(
             stitch,
             runtime_metrics,
             summary.rayon,
+            summary.parallelism.as_ref(),
             summary.warnings,
         ),
     )?;
@@ -399,6 +429,7 @@ fn render_hstl_text(
     stitch: Option<&StitchLogSummary>,
     runtime_metrics: Option<&RuntimeMetricsSummary>,
     rayon: Option<&RayonSummary>,
+    parallelism: Option<&super::rayon_parallelism::Parallelism>,
     warnings: &[String],
 ) -> String {
     let mut out = instrumentation.render_text();
@@ -417,6 +448,9 @@ fn render_hstl_text(
     }
     if let Some(trace) = rayon {
         out.push_str(&trace.text());
+    }
+    if let Some(report) = parallelism {
+        out.push_str(&report.text());
     }
     if !warnings.is_empty() {
         out.push_str("\nWarnings\n");

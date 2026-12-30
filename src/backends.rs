@@ -10,6 +10,8 @@ pub mod macos_xctrace;
 pub mod offcpu;
 pub(crate) mod rayon_events;
 mod rayon_offcpu;
+mod rayon_parallelism;
+mod rayon_scheduler;
 pub mod runtime_metrics;
 pub mod strace;
 pub mod task_stitch;

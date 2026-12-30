@@ -188,12 +188,32 @@ fn is_perf_context_marker(frame: u64) -> bool {
     crate::perfdata::samples::is_perf_context_marker(frame)
 }
 
+#[derive(Default)]
+pub(crate) struct WorkerFoldRows {
+    pub stacks: crate::summary::rayon::FoldedWorkerRows,
+    pub placement: crate::summary::rayon_hardware::RayonCpuPlacementAccumulator,
+}
+
+pub(crate) struct FoldedWorkerOutput {
+    pub folded: String,
+    pub workers: Option<WorkerFoldRows>,
+    pub first_sample_time: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FoldCollectionMode {
+    collect_origin: bool,
+    capture_worker_rows: bool,
+}
+
 struct FoldCounts<S = FxBuildHasher> {
     names: Vec<Arc<str>>,
     by_name: HashMap<Arc<str>, LabelId, FxBuildHasher>,
     stacks: HashMap<Arc<[LabelId]>, u64, S>,
     scratch_stack: Vec<LabelId>,
     last_stack: Option<(u64, Arc<[LabelId]>)>,
+    worker_rows: Option<WorkerFoldRows>,
+    worker_rows_complete: bool,
 }
 
 impl Default for FoldCounts {
@@ -204,6 +224,8 @@ impl Default for FoldCounts {
             stacks: HashMap::default(),
             scratch_stack: Vec::new(),
             last_stack: None,
+            worker_rows: None,
+            worker_rows_complete: true,
         }
     }
 }
@@ -696,6 +718,57 @@ impl<S: std::hash::BuildHasher> FoldCounts<S> {
     }
 }
 
+fn record_worker_folded_row(
+    counts: &mut FoldCounts,
+    pid: Option<u32>,
+    tid: Option<u32>,
+    comm_labels: usize,
+    period_weight: u64,
+    cpu: Option<u32>,
+    time: Option<u64>,
+) {
+    let Some(rows) = &mut counts.worker_rows else {
+        return;
+    };
+    let Some(labels) = counts.scratch_stack.get(comm_labels..) else {
+        return;
+    };
+    // Most samples have no Rayon frames. Avoid duplicating the folded stack for them.
+    if !labels
+        .iter()
+        .any(|&i| counts.names[i].contains("rayon_core"))
+    {
+        return;
+    }
+    let frames: SmallVec<[&str; 16]> = labels.iter().map(|&id| counts.names[id].as_ref()).collect();
+    if !crate::summary::rayon::is_worker_stack(&frames) {
+        return;
+    }
+    let Some((pid, tid)) = pid.zip(tid) else {
+        counts.worker_rows_complete = false;
+        return;
+    };
+    if let Some(cpu) = cpu {
+        rows.placement.record(pid, u64::from(tid), cpu, time);
+    }
+    let totals = rows
+        .stacks
+        .entry((pid, tid))
+        .or_default()
+        .entry(frames.join(";"))
+        .or_default();
+    totals.0 = totals.0.saturating_add(1);
+    totals.1 = totals.1.wrapping_add(period_weight);
+}
+
+fn sample_comm_label_count(comm: Option<SampleComm<'_>>) -> usize {
+    match comm {
+        Some(SampleComm::Name(name)) => name.trim().split(';').count(),
+        Some(SampleComm::Stored(name)) => name.name[name.trimmed.clone()].split(';').count(),
+        Some(SampleComm::Tid(_)) | None => 1,
+    }
+}
+
 fn add_stack_count<'a, K, Q, S>(
     stacks: &'a mut HashMap<K, u64, S>,
     key: &Q,
@@ -1028,6 +1101,7 @@ pub fn fold_perfdata_file_with_options(
     String::from_utf8(folded).map_err(|error| format!("folded output is not utf-8: {error}"))
 }
 
+#[cfg(test)]
 pub(crate) fn fold_perfdata_file_with_options_and_origin(
     path: &Path,
     options: FoldOptions,
@@ -1046,6 +1120,59 @@ pub(crate) fn fold_perfdata_file_with_options_and_origin(
             .map_err(|error| format!("folded output is not utf-8: {error}"))?,
         first_sample_time,
     ))
+}
+
+/// Folds a recording and returns exact worker rows when all samples can be
+/// resolved directly with PID/TID metadata. Stream replay remains available
+/// for the public fold output, but does not claim worker attribution.
+pub(crate) fn fold_perfdata_file_with_worker_rows(
+    path: &Path,
+    options: FoldOptions,
+) -> Result<FoldedWorkerOutput, String> {
+    fold_perfdata_file_with_worker_rows_inner::<NoopSymbolResolver>(path, options, None)
+}
+
+pub(crate) fn fold_perfdata_file_with_worker_rows_and_symbols<R: SymbolResolver>(
+    path: &Path,
+    options: FoldOptions,
+    symbol_resolver: &R,
+) -> Result<FoldedWorkerOutput, String> {
+    let mut symbol_cache = SymbolFrameCache::new(symbol_resolver);
+    fold_perfdata_file_with_worker_rows_inner(path, options, Some(&mut symbol_cache))
+}
+
+fn fold_perfdata_file_with_worker_rows_inner<R: SymbolResolver>(
+    path: &Path,
+    options: FoldOptions,
+    symbol_cache: Option<&mut SymbolFrameCache<'_, R>>,
+) -> Result<FoldedWorkerOutput, String> {
+    let file = File::open(path).map_err(|error| format!("failed to open perf.data: {error}"))?;
+    let (header, layouts, state) = file_replay_state(None, &file)?;
+    let (mut counts, first_sample_time) = collect_fold_counts_from_source_inner::<R>(
+        &mut FileSource::new(&file)?,
+        header,
+        &layouts,
+        state,
+        options,
+        symbol_cache,
+        FoldCollectionMode {
+            collect_origin: true,
+            capture_worker_rows: true,
+        },
+    )?;
+    let workers = counts
+        .worker_rows_complete
+        .then(|| counts.worker_rows.take())
+        .flatten();
+    let mut folded = Vec::new();
+    write_fold_counts(counts, &mut folded)?;
+    let folded = String::from_utf8(folded)
+        .map_err(|error| format!("folded output is not utf-8: {error}"))?;
+    Ok(FoldedWorkerOutput {
+        folded,
+        workers,
+        first_sample_time,
+    })
 }
 
 /// Collapses parsed perf sample callchains, symbolizing mapped frames through
@@ -1096,31 +1223,6 @@ where
         &mut folded,
     )?;
     String::from_utf8(folded).map_err(|error| format!("folded output is not utf-8: {error}"))
-}
-
-pub(crate) fn fold_perfdata_file_with_symbols_and_origin<R>(
-    path: &Path,
-    options: FoldOptions,
-    symbol_resolver: &R,
-) -> Result<(String, Option<u64>), String>
-where
-    R: SymbolResolver,
-{
-    let file = File::open(path).map_err(|error| format!("failed to open perf.data: {error}"))?;
-    let mut symbol_cache = SymbolFrameCache::new(symbol_resolver);
-    let mut folded = Vec::new();
-    let first_sample_time = write_folded_perfdata_from_file_with_origin(
-        Some(path),
-        &file,
-        options,
-        Some(&mut symbol_cache),
-        &mut folded,
-    )?;
-    Ok((
-        String::from_utf8(folded)
-            .map_err(|error| format!("folded output is not utf-8: {error}"))?,
-        first_sample_time,
-    ))
 }
 
 pub(crate) fn write_folded_perfdata_file_with_options<W>(
@@ -1278,11 +1380,12 @@ fn collect_fold_counts_from_source<R: SymbolResolver>(
         state,
         options,
         symbol_cache,
-        false,
+        FoldCollectionMode::default(),
     )?
     .0)
 }
 
+#[cfg(test)]
 fn collect_fold_counts_and_origin_from_source<R: SymbolResolver>(
     source: &mut impl RecordSource,
     header: PerfHeader,
@@ -1298,7 +1401,10 @@ fn collect_fold_counts_and_origin_from_source<R: SymbolResolver>(
         state,
         options,
         symbol_cache,
-        true,
+        FoldCollectionMode {
+            collect_origin: true,
+            capture_worker_rows: false,
+        },
     )
 }
 
@@ -1309,10 +1415,10 @@ fn collect_fold_counts_from_source_inner<R: SymbolResolver>(
     state: SessionState,
     options: FoldOptions,
     symbol_cache: Option<&mut SymbolFrameCache<'_, R>>,
-    collect_origin: bool,
+    mode: FoldCollectionMode,
 ) -> Result<(FoldCounts, Option<u64>), String> {
     if state.jit.enabled() || layouts_require_stream_parser(layouts) {
-        return if collect_origin {
+        return if mode.collect_origin {
             collect_stream_fold_counts_and_origin(
                 source,
                 header,
@@ -1330,7 +1436,10 @@ fn collect_fold_counts_from_source_inner<R: SymbolResolver>(
         state,
         FoldedOutput::new(symbol_cache, options, layouts.event_name_width),
     );
-    sink.collect_origin = collect_origin;
+    if mode.capture_worker_rows {
+        sink.output.buffers.counts.worker_rows = Some(WorkerFoldRows::default());
+    }
+    sink.collect_origin = mode.collect_origin;
     replay_records(source, header, layouts, options, &mut sink)?;
     if sink.output.requires_stream_parser {
         // No counts have been emitted yet. Replay with fresh metadata and one
@@ -1343,7 +1452,7 @@ fn collect_fold_counts_from_source_inner<R: SymbolResolver>(
             state
         };
         drop(sink.output);
-        return if collect_origin {
+        return if mode.collect_origin {
             collect_stream_fold_counts_and_origin(source, header, layouts, state, options, cache)
         } else {
             collect_stream_fold_counts(source, header, layouts, state, options, cache)
@@ -1653,6 +1762,7 @@ where
     write_fold_counts(counts, writer)
 }
 
+#[cfg(test)]
 fn write_folded_perfdata_from_file_with_origin<R, W>(
     jit_path: Option<&Path>,
     file: &File,
@@ -1715,6 +1825,7 @@ struct FoldedOutput<'a, 'cache, R> {
     event_name_width: usize,
     event_filter: Option<Box<str>>,
     requires_stream_parser: bool,
+    // Worker capture is enabled when FoldCounts::worker_rows is present.
     header_scratch: Vec<u8>,
     buffers: FoldedRenderBuffers,
 }
@@ -1741,14 +1852,36 @@ impl<'a, 'cache, R: SymbolResolver> FoldedOutput<'a, 'cache, R> {
         &mut self,
         accumulator: &mut SessionState,
         sample: &PreparedFoldSample,
+        comm_labels: usize,
     ) -> Result<(), String> {
         // map.c:map__fprintf_dsoname emits paths verbatim. A DSO can alter
         // stack-row parsing or event boundaries, so parse the whole event
         // through the perf script collapser rather than rewriting names.
+        // This parser sees just one recorded sample. Keep its metadata even
+        // when symbol rendering needs perf text. Multiple emitted stacks would
+        // make the mapping ambiguous, so withhold worker attribution then.
+        let mut emitted = false;
         let mut collapser = perf_collapse::PerfScriptCollapser::new(
             self.event_filter.as_deref(),
             |stack, count| {
-                self.buffers.counts.add_stack(stack, count);
+                let counts = &mut self.buffers.counts;
+                counts.add_stack(stack, count);
+                if counts.worker_rows.is_some() {
+                    if emitted {
+                        counts.worker_rows_complete = false;
+                    } else {
+                        record_worker_folded_row(
+                            counts,
+                            sample.pid,
+                            sample.tid,
+                            comm_labels,
+                            count,
+                            sample.cpu,
+                            sample.time,
+                        );
+                        emitted = true;
+                    }
+                }
             },
         );
         PerfScriptOutput {
@@ -1866,6 +1999,9 @@ impl<R: SymbolResolver> SampleOutput for FoldedOutput<'_, '_, R> {
             && name.syntax == CommSyntax::Stream
         {
             self.requires_stream_parser = true;
+            if self.buffers.counts.worker_rows.is_some() {
+                self.buffers.counts.worker_rows_complete = false;
+            }
             return Ok(());
         }
         let (event, count, combined_frame) = if let Some(SampleComm::Stored(name)) = comm
@@ -1908,11 +2044,12 @@ impl<R: SymbolResolver> SampleOutput for FoldedOutput<'_, '_, R> {
                 .as_ref()
                 .is_some_and(|cache| cache.has_retained_sample_ip())
         {
-            return self.fold_perf_text(accumulator, sample);
+            return self.fold_perf_text(accumulator, sample, sample_comm_label_count(comm));
         }
         // Recorded context words are consumed during preparation. perf's
         // unwind-libdw.c:frame_callback retains recovered PCs even when their
         // numeric values overlap that recorded-callchain encoding.
+        let comm_labels = sample_comm_label_count(comm);
         let frames = sample.frames.iter().rev().copied();
         self.buffers.projecting = true;
         let status = FoldFrameResolver::new(&mut accumulator.mmap_table, self.inline)
@@ -1924,9 +2061,19 @@ impl<R: SymbolResolver> SampleOutput for FoldedOutput<'_, '_, R> {
                 &mut self.buffers,
             )?;
         if matches!(status, FoldedRenderStatus::RequiresPerfText) {
-            return self.fold_perf_text(accumulator, sample);
+            return self.fold_perf_text(accumulator, sample, comm_labels);
         }
         if !self.buffers.counts.scratch_stack.is_empty() {
+            let period_weight = if self.count_periods { count } else { 1 };
+            record_worker_folded_row(
+                &mut self.buffers.counts,
+                sample.pid,
+                sample.tid,
+                comm_labels,
+                period_weight,
+                sample.cpu,
+                sample.time,
+            );
             self.buffers.counts.add_prepared(
                 &mut self.buffers.current,
                 if self.count_periods {
@@ -6372,6 +6519,8 @@ mod tests {
                 ),
                 scratch_stack: Vec::new(),
                 last_stack: None,
+                worker_rows: None,
+                worker_rows_complete: true,
             };
             if let Some(text) = text {
                 counts.scratch_stack = counts.append_serialized_labels(text).into_vec();
@@ -6409,6 +6558,8 @@ mod tests {
             stacks: super::HashMap::with_capacity_and_hasher(32, CountingCollisionHasher(hashes)),
             scratch_stack: Vec::new(),
             last_stack: None,
+            worker_rows: None,
+            worker_rows_complete: true,
         };
         for (text, weight) in [
             ("root;\u{e9};dup;dup", 1),
@@ -6460,6 +6611,8 @@ mod tests {
             ),
             scratch_stack: Vec::new(),
             last_stack: None,
+            worker_rows: None,
+            worker_rows_complete: true,
         };
         counts.add_rendered("root;\u{e9}", 2);
         let labels = counts.append_serialized_labels("root;\u{e9}");
@@ -8224,7 +8377,9 @@ mod tests {
             },
             9,
         );
+        direct.buffers.counts.worker_rows = Some(super::WorkerFoldRows::default());
         direct.write_sample_event(&mut state, &sample).unwrap();
+        assert!(direct.buffers.counts.worker_rows_complete);
         let mut script = Vec::new();
         let mut cache = SymbolFrameCache::new(&resolver);
         let mut text = super::PerfScriptOutput {
@@ -12953,6 +13108,29 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn worker_fold_rows_keep_resolved_stack_and_fail_closed_without_ids() {
+        let mut counts = super::FoldCounts {
+            worker_rows: Some(super::WorkerFoldRows::default()),
+            ..Default::default()
+        };
+        counts.scratch_stack = counts
+            .append_serialized_labels("comm;rayon_core::registry::main_loop;app::work")
+            .into_vec();
+
+        super::record_worker_folded_row(&mut counts, Some(7), Some(20), 1, 99, Some(3), Some(10));
+        super::record_worker_folded_row(&mut counts, Some(7), None, 1, 88, None, None);
+
+        let rows = counts.worker_rows.as_ref().expect("worker rows");
+        assert_eq!(
+            rows.stacks
+                .get(&(7, 20))
+                .and_then(|stacks| stacks.get("rayon_core::registry::main_loop;app::work")),
+            Some(&(1, 99))
+        );
+        assert!(!counts.worker_rows_complete);
     }
 
     #[test]

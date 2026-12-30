@@ -8,10 +8,9 @@ use crate::flamegraph::{
     BuiltinFlamegraphRenderer, FlamegraphRenderer, FlamegraphRequest, INFERNO_DEFAULT_TITLE,
 };
 use crate::manifest::{BackendName, RunManifest};
-use crate::perfdata::fold::{
-    FoldOptions, fold_perfdata_file_with_options_and_origin,
-    fold_perfdata_file_with_symbols_and_origin,
-};
+use crate::perfdata::fold::FoldOptions;
+#[cfg(test)]
+use crate::perfdata::fold::fold_perfdata_file_with_options_and_origin;
 use crate::platform::{NativeThreadLister, ThreadLister};
 use crate::process::{CommandOutput, CommandRunner, CommandSpec, FinalizationScope};
 use crate::summary::threads::{
@@ -31,6 +30,7 @@ pub enum PerfRecordTarget {
 }
 
 const PERF_PROFILE_THREAD_LIMIT: usize = 20;
+use crate::perfdata::fold::WorkerFoldRows as RayonWorkerRows;
 
 #[derive(serde::Serialize)]
 struct CpuProfileSummary<'a> {
@@ -58,6 +58,7 @@ pub fn build_perf_record_command(
     command = command.args([
         "-F".to_string(),
         frequency.to_string(),
+        "--sample-cpu".to_string(),
         "-g".to_string(),
         "--call-graph".to_string(),
         callgraph.to_string(),
@@ -162,7 +163,7 @@ where
         let jit = jpperf.map_or_else(CapturedJitArtifacts::default, |launch| {
             launch.capture(&perf_data, capture_started)
         });
-        let (folded_stacks, profile_summary) = fold_with_logs(
+        let (folded_stacks, profile_summary, worker_rows) = fold_with_logs(
             &perf_data,
             request,
             self.runner,
@@ -178,6 +179,7 @@ where
             &folded_summary,
             &folded_stacks,
             request.event,
+            worker_rows,
         )?;
         let flamegraph_output = match self.flamegraph_renderer.render(&FlamegraphRequest {
             title: INFERNO_DEFAULT_TITLE.to_string(),
@@ -533,6 +535,12 @@ fn perf_artifacts(
     perf_data: std::path::PathBuf,
 ) -> Vec<std::path::PathBuf> {
     let mut artifacts = layout.standard_manifest_artifacts();
+    let worker_path = layout
+        .root()
+        .join(crate::summary::rayon_views::STACKS_RAYON_WORKERS_FOLDED);
+    if worker_path.is_file() {
+        artifacts.push(worker_path);
+    }
     artifacts.push(perf_data);
     artifacts.push(layout.stacks_folded());
     artifacts.push(layout.flamegraph_svg());
@@ -565,7 +573,7 @@ fn fold_with_logs<R: CommandRunner>(
     layout: &ArtifactLayout,
     output: &CommandOutput,
     recorder_failed: bool,
-) -> BackendResult<(String, PerfProfileSummary)> {
+) -> BackendResult<(String, PerfProfileSummary, Option<RayonWorkerRows>)> {
     match fold_and_summarize_perfdata(
         perf_data,
         request.symbols,
@@ -649,14 +657,34 @@ fn write_profile_summary(
     folded: &FoldedStackSummary,
     stacks: &str,
     event: PerfEvent,
+    worker_rows: Option<RayonWorkerRows>,
 ) -> BackendResult<()> {
     use std::fmt::Write as _;
 
-    let rayon = crate::summary::rayon::summarize_folded_rayon_with_threads(
-        stacks,
-        &profile.threads,
-        profile.threads.len() >= PERF_PROFILE_THREAD_LIMIT,
-    );
+    let rayon = if let Some(rows) = worker_rows {
+        let mut summary =
+            crate::summary::rayon::summarize_folded_rayon_with_worker_rows(stacks, &rows.stacks);
+        if let Some(report) = summary.as_mut() {
+            let hardware = rows
+                .placement
+                .finish(crate::summary::rayon_hardware::CpuPlacementSource::LinuxPerf);
+            if hardware.sampled_workers > 0 {
+                report.hardware = Some(hardware);
+            }
+            let workers = render_rayon_worker_folded(&rows.stacks)?;
+            if !workers.is_empty() {
+                std::fs::write(
+                    layout
+                        .root()
+                        .join(crate::summary::rayon_views::STACKS_RAYON_WORKERS_FOLDED),
+                    workers,
+                )?;
+            }
+        }
+        summary
+    } else {
+        crate::summary::rayon::summarize_folded_rayon_without_worker_balance(stacks)
+    };
     let rayon_unit = match event {
         PerfEvent::Cycles => "cycles",
         PerfEvent::CpuClock | PerfEvent::TaskClock => "nanoseconds",
@@ -700,6 +728,28 @@ fn write_profile_summary(
     Ok(())
 }
 
+fn render_rayon_worker_folded(
+    rows: &crate::summary::rayon::FoldedWorkerRows,
+) -> BackendResult<String> {
+    use std::fmt::Write as _;
+
+    let mut folded = String::new();
+    for (&(pid, tid), stacks) in rows {
+        let frame =
+            crate::summary::rayon_views::format_worker_frame(&format!("pid:{pid}/tid:{tid}"))?;
+        for (stack, &(_, weight)) in stacks {
+            if weight == 0
+                || stack.is_empty()
+                || !crate::summary::rayon::is_worker_stack(&stack.split(';').collect::<Vec<_>>())
+            {
+                continue;
+            }
+            writeln!(folded, "{frame};{stack} {weight}")?;
+        }
+    }
+    Ok(folded)
+}
+
 fn fold_and_summarize_perfdata<R: CommandRunner>(
     perf_data: &Path,
     symbols: bool,
@@ -707,25 +757,27 @@ fn fold_and_summarize_perfdata<R: CommandRunner>(
     runner: &R,
     bucket_width_ns: u64,
     limit: usize,
-) -> BackendResult<(String, PerfProfileSummary)> {
+) -> BackendResult<(String, PerfProfileSummary, Option<RayonWorkerRows>)> {
     let options = FoldOptions {
         count_periods: true,
         inline: true,
     };
-    let (folded, first_sample_ns) = if symbols {
+    let output = if symbols {
         let resolver =
             perf_symbol_resolver_for_current_home_with_symbolizer(runner, perf_data, symbolizer);
-        fold_perfdata_file_with_symbols_and_origin(perf_data, options, &resolver)?
+        crate::perfdata::fold::fold_perfdata_file_with_worker_rows_and_symbols(
+            perf_data, options, &resolver,
+        )?
     } else {
-        fold_perfdata_file_with_options_and_origin(perf_data, options)?
+        crate::perfdata::fold::fold_perfdata_file_with_worker_rows(perf_data, options)?
     };
     let summary = summarize_perfdata_profile_file_with_origin(
         perf_data,
         bucket_width_ns,
         limit,
-        first_sample_ns,
+        output.first_sample_time,
     )?;
-    Ok((folded, summary))
+    Ok((output.folded, summary, output.workers))
 }
 
 impl<R, T, F> LinuxPerfBackend<'_, R, T, F>
@@ -1068,7 +1120,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&summary).unwrap(), expected);
         let out = tempfile::tempdir().expect("artifact directory");
         let layout = ArtifactLayout::new(out.path().to_path_buf());
-        write_profile_summary(&layout, &profile, &folded, "", PerfEvent::Default)
+        write_profile_summary(&layout, &profile, &folded, "", PerfEvent::Default, None)
             .expect("write profile summary");
         let actual: serde_json::Value = serde_json::from_slice(
             &std::fs::read(layout.summary_json()).expect("read summary JSON"),
@@ -1092,6 +1144,25 @@ mod tests {
             summary.profile.timeline.buckets.as_ptr(),
             profile.timeline.buckets.as_ptr()
         ));
+    }
+
+    #[test]
+    fn worker_folded_artifact_uses_escaped_pid_tid_root_and_period_weight() {
+        let rows = std::collections::BTreeMap::from([(
+            (7, 20),
+            std::collections::BTreeMap::from([
+                ("app::startup".to_owned(), (4, 50)),
+                (
+                    "rayon_core::registry::main_loop;app::work".to_owned(),
+                    (3, 99),
+                ),
+            ]),
+        )]);
+        let actual = render_rayon_worker_folded(&rows).expect("render worker folded rows");
+        assert_eq!(
+            actual,
+            "[worker] pid:7/tid:20;rayon_core::registry::main_loop;app::work 99\n"
+        );
     }
 
     #[test]
@@ -1316,6 +1387,10 @@ mod tests {
 
         assert_eq!(actual.0, expected_folded);
         assert_eq!(actual.1, expected_profile);
+        assert!(
+            actual.2.is_none(),
+            "missing TID must omit exact worker rows"
+        );
         assert_eq!(actual.1.timeline.first_sample_ns, Some(21));
         assert_eq!(record_traversals, 2);
     }

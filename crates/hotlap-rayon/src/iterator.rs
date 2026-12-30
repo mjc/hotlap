@@ -8,7 +8,7 @@ use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use serde_json::json;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::Instant;
 
@@ -21,26 +21,24 @@ pub struct ProfiledIterator<'pool, I, P> {
     context: Context<'pool, P>,
 }
 
+const NO_WORKER: usize = usize::MAX;
+
+fn encode_worker(worker: Option<usize>) -> usize {
+    worker.unwrap_or(NO_WORKER)
+}
+
+fn decode_worker(raw: usize) -> Option<usize> {
+    (raw != NO_WORKER).then_some(raw)
+}
+
 struct Context<'pool, P> {
     pool: &'pool ProfiledPool<P>,
     job_label: Option<JobLabel>,
-    label: Arc<str>,
+    label: Option<Arc<str>>,
     id: u64,
     parent: Option<u64>,
     depth: usize,
-}
-
-impl<P> Clone for Context<'_, P> {
-    fn clone(&self) -> Self {
-        Self {
-            pool: self.pool,
-            job_label: self.job_label.clone(),
-            label: Arc::clone(&self.label),
-            id: self.id,
-            parent: self.parent,
-            depth: self.depth,
-        }
-    }
+    split_worker: AtomicUsize,
 }
 
 impl<P> Context<'_, P> {
@@ -48,22 +46,66 @@ impl<P> Context<'_, P> {
         self.pool.session.enabled && (self.pool.contains_worker)(&self.pool.pool)
     }
 
-    fn child(&self) -> Self {
+    fn has_events(&self) -> bool {
+        self.label.is_some()
+    }
+
+    fn current_worker(&self) -> Option<usize> {
+        (self.has_events() && self.can_record())
+            .then(rayon::current_thread_index)
+            .flatten()
+    }
+
+    fn record_split_worker(&self) -> Option<usize> {
+        if !self.has_events() {
+            return None;
+        }
+        let worker = self
+            .can_record()
+            .then(rayon::current_thread_index)
+            .flatten();
+        self.split_worker
+            .store(encode_worker(worker), Ordering::Relaxed);
+        worker
+    }
+
+    fn start_event(&self) -> Option<Instant> {
+        (self.has_events() && self.can_record()).then(Instant::now)
+    }
+
+    fn child(&self, split_worker: Option<usize>) -> Self {
+        let id = if self.has_events() {
+            next_id()
+        } else {
+            self.id
+        };
         Self {
-            id: next_id(),
+            pool: self.pool,
+            job_label: self.job_label.clone(),
+            label: self.label.clone(),
+            id,
             parent: Some(self.id),
             depth: self.depth.saturating_add(1),
-            ..self.clone()
+            split_worker: AtomicUsize::new(encode_worker(split_worker)),
         }
     }
 
-    fn partition(&self, items: u64, started: Instant) {
-        if !self.can_record() {
-            return;
+    fn emit_event(&self, mut event: serde_json::Value) {
+        if let Some(split_worker) = decode_worker(self.split_worker.load(Ordering::Relaxed))
+            && let Some(fields) = event.as_object_mut()
+        {
+            fields.insert("split_worker".into(), json!(split_worker));
         }
-        self.pool.session.event(json!({
+        self.pool.session.event(event);
+    }
+
+    fn partition(&self, items: u64, started: Instant) {
+        let Some(label) = self.label.as_deref() else {
+            return;
+        };
+        self.emit_event(json!({
             "kind": "partition",
-            "label": self.label.as_ref(),
+            "label": label,
             "id": self.id,
             "parent": self.parent,
             "depth": self.depth,
@@ -82,14 +124,18 @@ impl<P> Context<'_, P> {
         }
     }
 
-    fn reduce<R>(&self, started: Instant, work: impl FnOnce() -> R) -> R {
+    fn reduce<R>(&self, work: impl FnOnce() -> R) -> R {
         if !self.can_record() {
             return work();
         }
+        let Some(label) = self.label.as_deref() else {
+            return self.execute(work);
+        };
+        let started = Instant::now();
         let result = self.execute(work);
-        self.pool.session.event(json!({
+        self.emit_event(json!({
             "kind": "reduce",
-            "label": self.label.as_ref(),
+            "label": label,
             "id": self.id,
             "parent": self.parent,
             "depth": self.depth,
@@ -185,28 +231,31 @@ where
 
     fn split_at(self, index: usize) -> (Self, Self, Self::Reducer) {
         let (left, right, reducer) = self.inner.split_at(index);
-        let reducer_context = self.context;
+        let split_worker = self.context.current_worker();
+        let left_context = self.context.child(split_worker);
+        let right_context = self.context.child(split_worker);
         (
             Self {
                 inner: left,
-                context: reducer_context.child(),
+                context: left_context,
             },
             Self {
                 inner: right,
-                context: reducer_context.child(),
+                context: right_context,
             },
             InstrumentedReducer {
                 inner: reducer,
-                context: reducer_context,
+                context: self.context,
             },
         )
     }
 
     fn into_folder(self) -> Self::Folder {
+        let started = self.context.start_event();
         InstrumentedFolder {
             inner: self.inner.into_folder(),
             context: self.context,
-            started: Instant::now(),
+            started,
             items: 0,
             emit_partition: true,
         }
@@ -223,16 +272,18 @@ where
     P: Sync,
 {
     fn split_off_left(&self) -> Self {
+        let split_worker = self.context.record_split_worker();
         Self {
             inner: self.inner.split_off_left(),
-            context: self.context.child(),
+            context: self.context.child(split_worker),
         }
     }
 
     fn to_reducer(&self) -> Self::Reducer {
+        let split_worker = self.context.current_worker();
         InstrumentedReducer {
             inner: self.inner.to_reducer(),
-            context: self.context.child(),
+            context: self.context.child(split_worker),
         }
     }
 }
@@ -240,7 +291,7 @@ where
 struct InstrumentedFolder<'pool, F, P> {
     inner: F,
     context: Context<'pool, P>,
-    started: Instant,
+    started: Option<Instant>,
     items: u64,
     emit_partition: bool,
 }
@@ -273,16 +324,6 @@ where
     where
         I: IntoIterator<Item = Item>,
     {
-        if !self.context.can_record() {
-            return Self {
-                inner: self.inner.consume_iter(iter),
-                context: self.context,
-                started: self.started,
-                items: self.items,
-                emit_partition: self.emit_partition,
-            };
-        }
-
         let Self {
             inner,
             context,
@@ -290,12 +331,26 @@ where
             items,
             emit_partition,
         } = self;
+        if !context.can_record() {
+            return Self {
+                inner: inner.consume_iter(iter),
+                context,
+                started,
+                items,
+                emit_partition,
+            };
+        }
+
         let mut count = 0u64;
-        let inner = context.execute(|| {
-            inner.consume_iter(iter.into_iter().inspect(|_| {
-                count = count.saturating_add(1);
-            }))
-        });
+        let inner = if started.is_some() {
+            context.execute(|| {
+                inner.consume_iter(iter.into_iter().inspect(|_| {
+                    count = count.saturating_add(1);
+                }))
+            })
+        } else {
+            context.execute(|| inner.consume_iter(iter))
+        };
         Self {
             inner,
             context,
@@ -307,8 +362,10 @@ where
 
     fn complete(self) -> Self::Result {
         let result = self.inner.complete();
-        if self.emit_partition {
-            self.context.partition(self.items, self.started);
+        if self.emit_partition
+            && let Some(started) = self.started
+        {
+            self.context.partition(self.items, started);
         }
         result
     }
@@ -329,9 +386,7 @@ where
     P: Sync,
 {
     fn reduce(self, left: Result, right: Result) -> Result {
-        let started = Instant::now();
-        self.context
-            .reduce(started, || self.inner.reduce(left, right))
+        self.context.reduce(|| self.inner.reduce(left, right))
     }
 }
 
@@ -386,14 +441,15 @@ where
     fn split_at(self, index: usize) -> (Self, Self) {
         let Self { inner, context } = self;
         let (left, right) = inner.split_at(index);
+        let split_worker = context.current_worker();
         (
             Self {
                 inner: left,
-                context: context.child(),
+                context: context.child(split_worker),
             },
             Self {
                 inner: right,
-                context: context.child(),
+                context: context.child(split_worker),
             },
         )
     }
@@ -403,16 +459,21 @@ where
         F: Folder<Self::Item>,
     {
         let Self { inner, context } = self;
-        let started = Instant::now();
+        if !context.can_record() {
+            return inner.fold_with(folder);
+        }
+        let started = context.has_events().then(Instant::now);
         let folder = InstrumentedFolder {
             inner: folder,
-            context: context.clone(),
+            context,
             started,
             items: 0,
             emit_partition: false,
         };
         let folder = inner.fold_with(folder);
-        context.partition(folder.items, started);
+        if let Some(started) = folder.started {
+            folder.context.partition(folder.items, started);
+        }
         folder.inner
     }
 }
@@ -424,15 +485,17 @@ impl<P> ProfiledPool<P> {
         I: ParallelIterator,
         P: Sync,
     {
+        let has_events = self.session.events.is_some();
         ProfiledIterator {
             inner: iter,
             context: Context {
                 pool: self,
-                label: Arc::from(label),
+                label: has_events.then(|| Arc::from(label)),
                 job_label: self.label(label),
-                id: next_id(),
+                id: if has_events { next_id() } else { 0 },
                 parent: None,
                 depth: 0,
+                split_worker: AtomicUsize::new(NO_WORKER),
             },
         }
     }

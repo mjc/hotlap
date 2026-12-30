@@ -98,6 +98,11 @@ impl JobLabel {
         if let Some(outer) = &resume.0 {
             outer.finish();
         }
+        let task = if self.sink.summary_only.load(Ordering::Acquire) {
+            0
+        } else {
+            task
+        };
         ACTIVE.set(Some(Segment {
             label: self.clone(),
             task,

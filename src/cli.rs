@@ -49,11 +49,29 @@ pub enum CliCommand {
     ///
     /// Modes: full report (default when omitted), top, search, callers, syscalls, summary, diff.
     Analyze(FlamegraphReportArgs),
+    /// Repeat an unprofiled command with different requested Rayon pool sizes.
+    Scale(ScaleArgs),
     /// Low-level offline folding, rendering, parsing, and summarization commands.
     Plumbing {
         #[command(subcommand)]
         command: PlumbingCommand,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct ScaleArgs {
+    /// Requested `RAYON_NUM_THREADS` values, including the one-worker baseline.
+    #[arg(long, value_delimiter = ',', default_value = "1,2,4,8")]
+    pub threads: Vec<usize>,
+    /// Number of unprofiled repetitions for each requested pool size.
+    #[arg(long, default_value_t = 5)]
+    pub trials: usize,
+    /// Print the scale report as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Command to launch; place it after `--`.
+    #[arg(last = true, required = true)]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -355,7 +373,7 @@ impl CliCommand {
                 duration_secs: args.duration_secs,
                 command: args.command.clone(),
             }),
-            Self::Plumbing { .. } | Self::Analyze(_) => None,
+            Self::Plumbing { .. } | Self::Analyze(_) | Self::Scale(_) => None,
         }
     }
 
@@ -368,6 +386,7 @@ impl CliCommand {
             | Self::Latency(args)
             | Self::Async(args) => args.json,
             Self::Profile(args) => args.json,
+            Self::Scale(args) => args.json,
             Self::Analyze(args) => args.json,
             Self::Plumbing { command } => match command {
                 PlumbingCommand::Summarize(args) => args.json,

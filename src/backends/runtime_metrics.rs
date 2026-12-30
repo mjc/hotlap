@@ -745,7 +745,7 @@ const fn delta_option(start: Option<u64>, end: Option<u64>) -> Option<u64> {
 }
 
 #[allow(clippy::cast_precision_loss)] // Utilization is a display ratio; the counters stay exact.
-fn ratio_percent(numerator: u64, denominator: u64) -> f64 {
+pub(super) fn ratio_percent(numerator: u64, denominator: u64) -> f64 {
     if denominator == 0 {
         return 0.0;
     }

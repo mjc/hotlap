@@ -122,6 +122,16 @@ splits its parent's interval so each segment belongs to one label on that
 thread. Percentiles describe segment durations. Time spent waiting inside a
 job counts toward its elapsed time. It does not measure CPU consumption.
 
+The event stream records submission, start and end times on a monotonic clock.
+`spawn`, `spawn_fifo` and external `install` calls contribute queue delays.
+Inline calls and callbacks have no measured queue delay. A dropped job that
+never started contributes a cancellation and no execution duration.
+
+Use `jobs.profile` to compare partition sizes and durations. The split worker
+and execution worker can differ. Only the optional scheduler patch can tell
+you whether Rayon stole the job. Reduction percentages use the sum of measured
+partition and reduction time as the denominator.
+
 The default `runtime-metrics` feature records one initial and one final
 snapshot plus a sample every 100 ms. Use `with_interval` to change the period
 or `snapshot` to inspect a pool directly. Peaks between samples can be missed.

@@ -18,6 +18,7 @@ use crate::folded::{deannotate, printable_field};
 use crate::summary::threads::ThreadProfileSummary;
 
 pub const RAYON_SUMMARY_SCHEMA_VERSION: u32 = 1;
+pub(crate) type FoldedWorkerRows = BTreeMap<(u32, u32), BTreeMap<String, (u64, u64)>>;
 
 const BASE_SAMPLED_CAVEAT: &str = "sampled call stacks estimate time distribution only; exact steal, park, wake, and queue-depth counts are not observable without instrumentation";
 const THREAD_COMM_CAVEAT: &str = "worker balance uses sample counts from profile.threads matched by thread name. Shared names may include unrelated work. Event weights depend on sampling periods and can differ from CPU time.";
@@ -45,6 +46,9 @@ pub struct RayonProfileSummary {
     /// Per-worker imbalance metrics when distinct thread identities are available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_balance: Option<RayonWorkerBalance>,
+    /// CPU/core placement observed in native per-sample capture data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<super::rayon_hardware::RayonHardwareSummary>,
     /// Honest scope caveats describing what sampled stacks cannot establish.
     pub caveats: Vec<String>,
 }
@@ -82,7 +86,7 @@ pub struct RayonModuleEntry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RayonWorkerBasis {
-    /// Exact per-sample `(tid, name)` from native recorder samples (e.g., macOS xctrace).
+    /// Exact per-sample identity from native samples or perf PID/TID metadata.
     SampledThreadIds,
     /// Thread totals from `profile.threads` filtered to `comm` values seen with Rayon stacks (e.g., Linux perf).
     ProfileThreadsByComm,
@@ -106,6 +110,8 @@ pub struct RayonWorkerEntry {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tid: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u64>,
     pub name: String,
     pub weight: u64,
     pub percent_of_workers: f64,
@@ -210,25 +216,89 @@ struct ThreadRayonCounts {
 
 impl ThreadRayonCounts {
     fn record(&mut self, (class, worker): (StackLeafClass, bool), weight: u64) {
+        self.record_many((class, worker), 1, weight);
+    }
+
+    fn record_many(&mut self, (class, worker): (StackLeafClass, bool), samples: u64, weight: u64) {
         self.worker_seen |= worker;
         self.weight = self.weight.saturating_add(weight);
-        self.samples = self.samples.saturating_add(1);
+        self.samples = self.samples.saturating_add(samples);
         match class {
             StackLeafClass::Scheduler(_) => {
                 self.scheduler_weight = self.scheduler_weight.saturating_add(weight);
-                self.scheduler_samples = self.scheduler_samples.saturating_add(1);
+                self.scheduler_samples = self.scheduler_samples.saturating_add(samples);
             }
             StackLeafClass::Iterator => {
                 self.iterators_weight = self.iterators_weight.saturating_add(weight);
-                self.iterators_samples = self.iterators_samples.saturating_add(1);
+                self.iterators_samples = self.iterators_samples.saturating_add(samples);
             }
             StackLeafClass::Application => {
                 self.application_weight = self.application_weight.saturating_add(weight);
-                self.application_samples = self.application_samples.saturating_add(1);
+                self.application_samples = self.application_samples.saturating_add(samples);
             }
             StackLeafClass::NonRayon => {}
         }
     }
+}
+
+/// Replaces comm-derived workers with exact rows captured before perf stack
+/// collapse. Row tuples contain `(sample_count, period_weight)`.
+pub(crate) fn summarize_folded_rayon_with_worker_rows(
+    folded: &str,
+    rows: &FoldedWorkerRows,
+) -> Option<RayonProfileSummary> {
+    let mut summary = summarize_folded_rayon(folded)?;
+    summary.worker_balance = None;
+    summary.caveats.retain(|note| {
+        note != THREAD_COMM_CAVEAT && note != TRUNCATED_THREADS_CAVEAT && note != FOLDED_ROOT_CAVEAT
+    });
+    let mut workers = Vec::new();
+    for (&(pid, tid), stacks) in rows {
+        let mut counts = ThreadRayonCounts::default();
+        for (stack, &(samples, weight)) in stacks {
+            if samples == 0 || stack.is_empty() {
+                continue;
+            }
+            let frames = stack.split(';').collect::<Vec<_>>();
+            let (class, _, _, worker) = classify_stack(&frames);
+            if class != StackLeafClass::NonRayon {
+                counts.record_many((class, worker), samples, weight);
+            }
+        }
+        if counts.worker_seen && counts.samples > 0 {
+            workers.push(RayonWorkerEntry {
+                id: format!("pid:{pid}/tid:{tid}"),
+                tid: Some(u64::from(tid)),
+                pid: Some(u64::from(pid)),
+                name: format!("pid {pid} tid {tid}"),
+                weight: counts.samples,
+                percent_of_workers: 0.0,
+                event_weight: Some(counts.weight),
+                scheduler_weight: Some(counts.scheduler_weight),
+                iterators_weight: Some(counts.iterators_weight),
+                application_weight: Some(counts.application_weight),
+            });
+        }
+    }
+    if workers.is_empty() {
+        if !summary
+            .caveats
+            .iter()
+            .any(|note| note == NO_WORKER_ID_CAVEAT)
+        {
+            summary.caveats.push(NO_WORKER_ID_CAVEAT.to_owned());
+        }
+        return Some(summary);
+    }
+    summary.worker_balance = Some(build_worker_balance(
+        RayonWorkerBasis::SampledThreadIds,
+        workers,
+        false,
+    ));
+    summary
+        .caveats
+        .retain(|note| note != NO_WORKER_ID_CAVEAT && note != THREAD_COMM_CAVEAT);
+    Some(summary)
 }
 
 /// Incremental per-sample Rayon accumulator for native recorders that observe
@@ -265,10 +335,10 @@ impl RayonSampleAccumulator {
         weight: u64,
         tid: Option<u64>,
         thread_name: Option<&str>,
-    ) {
+    ) -> bool {
         let frames: Vec<&str> = frames_root_to_leaf.into_iter().collect();
         let Some(class) = self.record_stack(&frames, weight) else {
-            return;
+            return false;
         };
         if let Some(tid) = tid {
             let entry = self.by_tid.entry(tid).or_insert_with(|| ThreadRayonCounts {
@@ -286,6 +356,7 @@ impl RayonSampleAccumulator {
         } else {
             self.unassigned_rayon_samples = self.unassigned_rayon_samples.saturating_add(1);
         }
+        class.1
     }
 
     fn record_stack(&mut self, frames: &[&str], weight: u64) -> Option<(StackLeafClass, bool)> {
@@ -343,6 +414,7 @@ impl RayonSampleAccumulator {
                 (weight > 0).then(|| RayonWorkerEntry {
                     id: format!("tid:{tid}"),
                     tid: Some(tid),
+                    pid: None,
                     name: counts.name,
                     weight,
                     percent_of_workers: 0.0,
@@ -453,6 +525,7 @@ impl RayonSampleAccumulator {
             },
             scheduler_modules,
             worker_balance,
+            hardware: None,
             caveats,
         })
     }
@@ -466,6 +539,23 @@ impl RayonSampleAccumulator {
 #[must_use]
 pub fn summarize_folded_rayon(folded: &str) -> Option<RayonProfileSummary> {
     summarize_folded_inner(folded, None, false)
+}
+
+/// Summarizes Rayon work while omitting worker balance when exact sample IDs
+/// are unavailable.
+pub(crate) fn summarize_folded_rayon_without_worker_balance(
+    folded: &str,
+) -> Option<RayonProfileSummary> {
+    let mut summary = summarize_folded_rayon(folded)?;
+    summary.worker_balance = None;
+    summary.caveats.retain(|note| {
+        note != THREAD_COMM_CAVEAT
+            && note != FOLDED_ROOT_CAVEAT
+            && note != TRUNCATED_THREADS_CAVEAT
+            && note != NO_WORKER_ID_CAVEAT
+    });
+    summary.caveats.push(NO_WORKER_ID_CAVEAT.to_owned());
+    Some(summary)
 }
 
 /// Detects native Rayon execution and summarizes sampled work and worker
@@ -572,6 +662,7 @@ fn profile_threads_balance(
             workers.push(RayonWorkerEntry {
                 id: format!("tid:{}", thread.tid),
                 tid: Some(u64::from(thread.tid)),
+                pid: thread.pid.map(u64::from),
                 name: thread.comm.clone(),
                 weight: u64::try_from(thread.samples).unwrap_or(u64::MAX),
                 percent_of_workers: 0.0,
@@ -608,6 +699,7 @@ fn folded_root_balance(
         .map(|(root, counts)| RayonWorkerEntry {
             id: root.to_owned(),
             tid: None,
+            pid: None,
             name: root.to_owned(),
             weight: counts.weight,
             percent_of_workers: 0.0,
@@ -775,6 +867,42 @@ pub fn render_rayon_summary_text(summary: &RayonProfileSummary, unit: &str) -> S
     if let Some(balance) = &summary.worker_balance {
         render_balance(&mut out, balance);
     }
+    if let Some(hardware) = &summary.hardware {
+        out.push_str("  hardware placement (sample counts, not utilization):\n");
+        let _ = writeln!(
+            out,
+            "    source: {}; {} workers, {} samples across {} CPU/core IDs",
+            hardware.source.as_str(),
+            hardware.sampled_workers,
+            hardware.samples_with_cpu,
+            hardware.cpus.len()
+        );
+        if hardware.workers_observed_on_multiple_cpus > 0 {
+            let _ = writeln!(
+                out,
+                "    workers observed on multiple CPUs: {}",
+                hardware.workers_observed_on_multiple_cpus
+            );
+        }
+        if hardware.observed_cpu_change_lower_bound > 0 {
+            let _ = writeln!(
+                out,
+                "    observed CPU changes between timestamp-ordered samples (lower bound, not exact migrations): {}",
+                hardware.observed_cpu_change_lower_bound
+            );
+        }
+        for cpu in &hardware.cpus {
+            let _ = writeln!(out, "    CPU/core {}: {} samples", cpu.cpu, cpu.samples);
+        }
+        for unavailable in &hardware.unavailable {
+            let _ = writeln!(
+                out,
+                "    unavailable {:?}: {}",
+                unavailable.metric,
+                printable_field(&unavailable.reason)
+            );
+        }
+    }
     if !summary.caveats.is_empty() {
         out.push_str("  caveats:\n");
         for caveat in &summary.caveats {
@@ -843,6 +971,20 @@ fn render_balance(out: &mut String, balance: &RayonWorkerBalance) {
         out.push('\n');
     }
 }
+
+pub(crate) fn is_worker_stack(frames: &[&str]) -> bool {
+    classify_stack(frames).3
+}
+
+pub(crate) fn classify_lane(frames: &[&str]) -> Option<&'static str> {
+    match classify_stack(frames).0 {
+        StackLeafClass::NonRayon => None,
+        StackLeafClass::Scheduler(_) => Some("scheduler"),
+        StackLeafClass::Iterator => Some("iterator"),
+        StackLeafClass::Application => Some("application"),
+    }
+}
+
 fn classify_stack(frames: &[&str]) -> (StackLeafClass, bool, bool, bool) {
     let mut worker = false;
     let mut core_seen = false;
@@ -1227,6 +1369,57 @@ main;my_app::startup 10
         let rendered = render_rayon_summary_text(&summary, "nanoseconds");
         assert!(rendered.contains("worker 1"));
         assert!(!rendered.contains("worker\n1"));
+    }
+
+    #[test]
+    fn resolved_worker_rows_keep_pid_tid_identity_and_period_weights() {
+        let folded = "rayon-0;rayon_core::registry::main_loop;app::work 240";
+        let mut rows = BTreeMap::new();
+        for tid in 1..=24_u32 {
+            rows.insert(
+                (9, tid),
+                BTreeMap::from([(
+                    "rayon_core::registry::main_loop;app::work".to_owned(),
+                    (2, u64::from(tid) * 10),
+                )]),
+            );
+        }
+        rows.insert(
+            (10, 1),
+            BTreeMap::from([(
+                "rayon_core::registry::main_loop;app::work".to_owned(),
+                (3, 75),
+            )]),
+        );
+
+        let summary = summarize_folded_rayon_with_worker_rows(folded, &rows)
+            .expect("Rayon worker row summary");
+        let balance = summary.worker_balance.expect("exact worker balance");
+        assert_eq!(balance.worker_count, 25);
+        assert_eq!(balance.total_weight, 51);
+        let first = balance
+            .workers
+            .iter()
+            .find(|worker| worker.id == "pid:9/tid:1")
+            .expect("first PID/TID worker");
+        assert_eq!(first.weight, 2);
+        assert_eq!(first.event_weight, Some(10));
+        let reused_tid = balance
+            .workers
+            .iter()
+            .find(|worker| worker.id == "pid:10/tid:1")
+            .expect("same TID under a second PID");
+        assert_eq!(reused_tid.weight, 3);
+        assert_eq!(reused_tid.event_weight, Some(75));
+
+        let unavailable = summarize_folded_rayon_without_worker_balance(folded)
+            .expect("aggregate Rayon summary without worker rows");
+        assert!(unavailable.worker_balance.is_none());
+        assert!(
+            unavailable
+                .caveats
+                .contains(&NO_WORKER_ID_CAVEAT.to_owned())
+        );
     }
 
     #[test]

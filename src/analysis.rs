@@ -14,6 +14,7 @@ use crate::flamegraph::analysis::{
     syscall_name, top_entries,
 };
 use crate::folded::{deannotate, printable_field, task_frame_text};
+use crate::summary::rayon_views;
 
 pub const PROFILE_REPORT_SCHEMA_VERSION: u32 = 1;
 pub const UNKNOWN_VALUE: &str = "unknown";
@@ -26,6 +27,18 @@ const FOLDED_LANE_FILES: &[(&str, &str)] = &[
     ("os_threads", artifacts::STACKS_FOLDED),
     ("tasks_busy", artifacts::STACKS_TASKS_BUSY_FOLDED),
     ("tasks_scheduled", artifacts::STACKS_TASKS_SCHEDULED_FOLDED),
+    (
+        rayon_views::LANE_RAYON_WORKERS,
+        rayon_views::STACKS_RAYON_WORKERS_FOLDED,
+    ),
+    (
+        rayon_views::LANE_RAYON_QUEUE,
+        rayon_views::STACKS_RAYON_QUEUE_FOLDED,
+    ),
+    (
+        rayon_views::LANE_RAYON_CRITICAL,
+        rayon_views::STACKS_RAYON_CRITICAL_FOLDED,
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -50,10 +63,23 @@ enum FrameNormalization {
     Standalone,
     TaskLane,
     StitchedLane,
+    WorkerLane,
 }
 
 impl FrameNormalization {
     fn from_source(source: &AnalysisSource) -> Self {
+        if rayon_views::uses_worker_frame_normalization(
+            source.lane.as_deref(),
+            source.scope.as_deref(),
+        ) {
+            return Self::WorkerLane;
+        }
+        if rayon_views::uses_task_frame_normalization(
+            source.lane.as_deref(),
+            source.scope.as_deref(),
+        ) {
+            return Self::TaskLane;
+        }
         match source.lane.as_deref() {
             Some("tasks_busy" | "tasks_scheduled") => Self::TaskLane,
             Some("stitched_os_threads") => Self::StitchedLane,
@@ -78,6 +104,17 @@ impl FrameNormalization {
             Self::StitchedLane => {
                 if raw_frame.starts_with("[task] ") {
                     Cow::Owned(task_frame_text(raw_frame))
+                } else {
+                    Cow::Borrowed(deannotate(raw_frame))
+                }
+            }
+            Self::WorkerLane => {
+                if let Some(rest) = raw_frame.strip_prefix(rayon_views::WORKER_FRAME_PREFIX) {
+                    Cow::Owned(format!(
+                        "{}{}",
+                        rayon_views::WORKER_FRAME_PREFIX,
+                        task_frame_text(rest)
+                    ))
                 } else {
                     Cow::Borrowed(deannotate(raw_frame))
                 }
@@ -971,7 +1008,12 @@ pub fn analyze_callers_input(
             capabilities,
             warnings,
         } => {
-            let folded = std::fs::read_to_string(&path)?;
+            let folded_raw = std::fs::read_to_string(&path)?;
+            let folded = rayon_views::filter_folded_for_lane(
+                &folded_raw,
+                source.lane.as_deref(),
+                &source.path,
+            )?;
             let normalization = FrameNormalization::from_source(&source);
             analyze_callers_folded_inner(
                 &folded,
@@ -1408,7 +1450,12 @@ pub fn analyze_input(input: &Path, lane: Option<&str>) -> io::Result<ProfileAnal
             capabilities,
             warnings,
         } => {
-            let folded = std::fs::read_to_string(&path)?;
+            let folded_raw = std::fs::read_to_string(&path)?;
+            let folded = rayon_views::filter_folded_for_lane(
+                &folded_raw,
+                source.lane.as_deref(),
+                &source.path,
+            )?;
             let normalization = FrameNormalization::from_source(&source);
             let mut analysis = analyze_folded_stacks_inner(
                 &folded,
@@ -1857,54 +1904,45 @@ fn resolve_directory_input(dir: &Path, lane: Option<&str>) -> io::Result<Resolve
     }
 
     if let Some(requested) = lane {
-        if let Some(&(lane_id, _, ref path)) = available.iter().find(|&&(id, _, _)| id == requested)
-        {
-            return build_folded_resolution(
-                dir,
-                &layout,
-                path,
-                Some(lane_id),
-                lane_id,
-                run_json.as_ref(),
-            );
-        }
-        if !missing_declared.is_empty() {
-            return Err(missing_declared_error(dir, &layout, &missing_declared));
-        }
-        if !unrecognized_declared.is_empty() {
-            return Err(unrecognized_declared_error(
-                dir,
-                &layout,
-                &unrecognized_declared,
-            ));
-        }
-        if !available.is_empty() {
-            return Err(unknown_lane_error(dir, &available, requested));
+        if let Some(resolved) = resolve_requested_lane(
+            dir,
+            &layout,
+            &available,
+            requested,
+            run_json.as_ref(),
+            (&missing_declared, &unrecognized_declared),
+        )? {
+            return Ok(resolved);
         }
     } else {
-        if !missing_declared.is_empty() {
-            return Err(missing_declared_error(dir, &layout, &missing_declared));
-        }
-        if !unrecognized_declared.is_empty() {
-            return Err(unrecognized_declared_error(
-                dir,
-                &layout,
-                &unrecognized_declared,
-            ));
-        }
+        reject_declared_folded_errors(dir, &layout, &missing_declared, &unrecognized_declared)?;
         if !available.is_empty() {
-            let is_multi_lane = available.len() > 1
-                || manifest_header
-                    .as_ref()
-                    .and_then(|h| h.record_target.as_deref())
-                    == Some("command_dual");
-            let &(lane_id, _, ref path) = select_folded_lane(dir, &available, None)?;
-            let expose_lane = is_multi_lane || lane_id != "os_threads";
+            let is_dual = manifest_header
+                .as_ref()
+                .and_then(|h| h.record_target.as_deref())
+                == Some("command_dual");
+            let is_multi_lane = available.len() > 1 || is_dual;
+            let default_os_with_workers = available.len() == 2
+                && !is_dual
+                && available.iter().any(|&(id, _, _)| id == "os_threads")
+                && available
+                    .iter()
+                    .any(|&(id, _, _)| id == rayon_views::LANE_RAYON_WORKERS);
+            let (lane_id, _, path) = if default_os_with_workers {
+                available
+                    .iter()
+                    .find(|&&(id, _, _)| id == "os_threads")
+                    .expect("os_threads presence checked")
+            } else {
+                select_folded_lane(dir, &available, None)?
+            };
+            let expose_lane =
+                (is_multi_lane && !default_os_with_workers) || *lane_id != "os_threads";
             return build_folded_resolution(
                 dir,
                 &layout,
                 path,
-                expose_lane.then_some(lane_id),
+                expose_lane.then_some(*lane_id),
                 lane_id,
                 run_json.as_ref(),
             );
@@ -1931,6 +1969,66 @@ fn resolve_directory_input(dir: &Path, lane: Option<&str>) -> io::Result<Resolve
             dir.display(),
         ),
     ))
+}
+
+fn reject_declared_folded_errors(
+    dir: &Path,
+    layout: &ArtifactLayout,
+    missing: &[String],
+    unrecognized: &[String],
+) -> io::Result<()> {
+    if !missing.is_empty() {
+        return Err(missing_declared_error(dir, layout, missing));
+    }
+    if !unrecognized.is_empty() {
+        return Err(unrecognized_declared_error(dir, layout, unrecognized));
+    }
+    Ok(())
+}
+
+fn resolve_requested_lane(
+    dir: &Path,
+    layout: &ArtifactLayout,
+    available: &[(&'static str, &'static str, PathBuf)],
+    requested: &str,
+    run_json: Option<&serde_json::Value>,
+    (missing_declared, unrecognized_declared): (&[String], &[String]),
+) -> io::Result<Option<ResolvedAnalysisInput>> {
+    if rayon_views::is_empty_worker_lane(requested) {
+        return Err(invalid_data(
+            "worker lane requires a non-empty worker ID after 'rayon_worker:'",
+        ));
+    }
+    if let Some((lane_id, _, path)) = available.iter().find(|&&(id, _, _)| id == requested) {
+        return build_folded_resolution(dir, layout, path, Some(*lane_id), lane_id, run_json)
+            .map(Some);
+    }
+    let derived_base = if rayon_views::is_cpu_view_lane(requested) {
+        Some(("os_threads", true))
+    } else if rayon_views::requested_worker_id(requested).is_some() {
+        Some((rayon_views::LANE_RAYON_WORKERS, false))
+    } else {
+        None
+    };
+    if let Some((base_lane, override_scope)) = derived_base
+        && let Some((_, _, path)) = available.iter().find(|&&(id, _, _)| id == base_lane)
+    {
+        reject_declared_folded_errors(dir, layout, missing_declared, unrecognized_declared)?;
+        let mut resolved =
+            build_folded_resolution(dir, layout, path, Some(requested), base_lane, run_json)?;
+        if override_scope {
+            validate_rayon_cpu_view_source(dir, &resolved, requested)?;
+            if let ResolvedAnalysisInput::FoldedStacks { source, .. } = &mut resolved {
+                source.scope = Some(requested.to_owned());
+            }
+        }
+        return Ok(Some(resolved));
+    }
+    reject_declared_folded_errors(dir, layout, missing_declared, unrecognized_declared)?;
+    if !available.is_empty() {
+        return Err(unknown_lane_error(dir, available, requested));
+    }
+    Ok(None)
 }
 
 fn build_folded_resolution(
@@ -2138,10 +2236,27 @@ fn resolve_file_input(path: &Path, lane: Option<&str>) -> io::Result<ResolvedAna
             path: path.to_path_buf(),
             lane: lane.map(str::to_owned),
         })
-    } else if lane.is_some() {
-        Err(invalid_data(
-            "--lane applies to multi-lane run directories or multi-lane SVGs, not standalone folded stack files",
-        ))
+    } else if let Some(requested) = lane {
+        if rayon_views::is_empty_worker_lane(requested) {
+            return Err(invalid_data(
+                "worker lane requires a non-empty worker ID after 'rayon_worker:'",
+            ));
+        }
+        if rayon_views::is_cpu_view_lane(requested) {
+            let mut source = AnalysisSource::standalone_folded(path);
+            source.lane = Some(requested.to_owned());
+            source.scope = Some(requested.to_owned());
+            Ok(ResolvedAnalysisInput::FoldedStacks {
+                path: path.to_path_buf(),
+                source,
+                capabilities: AnalysisCapabilities::standalone_folded(),
+                warnings: Vec::new(),
+            })
+        } else {
+            Err(invalid_data(
+                "--lane applies to multi-lane run directories or multi-lane SVGs, not standalone folded stack files",
+            ))
+        }
     } else {
         Ok(ResolvedAnalysisInput::FoldedStacks {
             path: path.to_path_buf(),
@@ -2181,18 +2296,12 @@ fn build_dir_metadata(
     run_json: Option<&serde_json::Value>,
     summary_json: Option<&serde_json::Value>,
 ) -> io::Result<(AnalysisSource, AnalysisCapabilities, Vec<String>)> {
+    reject_beam_sidecar_replay(dir, lane_id)?;
+    if let Some(rayon_meta) = try_build_rayon_dir_metadata(path, reported_lane, lane_id, run_json) {
+        return Ok(rayon_meta);
+    }
     let mut capabilities = AnalysisCapabilities::standalone_folded();
     let mut warnings = Vec::new();
-
-    if matches!(
-        lane_id,
-        "tasks_busy" | "tasks_scheduled" | "stitched_os_threads"
-    ) && is_beam_sidecar_capture(dir)?
-    {
-        return Err(invalid_data(format!(
-            "BEAM sidecar provenance cannot be replayed through Tokio lane '{lane_id}'"
-        )));
-    }
     if lane_id.starts_with("beam_") {
         return build_beam_lane_metadata(dir, path, reported_lane, lane_id, capabilities, warnings);
     }
@@ -2222,14 +2331,15 @@ fn build_dir_metadata(
     let os_run_owned;
     let os_summary_owned;
     // Never fall back to root Tokio run.json/summary.json for dual os_threads stacks.
-    let (eff_run, eff_summary) = if is_dual && lane_id == "os_threads" {
-        let os_dir = dir.join("os_threads");
-        os_run_owned = read_optional_json(&os_dir.join(artifacts::RUN_JSON))?;
-        os_summary_owned = read_optional_json(&os_dir.join(artifacts::SUMMARY_JSON))?;
-        (os_run_owned.as_ref(), os_summary_owned.as_ref())
-    } else {
-        (run_json, summary_json)
-    };
+    let (eff_run, eff_summary) =
+        if is_dual && matches!(lane_id, "os_threads" | rayon_views::LANE_RAYON_WORKERS) {
+            let os_dir = dir.join("os_threads");
+            os_run_owned = read_optional_json(&os_dir.join(artifacts::RUN_JSON))?;
+            os_summary_owned = read_optional_json(&os_dir.join(artifacts::SUMMARY_JSON))?;
+            (os_run_owned.as_ref(), os_summary_owned.as_ref())
+        } else {
+            (run_json, summary_json)
+        };
 
     if let Some(has_symbols) = read_requested_symbols(eff_run) {
         capabilities.has_symbols = Some(has_symbols);
@@ -2283,6 +2393,60 @@ fn build_dir_metadata(
     ))
 }
 
+fn reject_beam_sidecar_replay(dir: &Path, lane_id: &str) -> io::Result<()> {
+    let kind = if matches!(
+        lane_id,
+        "tasks_busy" | "tasks_scheduled" | "stitched_os_threads"
+    ) {
+        "Tokio"
+    } else if matches!(
+        lane_id,
+        rayon_views::LANE_RAYON_WORKERS
+            | rayon_views::LANE_RAYON_QUEUE
+            | rayon_views::LANE_RAYON_CRITICAL
+    ) {
+        "Rayon"
+    } else {
+        return Ok(());
+    };
+    if is_beam_sidecar_capture(dir)? {
+        return Err(invalid_data(format!(
+            "BEAM sidecar provenance cannot be replayed through {kind} lane '{lane_id}'"
+        )));
+    }
+    Ok(())
+}
+
+fn try_build_rayon_dir_metadata(
+    path: &Path,
+    reported_lane: Option<&str>,
+    lane_id: &str,
+    run_json: Option<&serde_json::Value>,
+) -> Option<(AnalysisSource, AnalysisCapabilities, Vec<String>)> {
+    let (quantity, event_kind, has_sched_waits) = match lane_id {
+        rayon_views::LANE_RAYON_QUEUE => ("rayon_queue_delay", "rayon_queue_delay", true),
+        rayon_views::LANE_RAYON_CRITICAL => ("rayon_critical_path", "rayon_critical_path", false),
+        _ => return None,
+    };
+    let mut capabilities = AnalysisCapabilities::standalone_folded();
+    capabilities.has_sched_waits = has_sched_waits;
+    capabilities.has_symbols = read_requested_symbols(run_json);
+    Some((
+        AnalysisSource {
+            kind: AnalysisSourceKind::FoldedStacks,
+            path: path.display().to_string(),
+            lane: reported_lane.map(str::to_owned),
+            scope: Some(lane_id.to_owned()),
+            quantity: quantity.to_owned(),
+            unit: "nanoseconds".to_owned(),
+            count_basis: "duration".to_owned(),
+            event_kind: event_kind.to_owned(),
+        },
+        capabilities,
+        Vec::new(),
+    ))
+}
+
 fn push_collector_clarity_warning(
     eff_summary: Option<&serde_json::Value>,
     warnings: &mut Vec<String>,
@@ -2298,6 +2462,30 @@ fn push_collector_clarity_warning(
     }
 }
 
+fn validate_rayon_cpu_view_source(
+    dir: &Path,
+    resolved: &ResolvedAnalysisInput,
+    requested: &str,
+) -> io::Result<()> {
+    if is_beam_sidecar_capture(dir)? {
+        return Err(invalid_data(format!(
+            "BEAM sidecar provenance cannot be replayed through Rayon lane '{}'",
+            printable_field(requested)
+        )));
+    }
+    if let ResolvedAnalysisInput::FoldedStacks { source, .. } = resolved
+        && !rayon_views::is_cpu_source_allowed(source)
+    {
+        return Err(invalid_data(format!(
+            "Rayon CPU view lane '{}' is unavailable for non-CPU source (quantity={}, scope={})",
+            printable_field(requested),
+            printable_field(&source.quantity),
+            printable_field(source.scope.as_deref().unwrap_or(UNKNOWN_VALUE))
+        )));
+    }
+    Ok(())
+}
+
 fn resolve_dir_scope(
     eff_summary: Option<&serde_json::Value>,
     is_dual: bool,
@@ -2306,6 +2494,9 @@ fn resolve_dir_scope(
     backend: Option<&str>,
     reported_lane: Option<&str>,
 ) -> Option<String> {
+    if lane_id == rayon_views::LANE_RAYON_WORKERS {
+        return Some(rayon_views::LANE_RAYON_WORKERS.to_owned());
+    }
     eff_summary
         .and_then(|v| v.get("scope"))
         .and_then(serde_json::Value::as_str)
@@ -2341,7 +2532,7 @@ fn beam_lane_join_ok(dir: &Path, has_run_json: bool) -> bool {
     }
 }
 
-fn is_beam_sidecar_capture(dir: &Path) -> io::Result<bool> {
+pub(crate) fn is_beam_sidecar_capture(dir: &Path) -> io::Result<bool> {
     Ok(read_capture_record(dir)?.is_some_and(|(_, record)| record.record_target == "beam_sidecar"))
 }
 
@@ -2825,6 +3016,13 @@ fn should_analyze_rayon(source: &AnalysisSource) -> bool {
     if source.kind != AnalysisSourceKind::FoldedStacks || source.quantity == "off_cpu_wait" {
         return false;
     }
+    if source
+        .lane
+        .as_deref()
+        .is_some_and(rayon_views::is_rayon_view_lane)
+    {
+        return false;
+    }
     if !matches!(source.lane.as_deref(), None | Some("os_threads")) {
         return false;
     }
@@ -2878,7 +3076,7 @@ fn read_optional_json(path: &Path) -> io::Result<Option<serde_json::Value>> {
     }
 }
 
-fn parse_folded_line_exact(line: &str, line_number: usize) -> io::Result<(&str, u64)> {
+pub(crate) fn parse_folded_line_exact(line: &str, line_number: usize) -> io::Result<(&str, u64)> {
     let (stack, raw_weight) = line.rsplit_once(' ').ok_or_else(|| {
         invalid_data(format!(
             "line {line_number}: expected '<stack> <integer weight>'"

@@ -485,3 +485,55 @@ printf '{"kind":' >> "$HOTLAP_RAYON_SCHEDULER_LOG"
             .any(|s| s.ends_with("rayon-scheduler.jsonl"))
     );
 }
+
+#[test]
+fn rayon_latency_and_skew_keep_unqueued_callbacks_out_of_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("run");
+    let script = dir.path().join("jobs.sh");
+    write_executable(
+        &script,
+        r#"#!/bin/sh
+set -eu
+cat > "$HOTLAP_RAYON_LOG" <<'LOG'
+{"kind":"pool","pool_id":"p","name":"images","tid":1,"unix_ns":0,"workers":2}
+{"kind":"job","pool_id":"p","tid":5,"worker":0,"unix_ns":100,"label":"scan","queue_ns":10,"duration_ns":50,"external":true,"status":"completed"}
+{"kind":"job","pool_id":"p","tid":5,"worker":0,"unix_ns":200,"label":"scan","queue_ns":80,"duration_ns":20,"status":"panicked"}
+{"kind":"job","pool_id":"p","tid":5,"worker":0,"unix_ns":300,"label":"scan","duration_ns":60,"status":"completed"}
+{"kind":"partition","pool_id":"p","tid":5,"worker":0,"split_worker":0,"unix_ns":320,"label":"scan","duration_ns":10,"items":1}
+{"kind":"partition","pool_id":"p","tid":7,"worker":1,"split_worker":0,"unix_ns":400,"label":"scan","duration_ns":70,"items":24}
+{"kind":"reduce","pool_id":"p","tid":7,"worker":1,"unix_ns":420,"label":"scan","duration_ns":20}
+LOG
+"#,
+    );
+    let result = hotlap::run_cli([
+        "hotlap",
+        "async",
+        "--async-backend",
+        "hstl",
+        "--out",
+        out.to_str().unwrap(),
+        "--",
+        script.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(result.exit_code, 0, "{}", result.stderr);
+    let summary: Value =
+        serde_json::from_slice(&std::fs::read(out.join("summary.json")).unwrap()).unwrap();
+    let op = &summary["rayon"]["pools"]["p"]["operations"]["scan"];
+    assert_eq!(op["queue_ns"]["count"], 2);
+    assert_eq!(op["queue_ns"]["p95"], 80);
+    assert_eq!(op["execution_ns"]["count"], 3);
+    assert_eq!(op["partition_items"]["p95"], 24);
+    assert_eq!(op["migrated_partitions"], 1);
+    assert_eq!(op["reduction_percent"], 20.0);
+    assert!(
+        std::fs::read_to_string(out.join("summary.txt"))
+            .unwrap()
+            .contains("p95 80 ns")
+    );
+    assert_eq!(
+        std::fs::read_to_string(out.join("stacks.rayon.queue.folded")).unwrap(),
+        "p;scan 90\n"
+    );
+}

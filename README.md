@@ -279,8 +279,29 @@ Start with a normal CPU capture. When Hot Lap recognizes Rayon symbols, the
 report breaks down sampled work into scheduler, iterator and application code.
 It also shows worker balance when the capture identifies workers. For Linux perf,
 worker balance uses sample counts. The report lists event weights separately
-because perf adjusts the sampling period. Threads with the same name can
-include unrelated work.
+because perf adjusts the sampling period. When the recording preserves thread
+IDs, workers with the same name get separate rows. Copy a worker ID from
+`summary.json` to inspect its stacks.
+
+```sh
+hotlap cpu --out hotlap-runs/cpu -- ./my-app
+hotlap analyze hotlap-runs/cpu --lane rayon_scheduler
+hotlap analyze hotlap-runs/cpu --lane rayon_application
+hotlap analyze hotlap-runs/cpu --lane rayon_iterator
+hotlap analyze hotlap-runs/cpu --lane rayon_worker:pid:123/tid:456
+```
+
+To see how the program responds to different thread counts, run a repeatable
+workload. This example launches the command 20 times.
+
+```sh
+hotlap scale --threads 1,2,4,8 --trials 5 -- ./my-app
+```
+
+Hot Lap rotates the order each round and compares median wall time against
+the one-thread request. It sets `RAYON_NUM_THREADS`. Applications that build
+their own pools can override that value, so the table shows requested sizes.
+Use `--json` for machine-readable results.
 
 Use [`hotlap-rayon`](https://github.com/mjc/hotlap/tree/main/crates/hotlap-rayon)
 to label parallel iterator callbacks, joins and jobs submitted to a thread pool.
@@ -306,6 +327,12 @@ submissions through the wrapper. Use `build_pool` for worker CPU time, `join`
 for branch migration and `profile` for partition sizes and reduction timing.
 The [experimental scheduler patch](https://github.com/mjc/hotlap/tree/main/scripts/rayon-scheduler) can
 record individual steals, parks and wakes in a separate build.
+
+For queued jobs, `hotlap analyze hotlap-runs/rayon --lane rayon_queue`
+shows total submission-to-start time by pool and label. Delays can overlap.
+Full HSTL captures also report concurrency and the final stretch with just
+one active worker. The timeline describes wrapped work, including any time
+spent waiting inside it. A mixed Tokio and Rayon timeline covers both runtimes.
 
 #### Optional `hotlap-tokio` upgrades: `tracing` and `runtime-hooks`
 

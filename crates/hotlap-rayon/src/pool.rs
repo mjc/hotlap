@@ -256,8 +256,8 @@ where
     // Enter the registered pool before join_context so `FnContext::migrated()`
     // distinguishes work stealing inside this pool from external injection.
     pool.install(|| {
-        let left_job = Job::new(session, job_label.clone(), false);
-        let right_job = Job::new(session, job_label, false);
+        let left_job = Job::new(session, label, job_label.clone(), false, false);
+        let right_job = Job::new(session, label, job_label, false, false);
         rayon::join_context(
             |ctx| run_join_branch(session, left_job, pool, label, "left", ctx.migrated(), left),
             |ctx| {
@@ -308,7 +308,7 @@ struct JoinEvent<'a> {
 impl Drop for JoinEvent<'_> {
     fn drop(&mut self) {
         if self.session.events.is_some() {
-            let duration_ns = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            let duration_ns = crate::duration_ns(self.started.elapsed());
             self.session.event(serde_json::json!({
                 "kind": "join",
                 "label": self.label,

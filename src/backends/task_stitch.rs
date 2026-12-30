@@ -51,6 +51,7 @@ const TAG_SUMMARY_SNAPSHOT: u8 = 8;
 
 const DURATION_OVERFLOW_BIT: u32 = 1_u32 << 31;
 const MAX_BLOCK_POLLS: u16 = 4_096;
+const MAX_PARALLELISM_SWEEP_INTERVALS: usize = 65_536;
 
 /// Exact-mode cap before spilling a [`DurationSketch`] into a fixed-size log-linear histogram.
 const EXACT_SPILL_THRESHOLD: usize = 512;
@@ -1772,7 +1773,7 @@ fn stream_jsonl_str(
 }
 
 #[inline]
-fn percentile_index(len: usize, permille: usize) -> usize {
+pub(super) fn percentile_index(len: usize, permille: usize) -> usize {
     let rank = len.saturating_mul(permille).div_ceil(1000);
     rank.saturating_sub(1).min(len - 1)
 }
@@ -1860,6 +1861,7 @@ fn hist_bucket_value(idx: usize, exact_min: u64, exact_max: u64) -> u64 {
     lo.saturating_add(half).clamp(exact_min, exact_max)
 }
 
+#[derive(Debug)]
 enum DurationStorage {
     Exact { small: Vec<u32>, large: Vec<u64> },
     LogHist(Box<[u32]>),
@@ -1868,7 +1870,8 @@ enum DurationStorage {
 /// Hybrid bounded-memory duration sketch: exact nearest-rank up to 512 samples (`2 KiB`),
 /// spilling automatically into a fixed ~5.1 KiB log-linear HDR histogram above that while
 /// keeping `count`, `total_busy_ns`, `min_ns`, `max_ns`, and `long_polls` 100% exact.
-struct DurationSketch {
+#[derive(Debug)]
+pub(super) struct DurationSketch {
     count: usize,
     total_busy_ns: u128,
     min_ns: u64,
@@ -1878,7 +1881,7 @@ struct DurationSketch {
 }
 
 impl DurationSketch {
-    fn new(threshold_count: usize) -> Self {
+    pub(super) fn new(threshold_count: usize) -> Self {
         Self {
             count: 0,
             total_busy_ns: 0,
@@ -1893,7 +1896,7 @@ impl DurationSketch {
     }
 
     #[inline]
-    fn record(&mut self, dur_ns: u64, thresholds_ns: &[u64], min_threshold_ns: u64) {
+    pub(super) fn record(&mut self, dur_ns: u64, thresholds_ns: &[u64], min_threshold_ns: u64) {
         self.count += 1;
         self.total_busy_ns = self.total_busy_ns.saturating_add(u128::from(dur_ns));
         if dur_ns < self.min_ns {
@@ -2072,7 +2075,7 @@ impl DurationSketch {
         }
     }
 
-    fn into_stats(mut self, thresholds_ns: &[u64]) -> PollDurationStats {
+    pub(super) fn into_stats(mut self, thresholds_ns: &[u64]) -> PollDurationStats {
         let mut long_polls = BTreeMap::new();
         for (&threshold, count) in thresholds_ns.iter().zip(self.long_counts) {
             long_polls.insert(threshold, count);
@@ -3292,6 +3295,366 @@ pub fn analyze_stitch_jsonl(
     Ok(acc.finish(meta))
 }
 
+#[allow(clippy::struct_excessive_bools)] // Independent stream status and provenance flags.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct IntervalSweep {
+    pub min_start_ns: u128,
+    pub max_end_ns: u128,
+    pub interval_count: usize,
+    pub skipped_reversed_intervals: usize,
+    pub zero_duration_intervals: usize,
+    pub spawn_events: usize,
+    pub terminate_events: usize,
+    pub distinct_workers: usize,
+    pub peak_concurrency: usize,
+    pub peak_interval_depth: usize,
+    pub interval_busy_ns: u128,
+    pub wall_union_ns: u128,
+    pub idle_ns: u128,
+    pub idle_windows: usize,
+    pub overlap_ns: u128,
+    pub same_worker_overlap_intervals: usize,
+    pub same_worker_overlap_ns: u128,
+    pub serial_tail_ns: u128,
+    pub weighted_concurrency_ns: u128,
+    pub has_summary_snapshot: bool,
+    pub truncated_tail_dropped: bool,
+    pub sweep_limit_hit: bool,
+    pub has_instrumented_futures: bool,
+    pub has_tracing_spans: bool,
+    pub has_runtime_hooks: bool,
+    pub has_rayon_jobs: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SweepEvent {
+    ts_ns: u128,
+    tid_idx: u32,
+    delta: i8,
+}
+
+impl SweepEvent {
+    #[inline]
+    fn cmp_sweep(&self, other: &Self) -> std::cmp::Ordering {
+        self.ts_ns
+            .cmp(&other.ts_ns)
+            .then_with(|| self.delta.cmp(&other.delta))
+            .then_with(|| self.tid_idx.cmp(&other.tid_idx))
+    }
+}
+
+struct IntervalSweepSink {
+    max_intervals: usize,
+    sweep_intervals: usize,
+    events: Vec<SweepEvent>,
+    bin_tids: Vec<u64>,
+    tid_to_idx: FxHashMap<u64, u32>,
+    active_per_tid: Vec<u32>,
+    min_start_ns: Option<u128>,
+    max_end_ns: Option<u128>,
+    interval_count: usize,
+    skipped_reversed_intervals: usize,
+    zero_duration_intervals: usize,
+    spawn_events: usize,
+    terminate_events: usize,
+    interval_busy_ns: u128,
+    has_summary_snapshot: bool,
+    sweep_limit_hit: bool,
+    provenance_flags: u8,
+}
+
+impl IntervalSweepSink {
+    fn new(max_intervals: usize) -> Self {
+        Self {
+            max_intervals,
+            sweep_intervals: 0,
+            events: Vec::new(),
+            bin_tids: Vec::new(),
+            tid_to_idx: FxHashMap::default(),
+            active_per_tid: Vec::new(),
+            min_start_ns: None,
+            max_end_ns: None,
+            interval_count: 0,
+            skipped_reversed_intervals: 0,
+            zero_duration_intervals: 0,
+            spawn_events: 0,
+            terminate_events: 0,
+            interval_busy_ns: 0,
+            has_summary_snapshot: false,
+            sweep_limit_hit: false,
+            provenance_flags: 0,
+        }
+    }
+
+    fn push_interval(&mut self, tid: u64, start_ns: u128, end_ns: u128) {
+        self.interval_count += 1;
+        self.min_start_ns = Some(self.min_start_ns.map_or(start_ns, |old| old.min(start_ns)));
+        self.max_end_ns = Some(self.max_end_ns.map_or(end_ns, |old| old.max(end_ns)));
+        let dur_ns = end_ns.saturating_sub(start_ns);
+        self.interval_busy_ns = self.interval_busy_ns.saturating_add(dur_ns);
+        if dur_ns == 0 {
+            self.zero_duration_intervals += 1;
+            return;
+        }
+        if self.sweep_limit_hit {
+            return;
+        }
+        if self.sweep_intervals >= self.max_intervals {
+            self.sweep_limit_hit = true;
+            self.events.clear();
+            self.events.shrink_to_fit();
+            self.tid_to_idx.clear();
+            self.tid_to_idx.shrink_to_fit();
+            self.active_per_tid.clear();
+            self.active_per_tid.shrink_to_fit();
+            return;
+        }
+        let next_idx =
+            u32::try_from(self.active_per_tid.len()).expect("sweep worker count exceeded u32::MAX");
+        let tid_idx = *self.tid_to_idx.entry(tid).or_insert_with(|| {
+            self.active_per_tid.push(0);
+            next_idx
+        });
+        self.events.push(SweepEvent {
+            ts_ns: start_ns,
+            tid_idx,
+            delta: 1,
+        });
+        self.events.push(SweepEvent {
+            ts_ns: end_ns,
+            tid_idx,
+            delta: -1,
+        });
+        self.sweep_intervals += 1;
+    }
+
+    fn finish(mut self, meta: &StreamMeta) -> IntervalSweep {
+        let flags = self.provenance_flags | meta.provenance_flags;
+        let has_rayon_jobs = flags & HSTL_FLAG_RAYON_JOBS != 0;
+        let has_runtime_hooks =
+            flags & HSTL_FLAG_RUNTIME_HOOKS != 0 || (self.spawn_events > 0 && !has_rayon_jobs);
+        let mut sweep = IntervalSweep {
+            min_start_ns: self.min_start_ns.unwrap_or(0),
+            max_end_ns: self.max_end_ns.unwrap_or(0),
+            interval_count: self.interval_count,
+            skipped_reversed_intervals: self.skipped_reversed_intervals,
+            zero_duration_intervals: self.zero_duration_intervals,
+            spawn_events: self.spawn_events,
+            terminate_events: self.terminate_events,
+            distinct_workers: self.active_per_tid.len(),
+            interval_busy_ns: self.interval_busy_ns,
+            has_summary_snapshot: self.has_summary_snapshot,
+            truncated_tail_dropped: meta.truncated_tail_dropped,
+            sweep_limit_hit: self.sweep_limit_hit,
+            has_instrumented_futures: flags & HSTL_FLAG_INSTRUMENTED_FUTURES != 0,
+            has_tracing_spans: flags & HSTL_FLAG_TRACING_SPANS != 0,
+            has_runtime_hooks,
+            has_rayon_jobs,
+            ..IntervalSweep::default()
+        };
+        if self.sweep_limit_hit || self.events.is_empty() {
+            return sweep;
+        }
+
+        self.events.sort_unstable_by(SweepEvent::cmp_sweep);
+        sweep.min_start_ns = self.events[0].ts_ns;
+        sweep.max_end_ns = self.events[self.events.len() - 1].ts_ns;
+        let mut prev_ts = sweep.min_start_ns;
+        let mut active_workers = 0_usize;
+        let mut active_intervals = 0_usize;
+        let mut nested_tids = 0_usize;
+        let mut in_idle = false;
+
+        for ev in self.events {
+            let seg = ev.ts_ns.saturating_sub(prev_ts);
+            if seg > 0 {
+                if nested_tids > 0 {
+                    sweep.same_worker_overlap_ns = sweep.same_worker_overlap_ns.saturating_add(seg);
+                }
+                if active_workers == 0 {
+                    sweep.idle_ns = sweep.idle_ns.saturating_add(seg);
+                    if !in_idle {
+                        sweep.idle_windows += 1;
+                        in_idle = true;
+                    }
+                    sweep.serial_tail_ns = 0;
+                } else {
+                    in_idle = false;
+                    sweep.wall_union_ns = sweep.wall_union_ns.saturating_add(seg);
+                    sweep.weighted_concurrency_ns = sweep
+                        .weighted_concurrency_ns
+                        .saturating_add(seg.saturating_mul(active_workers as u128));
+                    if active_workers >= 2 {
+                        sweep.overlap_ns = sweep.overlap_ns.saturating_add(seg);
+                    }
+                    if active_workers == 1 {
+                        sweep.serial_tail_ns = sweep.serial_tail_ns.saturating_add(seg);
+                    } else {
+                        sweep.serial_tail_ns = 0;
+                    }
+                }
+                prev_ts = ev.ts_ns;
+            }
+
+            let count = &mut self.active_per_tid[ev.tid_idx as usize];
+            if ev.delta > 0 {
+                if *count == 0 {
+                    active_workers += 1;
+                } else {
+                    sweep.same_worker_overlap_intervals += 1;
+                    if *count == 1 {
+                        nested_tids += 1;
+                    }
+                }
+                *count += 1;
+                active_intervals += 1;
+                sweep.peak_concurrency = sweep.peak_concurrency.max(active_workers);
+                sweep.peak_interval_depth = sweep.peak_interval_depth.max(active_intervals);
+            } else {
+                *count -= 1;
+                active_intervals -= 1;
+                if *count == 1 {
+                    nested_tids -= 1;
+                } else if *count == 0 {
+                    active_workers -= 1;
+                }
+            }
+        }
+        sweep
+    }
+}
+
+impl StitchSink for IntervalSweepSink {
+    fn define_binary_label(&mut self, label: &str) {
+        if label.starts_with("[span] ") {
+            self.provenance_flags |= HSTL_FLAG_TRACING_SPANS;
+        }
+    }
+
+    fn define_binary_tid(&mut self, tid: u64) {
+        self.bin_tids.push(tid);
+    }
+
+    #[inline]
+    fn on_binary_poll(
+        &mut self,
+        _tid_idx: Option<usize>,
+        tid: u64,
+        start_ns: u128,
+        dur_ns: u64,
+        _task_id: u64,
+        _bin_label_id: usize,
+    ) {
+        self.push_interval(tid, start_ns, start_ns.saturating_add(u128::from(dur_ns)));
+    }
+
+    fn on_binary_poll_chunk_16(&mut self, chunk: &PollChunk16<'_>) -> io::Result<()> {
+        let tid = self.bin_tids[chunk.tid_idx];
+        let unity = chunk.header.tick_numer == chunk.header.tick_denom;
+        for (i, rec) in chunk.records.iter().enumerate() {
+            let start_off_ticks = u64::from(le_u32(&rec[0..4]));
+            let dur_ticks = u64::from(le_u32(&rec[4..8]));
+            let bin_label_id = le_u32(&rec[12..16]) as usize;
+            if bin_label_id >= chunk.label_count {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "HSTL chunk poll references undefined label_id {bin_label_id} at offset {}",
+                        chunk.offset + (i * 16) as u64
+                    ),
+                ));
+            }
+            let total_ticks = chunk.chunk_base_ticks.saturating_add(start_off_ticks);
+            let (start_ns, dur_ns) = if unity {
+                (
+                    chunk
+                        .header
+                        .base_unix_ns
+                        .saturating_add(u128::from(total_ticks)),
+                    dur_ticks,
+                )
+            } else {
+                (
+                    chunk
+                        .header
+                        .base_unix_ns
+                        .saturating_add(chunk.header.ticks_to_ns_u128(total_ticks)),
+                    chunk.header.ticks_to_ns_u64(dur_ticks),
+                )
+            };
+            self.push_interval(tid, start_ns, start_ns.saturating_add(u128::from(dur_ns)));
+        }
+        Ok(())
+    }
+
+    fn on_summary_snapshot(&mut self, snapshot: DecodedSnapshot, _meta: &mut StreamMeta) {
+        self.has_summary_snapshot = true;
+        self.spawn_events = self.spawn_events.saturating_add(snapshot.spawn_events);
+        self.terminate_events = self
+            .terminate_events
+            .saturating_add(snapshot.terminate_events);
+    }
+
+    #[inline]
+    fn on_text_record(&mut self, record: ParsedLine<'_>) {
+        match record {
+            ParsedLine::Spawn { is_span } => {
+                self.spawn_events += 1;
+                if is_span {
+                    self.provenance_flags |= HSTL_FLAG_TRACING_SPANS;
+                }
+            }
+            ParsedLine::Terminate => self.terminate_events += 1,
+            ParsedLine::ClockAnchor => {}
+            ParsedLine::Poll {
+                tid,
+                start_ns,
+                end_ns,
+                label,
+                ..
+            } => {
+                if end_ns < start_ns {
+                    self.skipped_reversed_intervals += 1;
+                    return;
+                }
+                if label.starts_with("[span] ") {
+                    self.provenance_flags |= HSTL_FLAG_TRACING_SPANS;
+                }
+                self.push_interval(tid, start_ns, end_ns);
+            }
+        }
+    }
+
+    #[inline]
+    fn on_spawn(&mut self) {
+        self.spawn_events += 1;
+    }
+
+    #[inline]
+    fn on_terminate(&mut self) {
+        self.terminate_events += 1;
+    }
+}
+
+fn sweep_stitch_reader<R: Read>(reader: R, max_intervals: usize) -> io::Result<IntervalSweep> {
+    let mut sink = IntervalSweepSink::new(max_intervals);
+    let meta = stream_auto_reader(reader, &mut sink)?;
+    Ok(sink.finish(&meta))
+}
+
+/// Sweeps raw poll/job intervals from a stitch log file with a bounded endpoint cap.
+///
+/// Reuses `stream_auto_reader` without duplicating binary or JSONL decoding. When raw intervals
+/// exceed `MAX_PARALLELISM_SWEEP_INTERVALS`, buffered endpoints are dropped and `sweep_limit_hit`
+/// is set rather than allocating an unbounded event array.
+///
+/// # Errors
+///
+/// Returns an `io::Error` if the file cannot be read or contains corrupt non-tail records.
+pub(super) fn sweep_stitch_log_path(path: &Path) -> io::Result<IntervalSweep> {
+    sweep_stitch_reader(File::open(path)?, MAX_PARALLELISM_SWEEP_INTERVALS)
+}
+
 /// Stitches `hotlap-tokio` poll intervals into `xctrace` System Trace `Blocked` intervals,
 /// demangling Rust and C++ symbols in-process with `addr2line::demangle_auto`.
 ///
@@ -4178,5 +4541,54 @@ mod tests {
         assert!(default_json.get("has_instrumented_futures").is_none());
         assert!(default_json.get("has_tracing_spans").is_none());
         assert!(default_json.get("has_runtime_hooks").is_none());
+    }
+
+    #[test]
+    fn interval_sweep_handles_nesting_gaps_tail_touching_and_limit() {
+        let base = 1_700_000_000_000_000_000_u128;
+        let mut buf = hstl_v2_header(base, 2, 1);
+        buf[5] = HSTL_FLAG_RAYON_JOBS;
+        push_hstl_label(&mut buf, 0, "job");
+        push_hstl_tid(&mut buf, 0, 1);
+        push_hstl_tid(&mut buf, 1, 2);
+        push_hstl_spawn(&mut buf, 0, 1, 1, base);
+        // Scaled by 2/1 -> W1: [0, 100), nested [20, 60), [100, 100), gap [100, 140), [140, 200)
+        //                   W2: [40, 100)
+        push_hstl_poll_chunk_16(
+            &mut buf,
+            0,
+            0,
+            &[(0, 50, 1, 0), (10, 20, 2, 0), (50, 0, 3, 0), (70, 30, 4, 0)],
+        );
+        push_hstl_poll_chunk_16(&mut buf, 1, 0, &[(20, 30, 5, 0)]);
+
+        let sweep = sweep_stitch_reader(Cursor::new(&buf), 16).unwrap();
+        assert!(sweep.has_rayon_jobs);
+        assert!(!sweep.has_runtime_hooks);
+        assert_eq!(sweep.spawn_events, 1);
+        assert_eq!(sweep.terminate_events, 0);
+        assert_eq!(sweep.interval_count, 5);
+        assert_eq!(sweep.zero_duration_intervals, 1);
+        assert_eq!(sweep.distinct_workers, 2);
+        assert_eq!(sweep.min_start_ns, base);
+        assert_eq!(sweep.max_end_ns, base + 200);
+        assert_eq!(sweep.interval_busy_ns, 260);
+        assert_eq!(sweep.wall_union_ns, 160);
+        assert_eq!(sweep.idle_ns, 40);
+        assert_eq!(sweep.idle_windows, 1);
+        assert_eq!(sweep.overlap_ns, 60);
+        assert_eq!(sweep.same_worker_overlap_intervals, 1);
+        assert_eq!(sweep.same_worker_overlap_ns, 40);
+        assert_eq!(sweep.peak_concurrency, 2);
+        assert_eq!(sweep.peak_interval_depth, 3);
+        assert_eq!(sweep.weighted_concurrency_ns, 220);
+        assert_eq!(sweep.serial_tail_ns, 60);
+        assert!(!sweep.sweep_limit_hit);
+
+        let limited = sweep_stitch_reader(Cursor::new(&buf), 2).unwrap();
+        assert!(limited.sweep_limit_hit);
+        assert_eq!(limited.interval_count, 5);
+        assert_eq!(limited.interval_busy_ns, 260);
+        assert_eq!(limited.wall_union_ns, 0);
     }
 }

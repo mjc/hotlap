@@ -14,6 +14,7 @@ pub mod parsers;
 pub mod perfdata;
 pub mod platform;
 pub mod process;
+pub mod scale;
 pub mod summary;
 pub mod symbols;
 pub mod tools;
@@ -271,7 +272,8 @@ fn stage_for_command(command: &CliCommand) -> output::ErrorStage {
         | CliCommand::Offcpu(_)
         | CliCommand::Latency(_)
         | CliCommand::Async(_)
-        | CliCommand::Profile(_) => output::ErrorStage::Capture,
+        | CliCommand::Profile(_)
+        | CliCommand::Scale(_) => output::ErrorStage::Capture,
     }
 }
 
@@ -1631,6 +1633,7 @@ where
             run_plumbing_command(command, runner, flamegraph_renderer)
         }
         CliCommand::Analyze(command) => analyze_report_for_cli(&command),
+        CliCommand::Scale(command) => scale::run(&command, runner),
         CliCommand::Memory(_)
         | CliCommand::Cpu(_)
         | CliCommand::Offcpu(_)

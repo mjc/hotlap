@@ -299,6 +299,12 @@ fn collect_manifest_artifacts(
     wrote_flamegraph: bool,
 ) -> Vec<std::path::PathBuf> {
     let mut artifacts = layout.standard_manifest_artifacts();
+    let worker_path = layout
+        .root()
+        .join(crate::summary::rayon_views::STACKS_RAYON_WORKERS_FOLDED);
+    if worker_path.is_file() {
+        artifacts.push(worker_path);
+    }
     artifacts.push(trace_path);
     artifacts.push(xml_path);
     if request.pid.is_none() {
@@ -526,6 +532,14 @@ fn summarize_cpu(
 )> {
     let cpu = fold_cpu(xml, pid)?;
     std::fs::write(layout.stacks_folded(), &cpu.folded)?;
+    if !cpu.workers.is_empty() {
+        std::fs::write(
+            layout
+                .root()
+                .join(crate::summary::rayon_views::STACKS_RAYON_WORKERS_FOLDED),
+            &cpu.workers,
+        )?;
+    }
     cpu.render(
         &layout.flamegraph_svg(),
         crate::flamegraph::INFERNO_DEFAULT_TITLE,
@@ -595,6 +609,7 @@ pub(crate) struct FoldedCpu {
     locations: Vec<SampleLocation>,
     missing: usize,
     pub(crate) folded: String,
+    workers: String,
     count_name: &'static str,
     rayon: Option<crate::summary::rayon::RayonProfileSummary>,
 }
@@ -611,7 +626,9 @@ pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
     let mut fractional = false;
     let mut locations = Vec::new();
     let mut missing = 0;
+    let mut worker_stacks = BTreeMap::<(u64, String), (u64, u64)>::new();
     let mut rayon_acc = crate::summary::rayon::RayonSampleAccumulator::new();
+    let mut hardware_acc = crate::summary::rayon_hardware::RayonCpuPlacementAccumulator::new();
     let profile = visit_cpu_profile(xml, Some(pid), |frames, raw, mut location| {
         if frames.is_empty() {
             missing += 1;
@@ -635,12 +652,20 @@ pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
             fractional = true;
             0
         };
-        rayon_acc.record_sample(
+        let is_worker = rayon_acc.record_sample(
             key.split(';'),
             sample_weight,
             location.tid,
             location.name.as_deref(),
         );
+        if is_worker && let Some(tid) = location.tid {
+            if let Some(core) = location.core.and_then(|n| u32::try_from(n).ok()) {
+                hardware_acc.record(pid, tid, core, location.time);
+            }
+            let entry = worker_stacks.entry((tid, key.clone())).or_default();
+            entry.0 += sample_weight;
+            entry.1 += 1;
+        }
         let (weight, samples) = stacks.entry(key).or_default();
         *samples += 1;
         *weight += sample_weight;
@@ -662,12 +687,28 @@ pub(crate) fn fold_cpu(xml: &str, pid: u32) -> BackendResult<FoldedCpu> {
     } else {
         profile.weight_unit.as_str()
     };
-    let rayon = rayon_acc.finish(fractional);
+    let mut rayon = rayon_acc.finish(fractional);
+    let hardware =
+        hardware_acc.finish(crate::summary::rayon_hardware::CpuPlacementSource::MacosXctrace);
+    if hardware.sampled_workers > 0
+        && let Some(summary) = rayon.as_mut()
+    {
+        summary.hardware = Some(hardware);
+    }
+    let mut workers = String::new();
+    for ((tid, stack), (weight, samples)) in worker_stacks {
+        let count = if fractional { samples } else { weight };
+        if count > 0 {
+            let frame = crate::summary::rayon_views::format_worker_frame(&format!("tid:{tid}"))?;
+            writeln!(workers, "{frame};{stack} {count}")?;
+        }
+    }
     Ok(FoldedCpu {
         profile,
         locations,
         missing,
         folded,
+        workers,
         count_name,
         rayon,
     })
@@ -833,5 +874,31 @@ mod tests {
         let folded = fold_cpu(overflow, 42).unwrap();
         assert_eq!(folded.count_name, "samples");
         assert_eq!(folded.folded, "app::a 1\napp::b 1\n");
+    }
+
+    #[test]
+    fn fold_cpu_reports_rayon_worker_core_placement_from_samples() {
+        let xml = r#"<table>
+            <row><process pid="42"/><thread><tid>7</tid></thread><core>2</core><sample-time>10</sample-time><symbol>rayon_core::registry::main_loop</symbol><weight>100</weight></row>
+            <row><process pid="42"/><thread><tid>7</tid></thread><core>5</core><sample-time>20</sample-time><symbol>rayon_core::registry::main_loop</symbol><weight>100</weight></row>
+            <row><process pid="42"/><thread><tid>8</tid></thread><core>1</core><sample-time>15</sample-time><symbol>app::work</symbol><weight>100</weight></row>
+        </table>"#;
+
+        let folded = fold_cpu(xml, 42).unwrap();
+        assert_eq!(
+            folded.workers,
+            "[worker] tid:7;rayon_core::registry::main_loop 200\n"
+        );
+        let hardware = folded
+            .rayon
+            .as_ref()
+            .and_then(|summary| summary.hardware.as_ref())
+            .expect("worker placement summary");
+        assert_eq!(hardware.sampled_workers, 1);
+        assert_eq!(hardware.samples_with_cpu, 2);
+        assert_eq!(hardware.workers_observed_on_multiple_cpus, 1);
+        assert_eq!(hardware.observed_cpu_change_lower_bound, 1);
+        assert_eq!(hardware.workers[0].tid, 7);
+        assert_eq!(hardware.cpus.len(), 2);
     }
 }

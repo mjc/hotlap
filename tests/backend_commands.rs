@@ -34,6 +34,7 @@ fn builds_linux_perf_record_command() {
             "record",
             "-F",
             "997",
+            "--sample-cpu",
             "-g",
             "--call-graph",
             "fp",
@@ -67,6 +68,7 @@ fn builds_linux_perf_thread_record_command() {
             "task-clock",
             "-F",
             "199",
+            "--sample-cpu",
             "-g",
             "--call-graph",
             "dwarf",
@@ -102,6 +104,7 @@ fn builds_linux_perf_process_record_command() {
             "cycles",
             "-F",
             "997",
+            "--sample-cpu",
             "-g",
             "--call-graph",
             "fp",
@@ -233,6 +236,7 @@ fn builds_perf_cpu_clock_offcpu_command() {
             "cpu-clock",
             "-F",
             "997",
+            "--sample-cpu",
             "-g",
             "--call-graph",
             "fp",
@@ -386,6 +390,7 @@ proptest! {
         expected_args.extend([
             "-F".to_string(),
             frequency.to_string(),
+            "--sample-cpu".to_string(),
             "-g".to_string(),
             "--call-graph".to_string(),
             callgraph.clone(),
@@ -427,6 +432,7 @@ proptest! {
         expected_args.extend([
             "-F".to_string(),
             frequency.to_string(),
+            "--sample-cpu".to_string(),
             "-g".to_string(),
             "--call-graph".to_string(),
             callgraph.clone(),
@@ -471,6 +477,7 @@ proptest! {
         expected_args.extend([
             "-F".to_string(),
             frequency.to_string(),
+            "--sample-cpu".to_string(),
             "-g".to_string(),
             "--call-graph".to_string(),
             callgraph.clone(),
@@ -607,6 +614,7 @@ proptest! {
             frequency.to_string(),
         ]));
         let expected_perf_cpu_clock_tail = [
+            "--sample-cpu".to_string(),
             "-g".to_string(),
             "--call-graph".to_string(),
             callgraph.clone(),
