@@ -1,4 +1,7 @@
 pub mod heap;
+pub mod rayon;
+pub mod rayon_hardware;
+pub mod rayon_views;
 mod streaming;
 pub mod syscalls;
 pub mod threads;

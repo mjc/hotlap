@@ -532,6 +532,7 @@ fn linux_perf_backend_records_attached_process() {
             "cpu-clock",
             "-F",
             "199",
+            "--sample-cpu",
             "-g",
             "--call-graph",
             "fp",

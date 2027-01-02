@@ -18,8 +18,11 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
+#[cfg(feature = "runtime-metrics")]
+use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "runtime-metrics")]
 use tokio::runtime::{Handle, RuntimeMetrics};
 
 const SAMPLER_THREAD_NAME: &str = "hotlap-rt-metrics";
@@ -27,7 +30,7 @@ const LOCK_POISONED: &str = "runtime metrics writer lock poisoned";
 const MIN_SAMPLER_INTERVAL: Duration = Duration::from_millis(1);
 const SAMPLER_THREAD_PANICKED: &str = "runtime metrics sampler thread panicked";
 
-/// Per-worker counters sampled from [`RuntimeMetrics`].
+/// Per-worker counters from a runtime or registered thread pool.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorkerMetricsSnapshot {
     /// Worker index, stable for the lifetime of the runtime.
@@ -35,14 +38,15 @@ pub struct WorkerMetricsSnapshot {
     /// Total time the worker spent busy, or `None` when the target cannot
     /// provide 64-bit atomics.
     pub total_busy_ns: Option<u64>,
-    /// Times the worker parked, or `None` without 64-bit atomics.
+    /// Times the worker parked, or `None` when unavailable.
     pub park_count: Option<u64>,
-    /// Times the worker parked and unparked, or `None` without 64-bit atomics.
+    /// Times the worker parked and unparked, or `None` when unavailable.
     pub park_unpark_count: Option<u64>,
 }
 
 impl WorkerMetricsSnapshot {
     #[cfg(target_has_atomic = "64")]
+    #[cfg(feature = "runtime-metrics")]
     fn capture(metrics: &RuntimeMetrics, worker: usize) -> Self {
         let total_busy_ns = u64::try_from(metrics.worker_total_busy_duration(worker).as_nanos())
             .unwrap_or(u64::MAX);
@@ -55,6 +59,7 @@ impl WorkerMetricsSnapshot {
     }
 
     #[cfg(not(target_has_atomic = "64"))]
+    #[cfg(feature = "runtime-metrics")]
     fn capture(metrics: &RuntimeMetrics, worker: usize) -> Self {
         let _ = metrics;
         Self {
@@ -78,7 +83,7 @@ impl WorkerMetricsSnapshot {
     }
 }
 
-/// One point-in-time sample of a Tokio runtime.
+/// One point-in-time sample of a runtime or thread pool.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeMetricsSnapshot {
     /// Wall-clock timestamp in nanoseconds since the Unix epoch.
@@ -89,9 +94,9 @@ pub struct RuntimeMetricsSnapshot {
     pub runtime_name: Option<String>,
     /// Number of worker threads in the runtime.
     pub num_workers: usize,
-    /// Tasks currently alive on the runtime.
+    /// Tasks currently alive on the runtime. Rayon counts instrumented work only.
     pub num_alive_tasks: usize,
-    /// Tasks waiting in the global scheduler queue.
+    /// Tasks waiting in the global scheduler queue. Rayon reports only pending external submissions.
     pub global_queue_depth: usize,
     /// Per-worker counters, ordered by worker index.
     pub workers: Vec<WorkerMetricsSnapshot>,
@@ -130,7 +135,7 @@ impl RuntimeMetricsSnapshot {
     }
 }
 
-/// Appends runtime metric snapshots from one or more Tokio runtimes to a JSONL file.
+/// Appends snapshots from one or more runtimes or thread pools to a JSONL file.
 pub struct RuntimeMetricsRecorder {
     path: PathBuf,
     sampler: Arc<SharedSampler>,
@@ -177,6 +182,7 @@ impl RuntimeMetricsRecorder {
         &self.path
     }
 
+    #[cfg(feature = "runtime-metrics")]
     /// Samples the runtime behind `handle` without writing it anywhere.
     #[must_use]
     pub fn capture_snapshot(handle: &Handle) -> RuntimeMetricsSnapshot {
@@ -185,6 +191,7 @@ impl RuntimeMetricsRecorder {
 
     /// Samples the runtime behind `handle` with an optional label without writing it anywhere.
     #[must_use]
+    #[cfg(feature = "runtime-metrics")]
     pub fn capture_named_snapshot(handle: &Handle, name: &str) -> RuntimeMetricsSnapshot {
         capture_snapshot_with_identity(
             handle,
@@ -202,6 +209,7 @@ impl RuntimeMetricsRecorder {
     /// # Errors
     ///
     /// Returns an error when the log file cannot be written or flushed.
+    #[cfg(feature = "runtime-metrics")]
     pub fn record_snapshot(&self, handle: &Handle) -> io::Result<RuntimeMetricsSnapshot> {
         let snapshot = Self::capture_snapshot(handle);
         write_snapshot(&self.sampler.writer, &snapshot)?;
@@ -216,6 +224,7 @@ impl RuntimeMetricsRecorder {
     /// # Errors
     ///
     /// Returns an error when the log file cannot be written or flushed.
+    #[cfg(feature = "runtime-metrics")]
     pub fn record_named_snapshot(
         &self,
         handle: &Handle,
@@ -245,6 +254,7 @@ impl RuntimeMetricsRecorder {
     /// errors are never missed on `Drop`. If the thread cannot be spawned, the
     /// guard still records a final snapshot when it finishes.
     #[must_use]
+    #[cfg(feature = "runtime-metrics")]
     pub fn spawn_sampler(&self, handle: Handle, interval: Duration) -> RuntimeMetricsGuard {
         self.spawn_sampler_inner(handle, None, interval)
     }
@@ -252,6 +262,7 @@ impl RuntimeMetricsRecorder {
     /// Same as [`Self::spawn_sampler`], tagging every snapshot emitted for this
     /// registration with `runtime_name` (when non-empty).
     #[must_use]
+    #[cfg(feature = "runtime-metrics")]
     pub fn spawn_named_sampler(
         &self,
         handle: Handle,
@@ -261,48 +272,55 @@ impl RuntimeMetricsRecorder {
         self.spawn_sampler_inner(handle, normalize_runtime_name(&name.into()), interval)
     }
 
+    #[cfg(feature = "runtime-metrics")]
     fn spawn_sampler_inner(
         &self,
         handle: Handle,
         runtime_name: Option<String>,
         interval: Duration,
     ) -> RuntimeMetricsGuard {
-        let interval = interval.max(MIN_SAMPLER_INTERVAL);
         let runtime_id = handle.id().to_string();
+        self.sample_with(interval, move || {
+            capture_snapshot_with_identity(&handle, Some(runtime_id.clone()), runtime_name.clone())
+        })
+    }
+
+    /// Samples a synchronous metrics source on the same thread as other registrations.
+    /// The source must be quick and must not block on work in the observed pool.
+    #[must_use]
+    pub fn sample_with(
+        &self,
+        interval: Duration,
+        capture: impl Fn() -> RuntimeMetricsSnapshot + Send + Sync + 'static,
+    ) -> RuntimeMetricsGuard {
+        let capture: SnapshotSource = Arc::new(capture);
         let first_error = Arc::new(Mutex::new(None));
-        let initial =
-            capture_snapshot_with_identity(&handle, Some(runtime_id.clone()), runtime_name.clone());
-        if let Err(err) = write_snapshot(&self.sampler.writer, &initial) {
+        if let Err(err) = self.write(&capture()) {
             record_first_error(&first_error, &err);
         }
         let token = self.sampler.register(
-            handle.clone(),
-            runtime_id.clone(),
-            runtime_name.clone(),
-            interval,
+            Arc::clone(&capture),
+            interval.max(MIN_SAMPLER_INTERVAL),
             Arc::clone(&first_error),
         );
-        if let Err(err) = token {
-            record_first_error(&first_error, &err);
-            return RuntimeMetricsGuard {
-                token: None,
-                handle,
-                runtime_id,
-                runtime_name,
-                sampler: Arc::clone(&self.sampler),
-                first_error,
-                finished: false,
-            };
+        if let Err(err) = &token {
+            record_first_error(&first_error, err);
         }
         RuntimeMetricsGuard {
             token: token.ok(),
-            handle,
-            runtime_id,
-            runtime_name,
+            capture,
             sampler: Arc::clone(&self.sampler),
             first_error,
             finished: false,
         }
+    }
+
+    /// Appends one observation to the shared log.
+    ///
+    /// # Errors
+    /// Returns any writer or flush failure.
+    pub fn write(&self, snapshot: &RuntimeMetricsSnapshot) -> io::Result<()> {
+        write_snapshot(&self.sampler.writer, snapshot)
     }
 
     /// Flushes buffered JSONL lines to disk.
@@ -315,12 +333,12 @@ impl RuntimeMetricsRecorder {
     }
 }
 
+type SnapshotSource = Arc<dyn Fn() -> RuntimeMetricsSnapshot + Send + Sync>;
+
 /// Keeps a registered runtime active on a recorder's shared metrics sampler.
 pub struct RuntimeMetricsGuard {
     token: Option<u64>,
-    handle: Handle,
-    runtime_id: String,
-    runtime_name: Option<String>,
+    capture: SnapshotSource,
     sampler: Arc<SharedSampler>,
     first_error: Arc<Mutex<Option<io::Error>>>,
     finished: bool,
@@ -341,11 +359,7 @@ impl RuntimeMetricsGuard {
         self.finished = true;
         if !already_finished {
             self.unregister_and_maybe_join();
-            let final_snapshot = capture_snapshot_with_identity(
-                &self.handle,
-                Some(self.runtime_id.clone()),
-                self.runtime_name.clone(),
-            );
+            let final_snapshot = (self.capture)();
             if let Err(err) = write_snapshot(&self.sampler.writer, &final_snapshot) {
                 record_first_error(&self.first_error, &err);
             }
@@ -375,11 +389,7 @@ impl Drop for RuntimeMetricsGuard {
             return;
         }
         self.unregister_and_maybe_join();
-        let final_snapshot = capture_snapshot_with_identity(
-            &self.handle,
-            Some(self.runtime_id.clone()),
-            self.runtime_name.clone(),
-        );
+        let final_snapshot = (self.capture)();
         let _ = write_snapshot(&self.sampler.writer, &final_snapshot);
         let _ = flush_writer(&self.sampler.writer);
     }
@@ -387,9 +397,7 @@ impl Drop for RuntimeMetricsGuard {
 
 struct RuntimeEntry {
     token: u64,
-    handle: Handle,
-    runtime_id: String,
-    runtime_name: Option<String>,
+    capture: SnapshotSource,
     interval: Duration,
     next_due: Instant,
     first_error: Arc<Mutex<Option<io::Error>>>,
@@ -397,9 +405,7 @@ struct RuntimeEntry {
 
 struct DueEntry {
     token: u64,
-    handle: Handle,
-    runtime_id: String,
-    runtime_name: Option<String>,
+    capture: SnapshotSource,
     first_error: Arc<Mutex<Option<io::Error>>>,
 }
 
@@ -434,9 +440,7 @@ impl SharedSampler {
 
     fn register(
         self: &Arc<Self>,
-        handle: Handle,
-        runtime_id: String,
-        runtime_name: Option<String>,
+        capture: SnapshotSource,
         interval: Duration,
         first_error: Arc<Mutex<Option<io::Error>>>,
     ) -> io::Result<u64> {
@@ -448,9 +452,7 @@ impl SharedSampler {
         inner.next_token = inner.next_token.wrapping_add(1);
         inner.entries.push(RuntimeEntry {
             token,
-            handle,
-            runtime_id,
-            runtime_name,
+            capture,
             interval,
             next_due,
             first_error,
@@ -552,9 +554,7 @@ fn run_sampler(sampler: &Arc<SharedSampler>, generation: u64) {
                 in_flight.push(entry.token);
                 batch.push(DueEntry {
                     token: entry.token,
-                    handle: entry.handle.clone(),
-                    runtime_id: entry.runtime_id.clone(),
-                    runtime_name: entry.runtime_name.clone(),
+                    capture: Arc::clone(&entry.capture),
                     first_error: Arc::clone(&entry.first_error),
                 });
                 true
@@ -568,16 +568,8 @@ fn run_sampler(sampler: &Arc<SharedSampler>, generation: u64) {
             sampler,
             tokens: due_batch.iter().map(|item| item.token).collect(),
         };
-        let snapshots: Vec<RuntimeMetricsSnapshot> = due_batch
-            .iter()
-            .map(|item| {
-                capture_snapshot_with_identity(
-                    &item.handle,
-                    Some(item.runtime_id.clone()),
-                    item.runtime_name.clone(),
-                )
-            })
-            .collect();
+        let snapshots: Vec<RuntimeMetricsSnapshot> =
+            due_batch.iter().map(|item| (item.capture)()).collect();
         match writer_lock(&sampler.writer) {
             Ok(mut writer) => {
                 let mut write_failed = false;
@@ -602,6 +594,7 @@ fn run_sampler(sampler: &Arc<SharedSampler>, generation: u64) {
     }
 }
 
+#[cfg(feature = "runtime-metrics")]
 fn capture_snapshot_with_identity(
     handle: &Handle,
     runtime_id: Option<String>,
@@ -624,6 +617,7 @@ fn capture_snapshot_with_identity(
     }
 }
 
+#[cfg(feature = "runtime-metrics")]
 fn normalize_runtime_name(name: &str) -> Option<String> {
     if name.is_empty() {
         None
@@ -716,6 +710,7 @@ fn push_json_string(out: &mut String, value: &str) {
     out.push('"');
 }
 
+#[cfg(feature = "runtime-metrics")]
 fn unix_nanos() -> u128 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => duration.as_nanos(),
@@ -723,7 +718,7 @@ fn unix_nanos() -> u128 {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime-metrics"))]
 mod tests {
     use super::{
         RuntimeMetricsRecorder, RuntimeMetricsSnapshot, SharedSampler, WorkerMetricsSnapshot,

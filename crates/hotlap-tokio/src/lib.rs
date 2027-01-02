@@ -31,9 +31,9 @@ compile_error!(
     "hotlap-tokio feature `runtime-hooks` requires compiling with `--cfg tokio_unstable` (e.g. `RUSTFLAGS=\"--cfg tokio_unstable\"`). For stable Rust without unstable flags, use default features with `TaskStitchRecorder::instrument` / `spawn` / `runtime_metrics`."
 );
 
-#[cfg(feature = "runtime-metrics")]
+#[cfg(feature = "metrics-sampler")]
 pub mod runtime_metrics;
-#[cfg(feature = "runtime-metrics")]
+#[cfg(feature = "metrics-sampler")]
 pub use runtime_metrics::{
     RuntimeMetricsGuard, RuntimeMetricsRecorder, RuntimeMetricsSnapshot, WorkerMetricsSnapshot,
 };
@@ -58,6 +58,11 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(feature = "rayon-jobs")]
+mod jobs;
+#[cfg(feature = "rayon-jobs")]
+pub use jobs::{JobLabel, worker_tid};
+
 pub const STITCH_LOG_ENV: &str = "HOTLAP_STITCH_LOG";
 pub const STITCH_MODE_ENV: &str = "HOTLAP_STITCH_MODE";
 pub const RUNTIME_METRICS_LOG_ENV: &str = "HOTLAP_RUNTIME_METRICS_LOG";
@@ -76,16 +81,25 @@ const HSTL_FLAG_TRACING_SPANS: u8 = 1 << 1;
 const HSTL_FLAG_RUNTIME_HOOKS: u8 = 1 << 2;
 
 const TAG_LABEL_DEF: u8 = 1;
+// Typed definitions keep provenance out of the hot poll path. The payload
+// matches LABEL_DEF, including when a future and job share a display label.
+const TAG_RAYON_LABEL_DEF: u8 = 9;
 const TAG_POLL_WIDE: u8 = 3;
-#[cfg(all(
-    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-    tokio_unstable
+#[cfg(any(
+    feature = "rayon-jobs",
+    all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    )
 ))]
 const TAG_SPAWN: u8 = 4;
 const TAG_TID_DEF: u8 = 5;
-#[cfg(all(
-    any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-    tokio_unstable
+#[cfg(any(
+    feature = "rayon-jobs",
+    all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    )
 ))]
 const TAG_TERMINATE: u8 = 6;
 const TAG_POLL_CHUNK_16: u8 = 7;
@@ -515,6 +529,7 @@ impl InProcessSummary {
 
 struct BinaryRegistry {
     labels: HashMap<Box<str>, u32>,
+    rayon_labels: HashMap<Box<str>, u32>,
     label_is_default: Vec<bool>,
     next_label_id: u32,
     tids: HashMap<u64, u16>,
@@ -525,6 +540,7 @@ impl BinaryRegistry {
     fn new() -> Self {
         Self {
             labels: HashMap::new(),
+            rayon_labels: HashMap::new(),
             label_is_default: Vec::new(),
             next_label_id: 0,
             tids: HashMap::new(),
@@ -848,9 +864,12 @@ impl SharedSink {
         }
     }
 
-    #[cfg(all(
-        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-        tokio_unstable
+    #[cfg(any(
+        feature = "rayon-jobs",
+        all(
+            any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+            tokio_unstable
+        )
     ))]
     #[inline]
     fn now_unix_ns(&self) -> u128 {
@@ -861,14 +880,67 @@ impl SharedSink {
             self.tick_denom,
         ))
     }
+}
 
+#[cfg(any(
+    feature = "rayon-jobs",
+    all(
+        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
+        tokio_unstable
+    )
+))]
+impl SharedSink {
+    fn write_spawn(&self, id: u64, label: impl FnOnce() -> Option<u32>) {
+        if self.summary_only.load(Ordering::Acquire) {
+            if let Ok(mut summary) = self.summary.lock() {
+                summary.spawn_events += 1;
+            }
+            return;
+        }
+        let timestamp = self.now_unix_ns();
+        let Some(label_id) = label() else { return };
+        let mut rec = [0_u8; 37];
+        rec[0] = TAG_SPAWN;
+        rec[1..5].copy_from_slice(&label_id.to_le_bytes());
+        rec[5..13].copy_from_slice(&current_os_tid().to_le_bytes());
+        rec[13..21].copy_from_slice(&id.to_le_bytes());
+        rec[21..37].copy_from_slice(&timestamp.to_le_bytes());
+        self.write_record_atomic(&rec);
+    }
+
+    fn write_terminate(&self, id: u64) {
+        if self.summary_only.load(Ordering::Acquire) {
+            if let Ok(mut summary) = self.summary.lock() {
+                summary.terminate_events += 1;
+            }
+            return;
+        }
+        let mut rec = [0_u8; 33];
+        rec[0] = TAG_TERMINATE;
+        rec[1..9].copy_from_slice(&current_os_tid().to_le_bytes());
+        rec[9..17].copy_from_slice(&id.to_le_bytes());
+        rec[17..33].copy_from_slice(&self.now_unix_ns().to_le_bytes());
+        self.write_record_atomic(&rec);
+    }
+}
+
+impl SharedSink {
     /// Interns `label` into the binary stream, writing `TAG_LABEL_DEF` directly to `self.writer`
     /// while holding `self.registry` so no thread can flush a record referencing `label_id`
     /// before its definition appears in the file.
     fn intern_label(&self, label: &str) -> Option<u32> {
+        self.intern_typed_label(label, TAG_LABEL_DEF)
+    }
+
+    fn intern_typed_label(&self, label: &str, tag: u8) -> Option<u32> {
         let clamped = clamp_utf8_len(label, usize::from(u16::MAX));
         let mut reg = self.registry.lock().ok()?;
-        if let Some(&id) = reg.labels.get(clamped) {
+        let labels = if tag == TAG_RAYON_LABEL_DEF {
+            &reg.rayon_labels
+        } else {
+            &reg.labels
+        };
+        if let Some(&id) = labels.get(clamped) {
             return Some(id);
         }
         if reg.next_label_id == u32::MAX {
@@ -877,7 +949,7 @@ impl SharedSink {
         let id = reg.next_label_id;
         let len_u16 = u16::try_from(clamped.len()).ok()?;
         let mut hdr = [0_u8; 7];
-        hdr[0] = TAG_LABEL_DEF;
+        hdr[0] = tag;
         hdr[1..5].copy_from_slice(&id.to_le_bytes());
         hdr[5..7].copy_from_slice(&len_u16.to_le_bytes());
         {
@@ -890,7 +962,12 @@ impl SharedSink {
         reg.next_label_id += 1;
         reg.label_is_default
             .push(is_default_location_label(clamped));
-        reg.labels.insert(Box::from(clamped), id);
+        let labels = if tag == TAG_RAYON_LABEL_DEF {
+            &mut reg.rayon_labels
+        } else {
+            &mut reg.labels
+        };
+        labels.insert(Box::from(clamped), id);
         Some(id)
     }
 
@@ -1194,10 +1271,6 @@ pub struct TaskStitchRecorder {
     alive: Arc<()>,
     labels: Arc<LabelTable>,
     path: PathBuf,
-    #[cfg(all(
-        any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-        tokio_unstable
-    ))]
     lifecycle_events: bool,
 }
 
@@ -1860,10 +1933,6 @@ impl TaskStitchRecorder {
             alive: Arc::new(()),
             labels: Arc::new(LabelTable::new()),
             path,
-            #[cfg(all(
-                any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-                tokio_unstable
-            ))]
             lifecycle_events: false,
         })
     }
@@ -1881,24 +1950,9 @@ impl TaskStitchRecorder {
     ///
     /// Disabled by default so poll-only `HOTLAP_STITCH_LOG` captures stay minimal.
     #[must_use]
-    pub fn with_lifecycle_events(self, enabled: bool) -> Self {
-        #[cfg(all(
-            any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-            tokio_unstable
-        ))]
-        {
-            let mut this = self;
-            this.lifecycle_events = enabled;
-            this
-        }
-        #[cfg(not(all(
-            any(feature = "runtime-hooks", feature = "runtime-hooks-if-unstable"),
-            tokio_unstable
-        )))]
-        {
-            let _ = enabled;
-            self
-        }
+    pub fn with_lifecycle_events(mut self, enabled: bool) -> Self {
+        self.lifecycle_events = enabled;
+        self
     }
 
     #[must_use]
@@ -2014,27 +2068,12 @@ impl TaskStitchRecorder {
                 let id = task_id_u64(meta.id());
                 spawn_labels.on_spawn(id);
                 if let Some(sink) = &spawn_sink {
-                    if sink.summary_only.load(Ordering::Acquire) {
-                        if let Ok(mut summary) = sink.summary.lock() {
-                            summary.spawn_events += 1;
-                        }
-                        return;
-                    }
-                    let ts_ns = sink.now_unix_ns();
-                    let loc = meta.spawned_at();
-                    TLS_HOT.with(|tls| {
-                        let state = &mut *tls.state.borrow_mut();
-                        let Some(label_id) = state.resolve_location_label(sink, loc) else {
-                            return;
-                        };
-                        let tid = current_os_tid();
-                        let mut rec = [0_u8; 37];
-                        rec[0] = TAG_SPAWN;
-                        rec[1..5].copy_from_slice(&label_id.to_le_bytes());
-                        rec[5..13].copy_from_slice(&tid.to_le_bytes());
-                        rec[13..21].copy_from_slice(&id.to_le_bytes());
-                        rec[21..37].copy_from_slice(&ts_ns.to_le_bytes());
-                        sink.write_record_atomic(&rec);
+                    sink.write_spawn(id, || {
+                        TLS_HOT.with(|tls| {
+                            tls.state
+                                .borrow_mut()
+                                .resolve_location_label(sink, meta.spawned_at())
+                        })
                     });
                 }
             })
@@ -2044,20 +2083,7 @@ impl TaskStitchRecorder {
                 TLS_HOT.with(|tls| {
                     tls.state.borrow_mut().evict_label(terminate_sink_id, id);
                     if let Some(sink) = &terminate_sink {
-                        if sink.summary_only.load(Ordering::Acquire) {
-                            if let Ok(mut summary) = sink.summary.lock() {
-                                summary.terminate_events += 1;
-                            }
-                            return;
-                        }
-                        let ts_ns = sink.now_unix_ns();
-                        let tid = current_os_tid();
-                        let mut rec = [0_u8; 33];
-                        rec[0] = TAG_TERMINATE;
-                        rec[1..9].copy_from_slice(&tid.to_le_bytes());
-                        rec[9..17].copy_from_slice(&id.to_le_bytes());
-                        rec[17..33].copy_from_slice(&ts_ns.to_le_bytes());
-                        sink.write_record_atomic(&rec);
+                        sink.write_terminate(id);
                     }
                 });
             })
@@ -2150,7 +2176,7 @@ mod tests {
         let mut pos = HSTL_HEADER_LEN;
         while pos < bytes.len() {
             match bytes[pos] {
-                TAG_LABEL_DEF => {
+                TAG_LABEL_DEF | TAG_RAYON_LABEL_DEF => {
                     let id = u32::from_le_bytes(bytes[pos + 1..pos + 5].try_into().unwrap());
                     let len = usize::from(u16::from_le_bytes(
                         bytes[pos + 5..pos + 7].try_into().unwrap(),
@@ -2470,6 +2496,44 @@ mod tests {
         assert_eq!(decoded.polls.len(), 2);
         assert_eq!(decoded.flags, HSTL_FLAG_INSTRUMENTED_FUTURES);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "rayon-jobs")]
+    #[test]
+    fn identical_job_and_future_names_keep_distinct_label_ids() {
+        let dir = unique_temp_dir("mixed-labels");
+        let path = dir.join("stitch.hstl");
+        let recorder = TaskStitchRecorder::to_path(&path).unwrap();
+        let job = recorder.rayon_job_label("same").unwrap();
+        job.run(1, || {});
+        let mut future = std::pin::pin!(recorder.instrument("same", async {}));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(future.as_mut().poll(&mut cx).is_ready());
+        recorder.flush().unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let log = decode_hstl_v2(&bytes);
+        assert_eq!(log.labels, ["same", "same"]);
+        assert_eq!(bytes[32], TAG_RAYON_LABEL_DEF);
+        assert_eq!(log.polls.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "rayon-jobs")]
+    #[test]
+    fn summary_groups_rayon_jobs_by_label() {
+        let dir = unique_temp_dir("summary-rayon-jobs");
+        let path = dir.join("stitch.hstl");
+        let recorder = TaskStitchRecorder::to_path(&path)
+            .unwrap()
+            .with_summary_only(true);
+        let label = recorder.rayon_job_label("work").unwrap();
+        for id in 1..=16 {
+            label.run(id, || {});
+        }
+        recorder.flush().unwrap();
+        let decoded = decode_hstl_v2(&std::fs::read(path).unwrap());
+        assert_eq!(decoded.summary_tasks.len(), 1);
+        assert_eq!(decoded.summary_tasks[0].0, 0);
     }
 
     #[test]

@@ -182,13 +182,13 @@ fn bpftrace_backend_captures_real_child_output_and_preserves_workload_arguments(
     impl CommandRunner for FixtureBpftrace {
         fn run(&self, command: &CommandSpec) -> std::io::Result<CommandOutput> {
             run_fixture_bpftrace(command,
-                b"@offcpu[\n    55 kernel_wait+12 ([kernel.kallsyms])\n    44 workload+7 ([kernel.kallsyms])\n]: 1500\n")
+                b"@offcpu[\n    55 kernel_wait+12 ([kernel.kallsyms])\n    44 workload+7 ([kernel.kallsyms])\n]: 1500\n@thread_offcpu[55]: 1200\n@thread_offcpu[44]: 300\n")
         }
     }
 
     let root = tempfile::tempdir().unwrap();
     let request = ProfileRequest {
-        kind: ProfileKind::Offcpu,
+        kind: ProfileKind::Async,
         command: vec![
             "sh".into(),
             "-c".into(),
@@ -220,7 +220,7 @@ fn bpftrace_backend_captures_real_child_output_and_preserves_workload_arguments(
     let raw = std::fs::read_to_string(result.layout.raw_profile("bpftrace")).unwrap();
     assert_eq!(
         raw,
-        "@offcpu[\n    55 kernel_wait+12 ([kernel.kallsyms])\n    44 workload+7 ([kernel.kallsyms])\n]: 1500\n"
+        "@offcpu[\n    55 kernel_wait+12 ([kernel.kallsyms])\n    44 workload+7 ([kernel.kallsyms])\n]: 1500\n@thread_offcpu[55]: 1200\n@thread_offcpu[44]: 300\n"
     );
     assert_eq!(
         std::fs::read_to_string(result.layout.stdout_log()).unwrap(),
@@ -237,6 +237,9 @@ fn bpftrace_backend_captures_real_child_output_and_preserves_workload_arguments(
             .unwrap();
     assert_eq!(summary["weight_unit"], "nanoseconds");
     assert_eq!(summary["total_offcpu_ns"], 1500);
+    assert_eq!(summary["scope"], "os_threads");
+    assert_eq!(summary["thread_offcpu_ns"]["44"], 300);
+    assert_eq!(summary["thread_offcpu_ns"]["55"], 1200);
     assert_eq!(summary["workload_outcome"], "completed");
 }
 

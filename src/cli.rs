@@ -49,11 +49,38 @@ pub enum CliCommand {
     ///
     /// Modes: full report (default when omitted), top, search, callers, syscalls, summary, diff.
     Analyze(FlamegraphReportArgs),
+    /// Repeat an unprofiled command with different requested Rayon pool sizes.
+    Scale(ScaleArgs),
     /// Low-level offline folding, rendering, parsing, and summarization commands.
     Plumbing {
         #[command(subcommand)]
         command: PlumbingCommand,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct ScaleArgs {
+    /// Requested `RAYON_NUM_THREADS` values, including the one-worker baseline.
+    #[arg(long, value_delimiter = ',', default_value = "1,2,4,8")]
+    pub threads: Vec<usize>,
+    /// Number of unprofiled repetitions for each requested pool size.
+    #[arg(long, default_value_t = 5)]
+    pub trials: usize,
+    /// After timing, capture one separate runtime profile per size in a new directory.
+    #[arg(long, value_name = "DIR")]
+    pub diagnostics: Option<PathBuf>,
+    /// Also run one separate native allocation profile per size.
+    #[arg(long, requires = "diagnostics")]
+    pub heap: bool,
+    /// Also run one separate CPU sampling profile per size (perf cycles or xctrace).
+    #[arg(long, requires = "diagnostics")]
+    pub hardware: bool,
+    /// Print the scale report as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Command to launch; place it after `--`.
+    #[arg(last = true, required = true)]
+    pub command: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -85,7 +112,7 @@ pub enum ParseCommand {
         #[command(subcommand)]
         command: ParseFlamegraphCommand,
     },
-    /// Parse `hotlap-tokio` HSTL v1/v2 binary or legacy JSONL task stitch logs.
+    /// Parse Tokio or Rayon HSTL v1/v2 binary or legacy JSONL task stitch logs.
     #[command(alias = "stitch")]
     Hstl {
         #[command(subcommand)]
@@ -355,7 +382,7 @@ impl CliCommand {
                 duration_secs: args.duration_secs,
                 command: args.command.clone(),
             }),
-            Self::Plumbing { .. } | Self::Analyze(_) => None,
+            Self::Plumbing { .. } | Self::Analyze(_) | Self::Scale(_) => None,
         }
     }
 
@@ -368,6 +395,7 @@ impl CliCommand {
             | Self::Latency(args)
             | Self::Async(args) => args.json,
             Self::Profile(args) => args.json,
+            Self::Scale(args) => args.json,
             Self::Analyze(args) => args.json,
             Self::Plumbing { command } => match command {
                 PlumbingCommand::Summarize(args) => args.json,

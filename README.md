@@ -107,7 +107,7 @@ Start with the question you want to answer.
 | How much memory does it allocate and retain? | `hotlap memory` | Allocation counts, peak live heap, temporary allocations, reported leaks |
 | Which system calls take the longest? | `hotlap latency` | Call counts and cumulative time by system call |
 | Why are threads spending time off the CPU? | `hotlap offcpu` | Scheduler waits, scheduling delays, or blocked stacks, depending on the recorder |
-| Are my async runtime's tasks or worker threads waiting? | `hotlap async` | Poll intervals and runtime metrics with `--async-backend hstl` (stable `hotlap-tokio`), optional `tokio-console` task lanes, or OS worker-thread scheduling and waits |
+| Are my async runtime's tasks or worker threads waiting? | `hotlap async` | Tokio polls, Rayon job intervals and worker metrics with `--async-backend hstl`, optional `tokio-console` task lanes, or OS worker-thread scheduling and waits |
 
 Each profiling command records one kind of measurement. Running another
 profiling command launches the workload again unless you explicitly attach
@@ -272,6 +272,92 @@ hotlap async --async-backend hstl --with-os-threads --out hotlap-runs/hstl-dual 
 Linux dual capture requires permission to run `bpftrace` because `perf sched`
 does not provide folded stacks. On macOS, Hot Lap records System Trace with
 `xctrace`.
+
+#### Profile Rayon jobs on stable Rust
+
+Start with a normal CPU capture. When Hot Lap recognizes Rayon symbols, the
+report breaks down sampled work into scheduler, iterator and application code.
+It also shows worker balance when the capture identifies workers. For Linux perf,
+worker balance uses sample counts. The report lists event weights separately
+because perf adjusts the sampling period. When the recording preserves thread
+IDs, workers with the same name get separate rows. Copy a worker ID from
+`summary.json` to inspect its stacks.
+
+```sh
+hotlap cpu --out hotlap-runs/cpu -- ./my-app
+hotlap analyze hotlap-runs/cpu --lane rayon_scheduler
+hotlap analyze hotlap-runs/cpu --lane rayon_application
+hotlap analyze hotlap-runs/cpu --lane rayon_iterator
+hotlap analyze hotlap-runs/cpu --lane rayon_worker:pid:123/tid:456
+```
+
+To see how the program responds to different thread counts, run a repeatable
+workload. This example launches the command 20 times.
+
+```sh
+hotlap scale --threads 1,2,4,8 --trials 5 -- ./my-app
+```
+
+Hot Lap rotates the order each round and compares median wall time against
+the one-thread request. It sets `RAYON_NUM_THREADS`. Applications that build
+their own pools can override that value, so the table shows requested sizes.
+Use `--json` for machine-readable results.
+
+Add `--diagnostics DIR` to check the pool size and inspect scheduling pressure.
+Choose a new directory. After the timing trials, Hot Lap launches the command
+once more per size and saves a runtime profile under `DIR/<size>/runtime`.
+It reports child CPU time and context switches for that run. An instrumented
+app can also report its Rayon pools, queue depths and mixed runtime activity.
+If Hot Lap cannot verify a single matching pool for a comparison or its
+one-worker baseline, it withholds the diagnostic speedup and efficiency.
+
+```sh
+hotlap scale --threads 1,2,4 --trials 3 --diagnostics runs/scale -- ./my-app
+hotlap plumbing summarize runs/scale/2/runtime
+```
+
+With `--diagnostics`, each of `--heap` and `--hardware` adds another launch per
+size. They save native allocation and sampled CPU profiles under `heap` and
+`hardware`. The latter requests cycles on Linux and reports the xctrace
+weight unit on macOS. Only the original timing trials enter the wall-time
+statistics. Use a workload you can safely repeat.
+
+Use [`hotlap-rayon`](https://github.com/mjc/hotlap/tree/main/crates/hotlap-rayon)
+to label parallel iterator callbacks, joins and jobs submitted to a thread pool.
+For the global pool, register it before the first parallel operation.
+
+```rust
+use rayon::prelude::*;
+
+let recorder = hotlap_rayon::RayonRecorder::from_env()?;
+let jobs = recorder.current_pool("compute");
+let values: Vec<_> = input.par_iter().map(jobs.map("decode", decode)).collect();
+jobs.finish()?;
+```
+
+```sh
+hotlap async --async-backend hstl --out hotlap-runs/rayon -- ./my-app
+hotlap plumbing summarize hotlap-runs/rayon
+```
+
+The report shows duration percentiles by label, OS thread balance and sampled
+pool utilization. Coverage is `selected_jobs`. Queue depth counts external
+submissions through the wrapper. Use `build_pool` for worker CPU time, `join`
+for branch migration and `profile` for partition sizes and reduction timing.
+The [experimental scheduler patch](https://github.com/mjc/hotlap/tree/main/scripts/rayon-scheduler) can
+record individual steals, parks and wakes in a separate build.
+
+For queued jobs, `hotlap analyze hotlap-runs/rayon --lane rayon_queue`
+shows total submission-to-start time by pool and label. Delays can overlap.
+Full HSTL captures also report concurrency and the final stretch with just
+one active worker. The timeline describes wrapped work, including any time
+spent waiting inside it. For a mixed workload, share one
+`TaskStitchRecorder` with `RayonRecorder::with_stitch` and the instrumented
+Tokio futures. The report shows how long jobs and polls overlapped on
+distinct threads and the peak number of workers during that overlap.
+A runnable delay is a worker total. It cannot establish which runtime caused
+the wait. Older mixed recordings lack the labels needed to separate jobs
+from polls and retain their combined timeline.
 
 #### Optional `hotlap-tokio` upgrades: `tracing` and `runtime-hooks`
 

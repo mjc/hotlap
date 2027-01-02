@@ -9,7 +9,7 @@ use crate::backends::{BackendResult, ProfileRequest, ProfileResult, ProfilerBack
 use crate::cli::{PerfEvent, ProfileKind};
 use crate::flamegraph::{BuiltinFlamegraphRenderer, FlamegraphRenderer, FlamegraphRequest};
 use crate::manifest::{BackendName, RunManifest};
-use crate::parsers::bpftrace::collapse_offcpu;
+use crate::parsers::bpftrace::{collapse_offcpu, parse_thread_offcpu_ns};
 use crate::process::{CommandRunner, CommandSpec};
 use crate::summary::threads::{
     FoldedStackSummary, render_folded_stack_summary_text, summarize_folded_stacks,
@@ -153,7 +153,9 @@ tracepoint:sched:sched_switch
     @stack[args->prev_pid] = kstack(perf);
   }}
   if (@start[args->next_pid]) {{
-    @offcpu[@stack[args->next_pid]] = sum((int64)(nsecs - @start[args->next_pid]));
+    $elapsed = (int64)(nsecs - @start[args->next_pid]);
+    @offcpu[@stack[args->next_pid]] = sum($elapsed);
+    @thread_offcpu[args->next_pid] = sum($elapsed);
     delete(@start[args->next_pid]);
     delete(@stack[args->next_pid]);
   }}
@@ -414,7 +416,6 @@ where
         layout: &ArtifactLayout,
     ) -> BackendResult<OffcpuRun> {
         use super::WorkloadOutcome;
-        use std::io::Write;
 
         if crate::beam::detect::command_contains_cookie_argument(&request.command) {
             return Err(
@@ -430,13 +431,10 @@ where
         let status_path = private.path().join("status");
         let data_path = private.path().join("recorder");
         let launcher_path = private.path().join("launch");
-        let mut launcher = std::fs::File::create(&launcher_path)?;
-        writeln!(
-            launcher,
-            "{}",
-            bpftrace_workload_launcher(&request.command, &status_path)
+        std::fs::write(
+            &launcher_path,
+            bpftrace_workload_launcher(&request.command, &status_path),
         )?;
-        launcher.flush()?;
         // -c does not recognize quoting, so its path must be whitespace-free.
         let profiled_command = format!("/bin/sh {}", launcher_path.display());
         let command = bpftrace_command(
@@ -513,6 +511,12 @@ where
             Some(request.duration_secs),
             completion,
         )?;
+        if request.kind == ProfileKind::Async {
+            let totals = parse_thread_offcpu_ns(&data);
+            if !totals.is_empty() {
+                run.summary_json["thread_offcpu_ns"] = serde_json::to_value(totals)?;
+            }
+        }
         run.summary_json["workload_outcome"] = workload.as_str().into();
         run.summary_json["recorder_status"] = completion.recorder_status.into();
         run.summary_json["cancellation_signal"] = completion.cancellation_signal.into();

@@ -1,6 +1,6 @@
 use std::fmt::Write as _;
 
-use hotlap::parsers::bpftrace::collapse_offcpu;
+use hotlap::parsers::bpftrace::{collapse_offcpu, parse_thread_offcpu_ns};
 use proptest::prelude::*;
 use proptest::string::string_regex;
 
@@ -16,6 +16,34 @@ fn collapses_bpftrace_offcpu_stacks() {
     let folded = collapse_offcpu(input);
 
     assert_eq!(folded, vec!["app::serve;tokio::runtime::park 1500"]);
+}
+
+#[test]
+fn parses_thread_totals_without_changing_stack_totals() {
+    let input = "\
+@offcpu[\n    55 wait+1 ([kernel.kallsyms])\n]: 1500\n\
+@thread_offcpu[123]: 1000\n\
+@thread_offcpu[456]: 500\n";
+
+    assert_eq!(
+        parse_thread_offcpu_ns(input),
+        [("123".to_string(), 1000), ("456".to_string(), 500)]
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(collapse_offcpu(input), vec!["wait 1500"]);
+}
+
+#[test]
+fn missing_or_malformed_thread_totals_are_ignored() {
+    assert!(parse_thread_offcpu_ns("@offcpu[]: 1500\n").is_empty());
+    assert!(
+        parse_thread_offcpu_ns(
+            "@thread_offcpu[abc]: 1\n@thread_offcpu[123]: invalid\n@thread_offcpu[456]: 7\n"
+        )
+        .into_iter()
+        .eq([("456".to_string(), 7)])
+    );
 }
 
 proptest! {

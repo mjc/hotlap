@@ -398,6 +398,24 @@ fn summarize_group(group: &[&RuntimeMetricsSnapshot]) -> (PerRuntimeMetricsSumma
     (per_runtime, utilizations)
 }
 
+pub(crate) fn rayon_id(id: Option<&str>) -> bool {
+    id.is_some_and(|id| id.starts_with("rayon:"))
+}
+
+impl PerRuntimeMetricsSummary {
+    pub(super) fn is_rayon(&self) -> bool {
+        rayon_id(self.runtime_id.as_deref())
+    }
+}
+
+fn counter_names(rayon: bool) -> (&'static str, &'static str) {
+    if rayon {
+        ("live instrumented jobs", "pending external submissions")
+    } else {
+        ("alive tasks", "global queue")
+    }
+}
+
 /// Renders a summary as a short human-readable report.
 #[must_use]
 pub fn render_runtime_metrics_text(summary: &RuntimeMetricsSummary) -> String {
@@ -413,14 +431,29 @@ pub fn render_runtime_metrics_text(summary: &RuntimeMetricsSummary) -> String {
         let _ = writeln!(out, "runtimes: {}", summary.runtimes.len());
     }
     let _ = writeln!(out, "workers: {}", summary.num_workers);
+    let (alive, queue) = if summary
+        .runtimes
+        .iter()
+        .any(PerRuntimeMetricsSummary::is_rayon)
+        && summary.runtimes.iter().any(|r| !r.is_rayon())
+    {
+        ("live tasks and jobs", "queued work across runtimes")
+    } else {
+        counter_names(
+            summary
+                .runtimes
+                .first()
+                .is_some_and(PerRuntimeMetricsSummary::is_rayon),
+        )
+    };
     let _ = writeln!(
         out,
-        "alive tasks: first {}, last {}, peak {}",
+        "{alive}: first {}, last {}, peak {}",
         summary.first_alive_tasks, summary.last_alive_tasks, summary.peak_alive_tasks
     );
     let _ = writeln!(
         out,
-        "global queue: first {}, last {}, peak {}",
+        "{queue}: first {}, last {}, peak {}",
         summary.first_global_queue_depth,
         summary.last_global_queue_depth,
         summary.peak_global_queue_depth
@@ -434,6 +467,7 @@ pub fn render_runtime_metrics_text(summary: &RuntimeMetricsSummary) -> String {
     );
     if summary.runtimes.len() > 1 {
         for runtime in &summary.runtimes {
+            let (alive, queue) = counter_names(runtime.is_rayon());
             let _ = writeln!(out, "  {}:", format_runtime_label(runtime));
             let _ = writeln!(
                 out,
@@ -442,7 +476,7 @@ pub fn render_runtime_metrics_text(summary: &RuntimeMetricsSummary) -> String {
             );
             let _ = writeln!(
                 out,
-                "    alive tasks: first {}, last {}, peak {}; global queue: first {}, last {}, peak {}",
+                "    {alive}: first {}, last {}, peak {}; {queue}: first {}, last {}, peak {}",
                 runtime.first_alive_tasks,
                 runtime.last_alive_tasks,
                 runtime.peak_alive_tasks,
@@ -597,8 +631,23 @@ fn build_multi_observations(summary: &RuntimeMetricsSummary, utilizations: &[f64
                 .to_owned(),
         );
     }
+    let kind = if summary
+        .runtimes
+        .iter()
+        .all(PerRuntimeMetricsSummary::is_rayon)
+    {
+        "Rayon pools"
+    } else if summary
+        .runtimes
+        .iter()
+        .any(PerRuntimeMetricsSummary::is_rayon)
+    {
+        "runtimes"
+    } else {
+        "Tokio runtimes"
+    };
     observations.push(format!(
-        "observed {} Tokio runtimes ({} total workers); peak task and queue totals sum per-runtime peaks",
+        "observed {} {kind} ({} total workers); peak task and queue totals sum per-runtime peaks",
         summary.runtimes.len(),
         summary.num_workers
     ));
@@ -654,14 +703,19 @@ fn build_runtime_observations(
             first.num_alive_tasks, last.num_alive_tasks
         ));
     }
+    let (queue, unit) = if rayon_id(first.runtime_id.as_deref()) {
+        ("external submission queue", "job(s)")
+    } else {
+        ("global queue", "task(s)")
+    };
     if last.global_queue_depth > 0 {
         observations.push(format!(
-            "global queue still held {} task(s) in the final snapshot",
+            "{queue} still held {} {unit} in the final snapshot",
             last.global_queue_depth
         ));
     } else if peak_global_queue_depth > 0 {
         observations.push(format!(
-            "global queue peaked at {peak_global_queue_depth} task(s)"
+            "{queue} peaked at {peak_global_queue_depth} {unit}"
         ));
     }
     if let (Some(busiest), Some(least)) = (
@@ -691,7 +745,7 @@ const fn delta_option(start: Option<u64>, end: Option<u64>) -> Option<u64> {
 }
 
 #[allow(clippy::cast_precision_loss)] // Utilization is a display ratio; the counters stay exact.
-fn ratio_percent(numerator: u64, denominator: u64) -> f64 {
+pub(super) fn ratio_percent(numerator: u64, denominator: u64) -> f64 {
     if denominator == 0 {
         return 0.0;
     }

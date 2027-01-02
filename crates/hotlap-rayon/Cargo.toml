@@ -1,0 +1,27 @@
+[package]
+name = "hotlap-rayon"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.91"
+license = "Apache-2.0 OR MIT"
+readme = "README.md"
+description = "Opt-in Rayon job intervals and thread pool metrics for Hot Lap."
+repository = "https://github.com/mjc/hotlap"
+documentation = "https://docs.rs/hotlap-rayon"
+keywords = ["profiling", "rayon", "parallel", "flamegraph", "tracing"]
+categories = ["development-tools::profiling", "concurrency"]
+
+[features]
+default = ["runtime-metrics"]
+runtime-metrics = ["hotlap-tokio/metrics-sampler"]
+tracing = ["hotlap-tokio/tracing"]
+
+[dependencies]
+hotlap-tokio = { version = "0.2.0", path = "../hotlap-tokio", default-features = false, features = ["rayon-jobs"] }
+rayon = "1.12"
+rayon-core = "1.13"
+serde_json = "1"
+rustix = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+tempfile = "3"

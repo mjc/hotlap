@@ -103,6 +103,9 @@ impl ArtifactLayout {
                         | STACKS_FOLDED
                         | "stacks.beam.samples.folded"
                         | "stacks.beam.reductions.folded"
+                        | crate::summary::rayon_views::STACKS_RAYON_WORKERS_FOLDED
+                        | crate::summary::rayon_views::STACKS_RAYON_QUEUE_FOLDED
+                        | crate::summary::rayon_views::STACKS_RAYON_CRITICAL_FOLDED
                         | STACKS_STITCHED_FOLDED
                         | STACKS_TASKS_BUSY_FOLDED
                         | STACKS_TASKS_SCHEDULED_FOLDED

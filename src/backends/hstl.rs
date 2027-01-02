@@ -1,4 +1,4 @@
-//! Native `hstl` async collector backed by the stable `hotlap-tokio` recorder.
+//! Native `hstl` async collector backed by the stable Tokio and Rayon recorders.
 //!
 //! This backend launches the workload with `HOTLAP_STITCH_LOG` and
 //! `HOTLAP_RUNTIME_METRICS_LOG` pointed at artifacts inside the run directory,
@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::rayon_events::{self, RayonSummary};
 use serde::Serialize;
 
 use crate::artifacts::ArtifactLayout;
@@ -41,7 +42,7 @@ const DUAL_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis
 
 const NO_DATA_WARNING: &str = "no HSTL poll intervals or runtime metrics were recorded; call flush() on shutdown and use hotlap_tokio::TaskStitchRecorder / RuntimeMetricsRecorder to write them";
 
-/// Native async collector for the stable `hotlap-tokio` HSTL recorder.
+/// Native async collector for the stable Tokio and Rayon HSTL recorders.
 #[derive(Debug, Default)]
 pub struct HstlBackend;
 
@@ -129,6 +130,11 @@ impl HstlBackend {
             .env(STITCH_LOG_ENV, stitch_path.display().to_string())
             .env(RUNTIME_METRICS_LOG_ENV, metrics_path.display().to_string())
             .capture_output();
+        let command = rayon_events::LOGS
+            .into_iter()
+            .fold(command, |cmd, (key, file)| {
+                cmd.env(key, layout.raw_profile(file).display().to_string())
+            });
         let output = runner.run(&command)?;
         crate::beam::detect::write_log(layout.stdout_log(), &output.stdout)?;
         crate::beam::detect::write_log(layout.stderr_log(), &output.stderr)?;
@@ -168,6 +174,10 @@ pub struct HstlSummary<'a> {
     pub stitch: Option<&'a StitchLogSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime_metrics: Option<&'a RuntimeMetricsSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rayon: Option<&'a RayonSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallelism: Option<super::rayon_parallelism::Parallelism>,
     pub warnings: &'a [String],
     pub diagnostics: &'a [String],
     pub workload_outcome: WorkloadOutcome,
@@ -217,34 +227,69 @@ pub fn finalize_hstl_artifacts_with_os_threads(
 ) -> BackendResult<ProfileResult> {
     let stitch = load_stitch_summary(stitch_path)?;
     let runtime_metrics = load_runtime_metrics(metrics_path)?;
-    let truncated_tail = stitch
-        .as_ref()
-        .is_some_and(|summary| summary.truncated_tail_dropped)
+    let rayon = rayon_events::load(&layout, has_os_threads)?;
+    let truncated_tail = rayon.as_ref().is_some_and(|r| r.truncated_tail)
+        || stitch
+            .as_ref()
+            .is_some_and(|summary| summary.truncated_tail_dropped)
         || runtime_metrics
             .as_ref()
             .is_some_and(|summary| summary.truncated_tail_dropped);
-    let has_poll_intervals = stitch
-        .as_ref()
-        .is_some_and(|summary| summary.overall.count > 0);
-    let instrumentation = AsyncInstrumentationInfo::for_hstl(HstlEvidence {
-        has_runtime_metrics: runtime_metrics.is_some(),
-        has_poll_intervals,
-        has_os_threads,
-        has_runtime_hooks: stitch
-            .as_ref()
-            .is_some_and(|summary| summary.has_runtime_hooks || summary.spawn_events > 0),
-        has_tracing_spans: stitch
-            .as_ref()
-            .is_some_and(|summary| summary.has_tracing_spans || stitch_has_tracing_spans(summary)),
-    });
+    let has_intervals = stitch.as_ref().is_some_and(|s| s.overall.count > 0);
+    let mut instrumentation =
+        hstl_instrumentation(stitch.as_ref(), runtime_metrics.as_ref(), has_os_threads);
+    if let Some(trace) = &rayon {
+        trace.write_views(&layout)?;
+        instrumentation.capabilities.scheduling_delay |= trace.has_delay();
+        if instrumentation.runtime == "tokio" {
+            instrumentation.include_rayon(false, has_intervals || runtime_metrics.is_some());
+        }
+        if !trace.scheduler_events.is_empty()
+            && trace.pools.is_empty()
+            && !has_intervals
+            && runtime_metrics.is_none()
+        {
+            instrumentation.instrumentation =
+                super::async_scope::AsyncInstrumentationKind::RayonScheduler;
+            instrumentation.coverage = super::async_scope::AsyncCoverageKind::SchedulerEvents;
+        } else if !has_intervals && runtime_metrics.is_none() {
+            instrumentation.instrumentation =
+                super::async_scope::AsyncInstrumentationKind::RayonJobs;
+        }
+    }
+    if instrumentation.runtime != "tokio"
+        && let Some(NativeMeasurement::AsyncRuntime {
+            runtime, method, ..
+        }) = &mut manifest.measurement
+    {
+        runtime.clone_from(&instrumentation.runtime);
+        match (runtime.as_str(), has_intervals) {
+            (_, false) if rayon.is_some() => "rayon_events",
+            (_, false) => "hstl_runtime_metrics",
+            ("mixed", true) => "hstl_mixed_intervals",
+            _ => "hstl_job_intervals",
+        }
+        .clone_into(method);
+    }
     let mut warnings = instrumentation.coverage_warnings(truncated_tail);
-    if !has_poll_intervals && runtime_metrics.is_none() {
+    if !has_intervals && runtime_metrics.is_none() && rayon.is_none() {
         warnings.push(NO_DATA_WARNING.to_owned());
     }
     manifest.diagnostics.extend(warnings.iter().cloned());
     manifest.ended_at_unix_ms = Some(unix_ms_now());
     {
         let summary = HstlSummary {
+            rayon: rayon.as_ref(),
+            parallelism: if instrumentation.runtime == "tokio" {
+                None
+            } else {
+                super::rayon_parallelism::analyze(
+                    stitch.as_ref(),
+                    runtime_metrics.as_ref(),
+                    rayon.as_ref(),
+                    stitch_path,
+                )
+            },
             instrumentation: &instrumentation,
             stitch: stitch.as_ref(),
             runtime_metrics: runtime_metrics.as_ref(),
@@ -260,12 +305,40 @@ pub fn finalize_hstl_artifacts_with_os_threads(
             runtime_metrics.as_ref(),
         )?;
     }
+    register_artifacts(&layout, &mut manifest, stitch_path, metrics_path);
+    let capture = CaptureRecord::from_legacy_manifest(&manifest);
+    capture.publish_manifest_and_capture(&layout, &mut manifest)?;
+    Ok(ProfileResult {
+        layout,
+        manifest,
+        completion,
+    })
+}
+
+fn register_artifacts(
+    layout: &ArtifactLayout,
+    manifest: &mut RunManifest,
+    stitch_path: &Path,
+    metrics_path: &Path,
+) {
     for path in [
         layout.run_json(),
         layout.summary_json(),
         layout.summary_txt(),
+        layout
+            .root()
+            .join(crate::summary::rayon_views::STACKS_RAYON_QUEUE_FOLDED),
+        layout
+            .root()
+            .join(crate::summary::rayon_views::STACKS_RAYON_CRITICAL_FOLDED),
     ] {
-        if !manifest.artifacts.contains(&path) {
+        if (path == layout.run_json() || path.is_file()) && !manifest.artifacts.contains(&path) {
+            manifest.artifacts.push(path);
+        }
+    }
+    for (_, file) in rayon_events::LOGS {
+        let path = layout.raw_profile(file);
+        if is_non_empty_file(&path) {
             manifest.artifacts.push(path);
         }
     }
@@ -274,13 +347,34 @@ pub fn finalize_hstl_artifacts_with_os_threads(
             manifest.artifacts.push(path.to_path_buf());
         }
     }
-    let capture = CaptureRecord::from_legacy_manifest(&manifest);
-    capture.publish_manifest_and_capture(&layout, &mut manifest)?;
-    Ok(ProfileResult {
-        layout,
-        manifest,
-        completion,
-    })
+}
+
+fn hstl_instrumentation(
+    stitch: Option<&StitchLogSummary>,
+    metrics: Option<&RuntimeMetricsSummary>,
+    has_os_threads: bool,
+) -> AsyncInstrumentationInfo {
+    let intervals = stitch.is_some_and(|s| s.overall.count > 0);
+    let jobs = stitch.is_some_and(|s| s.has_rayon_jobs);
+    let tokio = stitch.is_some_and(|s| s.has_instrumented_futures || s.has_runtime_hooks);
+    let mut info = AsyncInstrumentationInfo::for_hstl(HstlEvidence {
+        has_runtime_metrics: metrics.is_some(),
+        has_poll_intervals: intervals && (!jobs || tokio),
+        has_os_threads,
+        has_runtime_hooks: stitch.is_some_and(|s| s.has_runtime_hooks),
+        has_tracing_spans: stitch
+            .is_some_and(|s| s.has_tracing_spans || stitch_has_tracing_spans(s)),
+    });
+    let runtimes = metrics.map_or(&[][..], |m| m.runtimes.as_slice());
+    if jobs
+        || runtimes
+            .iter()
+            .any(super::runtime_metrics::PerRuntimeMetricsSummary::is_rayon)
+    {
+        let mixed = tokio || runtimes.iter().any(|r| !r.is_rayon());
+        info.include_rayon(jobs && intervals, mixed);
+    }
+    info
 }
 
 fn load_stitch_summary(path: &Path) -> BackendResult<Option<StitchLogSummary>> {
@@ -318,7 +412,14 @@ fn write_hstl_summary(
     std::fs::write(layout.summary_json(), format!("{json}\n"))?;
     std::fs::write(
         layout.summary_txt(),
-        render_hstl_text(instrumentation, stitch, runtime_metrics, summary.warnings),
+        render_hstl_text(
+            instrumentation,
+            stitch,
+            runtime_metrics,
+            summary.rayon,
+            summary.parallelism.as_ref(),
+            summary.warnings,
+        ),
     )?;
     Ok(())
 }
@@ -327,18 +428,29 @@ fn render_hstl_text(
     instrumentation: &AsyncInstrumentationInfo,
     stitch: Option<&StitchLogSummary>,
     runtime_metrics: Option<&RuntimeMetricsSummary>,
+    rayon: Option<&RayonSummary>,
+    parallelism: Option<&super::rayon_parallelism::Parallelism>,
     warnings: &[String],
 ) -> String {
     let mut out = instrumentation.render_text();
     out.push_str("\nTask stitch\n");
     match stitch {
         Some(summary) => out.push_str(&summary.text()),
+        None if instrumentation.runtime == "rayon" => {
+            out.push_str("(no HSTL job intervals recorded)\n");
+        }
         None => out.push_str("(no HSTL poll intervals recorded)\n"),
     }
     out.push_str("\nRuntime metrics\n");
     match runtime_metrics {
         Some(summary) => out.push_str(&render_runtime_metrics_text(summary)),
         None => out.push_str("(no runtime metrics recorded)\n"),
+    }
+    if let Some(trace) = rayon {
+        out.push_str(&trace.text());
+    }
+    if let Some(report) = parallelism {
+        out.push_str(&report.text());
     }
     if !warnings.is_empty() {
         out.push_str("\nWarnings\n");
@@ -677,6 +789,27 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("tracing spans may include"))
         );
+    }
+
+    #[test]
+    fn mixed_capture_distinguishes_interval_sources_from_pool_metrics() {
+        let mut stitch = StitchLogSummary {
+            has_rayon_jobs: true,
+            ..StitchLogSummary::default()
+        };
+        stitch.overall.count = 2;
+        let jobs = hstl_instrumentation(Some(&stitch), None, true);
+        assert_eq!(jobs.runtime, "rayon");
+        assert!(jobs.capabilities.job_intervals);
+        assert!(!jobs.capabilities.poll_intervals);
+        assert!(jobs.capabilities.os_thread_attribution);
+
+        stitch.has_instrumented_futures = true;
+        let mixed = hstl_instrumentation(Some(&stitch), None, false);
+        assert_eq!(mixed.runtime, "mixed");
+        assert!(mixed.capabilities.job_intervals);
+        assert!(mixed.capabilities.poll_intervals);
+        assert!(!mixed.capabilities.runtime_wide_task_observation);
     }
 
     #[test]

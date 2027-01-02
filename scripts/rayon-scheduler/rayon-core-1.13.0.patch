@@ -1,0 +1,1990 @@
+--- a/src/hotlap_sink.rs
++++ b/src/hotlap_sink.rs
+@@ -0,0 +1,697 @@
++//! Opt-in bounded, buffered JSONL writer sink for `HOTLAP_RAYON_SCHEDULER_LOG`.
++//!
++//! Kept separate from `crate::observer` so the core observer API stays free of
++//! environment variables, file I/O, and Hot Lap-specific serialization.
++//!
++//! Transport design:
++//! - Each thread buffers events in its own fixed-capacity `Vec<Event>` slot.
++//! - Full batches move into a bounded `VecDeque` drained by a dedicated writer
++//!   thread; workers never format JSON or perform file I/O on hot paths or on
++//!   `park`.
++//! - When the queue is full (or the writer failed to open/exited), excess
++//!   batches are dropped into an atomic `dropped` counter and reported in a
++//!   `loss` record on the next successful write.
++//! - Lock order is strictly acyclic:
++//!   1. `slots` (standalone: clone live `Arc<ThreadSlot>`s, then drop)
++//!   2. `slot.buf` -> `queue` (O(1) queue push only; never I/O or condvar wait)
++//!   3. `flush_cv.wait` on `queue` (only after `slots` and `slot.buf` are dropped)
++//!   The writer thread never touches `slots`, `slot.buf`, or `observer` hooks.
++
++use crate::observer::{self, Event, EventKind, SchedulerObserver};
++use std::cell::RefCell;
++use std::collections::VecDeque;
++use std::fmt;
++use std::fs::{File, OpenOptions};
++use std::io::{BufWriter, Write};
++use std::path::Path;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Condvar, Mutex, Once, OnceLock, Weak};
++use std::thread::{self, ThreadId};
++
++const WORKER_BUF_CAP: usize = 512;
++const EXTERNAL_BUF_CAP: usize = 128;
++const MAX_QUEUED_BATCHES: usize = 128;
++const MAX_FREE_BUFS: usize = 32;
++const FILE_BUF_CAP: usize = 256 * 1024;
++
++static INIT: Once = Once::new();
++static SINK: OnceLock<&'static HotlapSink> = OnceLock::new();
++
++thread_local! {
++    static THREAD_SLOT: RefCell<Option<SlotHandle>> = const { RefCell::new(None) };
++}
++
++/// Install the environment-configured JSONL sink once per process if no
++/// observer has already been registered.
++pub(crate) fn maybe_install() {
++    INIT.call_once(|| {
++        if observer::is_enabled() {
++            return;
++        }
++        let Some(path) = std::env::var_os("HOTLAP_RAYON_SCHEDULER_LOG") else {
++            return;
++        };
++        if path.is_empty() {
++            return;
++        }
++        let sink: &'static HotlapSink = Box::leak(Box::new(HotlapSink::open(
++            Path::new(&path),
++            WORKER_BUF_CAP,
++            EXTERNAL_BUF_CAP,
++            MAX_QUEUED_BATCHES,
++        )));
++        sink.start_writer();
++        let _ = SINK.set(sink);
++        let _ = observer::set_observer(sink);
++    });
++}
++
++struct ThreadSlot {
++    buf: Mutex<Vec<Event>>,
++}
++
++struct SlotHandle {
++    sink: &'static HotlapSink,
++    slot: Arc<ThreadSlot>,
++}
++
++impl Drop for SlotHandle {
++    fn drop(&mut self) {
++        // Non-blocking drain only: never wait on a condvar during TLS teardown.
++        let _ = self.sink.drain_slot(&self.slot);
++    }
++}
++
++struct QueueState {
++    batches: VecDeque<(u64, Vec<Event>)>,
++    free_bufs: Vec<Vec<Event>>,
++    submitted_seq: u64,
++    flushed_seq: u64,
++    flush_requested: bool,
++    closed: bool,
++    writer_tid: Option<ThreadId>,
++}
++
++struct WriterCore {
++    queue: Mutex<QueueState>,
++    wake_cv: Condvar,
++    flush_cv: Condvar,
++    pending_file: Mutex<Option<BufWriter<File>>>,
++    dropped: AtomicU64,
++    io_errors: AtomicU64,
++    max_queued_batches: usize,
++    worker_cap: usize,
++}
++
++impl fmt::Debug for WriterCore {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("WriterCore")
++            .field("max_queued_batches", &self.max_queued_batches)
++            .field("worker_cap", &self.worker_cap)
++            .field("dropped", &self.dropped.load(Ordering::Relaxed))
++            .field("io_errors", &self.io_errors.load(Ordering::Relaxed))
++            .finish()
++    }
++}
++
++struct WriterExitGuard(Arc<WriterCore>);
++
++impl Drop for WriterExitGuard {
++    fn drop(&mut self) {
++        if let Ok(mut state) = self.0.queue.lock() {
++            state.closed = true;
++            self.0.flush_cv.notify_all();
++        }
++    }
++}
++
++impl WriterCore {
++    fn enqueue_batch(&self, batch: Vec<Event>, reuse_cap: usize) -> Vec<Event> {
++        if batch.is_empty() {
++            return batch;
++        }
++        let mut state = match self.queue.lock() {
++            Ok(state) => state,
++            Err(_) => {
++                self.dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
++                let mut reused = batch;
++                reused.clear();
++                return reused;
++            }
++        };
++        if state.closed || state.batches.len() >= self.max_queued_batches {
++            self.dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
++            let mut reused = batch;
++            reused.clear();
++            return reused;
++        }
++        state.submitted_seq = state.submitted_seq.saturating_add(1);
++        let seq = state.submitted_seq;
++        let was_empty = state.batches.is_empty();
++        state.batches.push_back((seq, batch));
++        if was_empty || state.flush_requested {
++            self.wake_cv.notify_one();
++        }
++        state
++            .free_bufs
++            .pop()
++            .unwrap_or_else(|| Vec::with_capacity(reuse_cap))
++    }
++
++    fn flush_sync(&self) {
++        let target = {
++            let Ok(mut state) = self.queue.lock() else {
++                return;
++            };
++            if state.closed || state.writer_tid == Some(thread::current().id()) {
++                return;
++            }
++            if state.flushed_seq >= state.submitted_seq && state.batches.is_empty() {
++                if self.dropped.load(Ordering::Relaxed) == 0
++                    && self.io_errors.load(Ordering::Relaxed) == 0
++                {
++                    return;
++                }
++            }
++            state.flush_requested = true;
++            let target = state.submitted_seq;
++            self.wake_cv.notify_one();
++            target
++        };
++
++        let Ok(mut state) = self.queue.lock() else {
++            return;
++        };
++        while !state.closed && state.flushed_seq < target {
++            state = match self.flush_cv.wait(state) {
++                Ok(s) => s,
++                Err(_) => return,
++            };
++        }
++    }
++
++    fn run_writer(self: Arc<Self>) {
++        let _exit_guard = WriterExitGuard(Arc::clone(&self));
++        let Some(mut file) = self.pending_file.lock().ok().and_then(|mut f| f.take()) else {
++            return;
++        };
++        {
++            let Ok(mut state) = self.queue.lock() else {
++                return;
++            };
++            state.writer_tid = Some(thread::current().id());
++        }
++
++        let mut local_batches: VecDeque<(u64, Vec<Event>)> = VecDeque::new();
++        let mut scratch = Vec::with_capacity(self.worker_cap.saturating_mul(160));
++        let mut last_written_seq: u64 = 0;
++        let mut last_flushed_seq: u64 = 0;
++
++        loop {
++            let (want_flush, is_closed) = {
++                let Ok(mut state) = self.queue.lock() else {
++                    break;
++                };
++                while state.batches.is_empty() && !state.flush_requested && !state.closed {
++                    state = match self.wake_cv.wait(state) {
++                        Ok(s) => s,
++                        Err(_) => return,
++                    };
++                }
++                std::mem::swap(&mut local_batches, &mut state.batches);
++                let want_flush = state.flush_requested;
++                state.flush_requested = false;
++                let is_closed = state.closed;
++                (want_flush, is_closed)
++            };
++
++            let mut batch_events: u64 = 0;
++            let mut batch_max_seq = last_written_seq;
++            scratch.clear();
++            while let Some((seq, mut batch)) = local_batches.pop_front() {
++                batch_events = batch_events.saturating_add(batch.len() as u64);
++                batch_max_seq = batch_max_seq.max(seq);
++                for event in &batch {
++                    format_event(&mut scratch, event);
++                }
++                batch.clear();
++                if let Ok(mut state) = self.queue.lock() {
++                    if state.free_bufs.len() < MAX_FREE_BUFS {
++                        state.free_bufs.push(batch);
++                    }
++                }
++            }
++
++            let dropped = self.dropped.swap(0, Ordering::Relaxed);
++            let io_errors = self.io_errors.swap(0, Ordering::Relaxed);
++            if dropped > 0 || io_errors > 0 {
++                format_event(&mut scratch, &Event::loss(None, None, dropped, io_errors));
++            }
++
++            if !scratch.is_empty() {
++                if file.write_all(&scratch).is_err() {
++                    self.dropped
++                        .fetch_add(dropped.saturating_add(batch_events), Ordering::Relaxed);
++                    self.io_errors
++                        .fetch_add(io_errors.saturating_add(1), Ordering::Relaxed);
++                } else {
++                    last_written_seq = last_written_seq.max(batch_max_seq);
++                }
++            }
++
++            let should_flush = want_flush
++                || is_closed
++                || (last_written_seq > last_flushed_seq
++                    && self
++                        .queue
++                        .lock()
++                        .map(|s| s.batches.is_empty())
++                        .unwrap_or(true));
++
++            if should_flush {
++                if file.flush().is_err() {
++                    self.io_errors.fetch_add(1, Ordering::Relaxed);
++                }
++                last_flushed_seq = last_written_seq;
++                if let Ok(mut state) = self.queue.lock() {
++                    state.flushed_seq = state.flushed_seq.max(last_flushed_seq);
++                    self.flush_cv.notify_all();
++                }
++            }
++
++            if is_closed {
++                break;
++            }
++        }
++    }
++}
++
++pub(crate) struct HotlapSink {
++    core: Arc<WriterCore>,
++    slots: Mutex<Vec<Weak<ThreadSlot>>>,
++    external_cap: usize,
++}
++
++impl fmt::Debug for HotlapSink {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("HotlapSink")
++            .field("core", &self.core)
++            .field("external_cap", &self.external_cap)
++            .finish()
++    }
++}
++
++impl HotlapSink {
++    pub(crate) fn open(
++        path: &Path,
++        worker_cap: usize,
++        external_cap: usize,
++        max_queued_batches: usize,
++    ) -> Self {
++        let io_errors = AtomicU64::new(0);
++        let file = match OpenOptions::new().create(true).append(true).open(path) {
++            Ok(file) => Some(BufWriter::with_capacity(FILE_BUF_CAP, file)),
++            Err(_) => {
++                io_errors.fetch_add(1, Ordering::Relaxed);
++                None
++            }
++        };
++        let closed = file.is_none();
++        Self {
++            core: Arc::new(WriterCore {
++                queue: Mutex::new(QueueState {
++                    batches: VecDeque::with_capacity(max_queued_batches.max(1)),
++                    free_bufs: Vec::new(),
++                    submitted_seq: 0,
++                    flushed_seq: 0,
++                    flush_requested: false,
++                    closed,
++                    writer_tid: None,
++                }),
++                wake_cv: Condvar::new(),
++                flush_cv: Condvar::new(),
++                pending_file: Mutex::new(file),
++                dropped: AtomicU64::new(0),
++                io_errors,
++                max_queued_batches: max_queued_batches.max(1),
++                worker_cap: worker_cap.max(1),
++            }),
++            slots: Mutex::new(Vec::new()),
++            external_cap: external_cap.max(1),
++        }
++    }
++
++    fn start_writer(&self) {
++        let closed = self.core.queue.lock().map(|s| s.closed).unwrap_or(true);
++        if closed {
++            return;
++        }
++        let core = Arc::clone(&self.core);
++        let spawned = thread::Builder::new()
++            .name("hotlap-rayon-writer".into())
++            .spawn(move || core.run_writer());
++        if spawned.is_err() {
++            self.core.io_errors.fetch_add(1, Ordering::Relaxed);
++            if let Ok(mut state) = self.core.queue.lock() {
++                state.closed = true;
++                self.core.flush_cv.notify_all();
++            }
++        }
++    }
++
++    fn slot_for_current(&'static self, cap: usize) -> Option<Arc<ThreadSlot>> {
++        THREAD_SLOT
++            .try_with(|cell| {
++                let mut slot = cell.borrow_mut();
++                if let Some(handle) = slot.as_ref() {
++                    return Arc::clone(&handle.slot);
++                }
++                let created = Arc::new(ThreadSlot {
++                    buf: Mutex::new(Vec::with_capacity(cap)),
++                });
++                if let Ok(mut slots) = self.slots.lock() {
++                    slots.retain(|weak| weak.strong_count() > 0);
++                    slots.push(Arc::downgrade(&created));
++                }
++                *slot = Some(SlotHandle {
++                    sink: self,
++                    slot: Arc::clone(&created),
++                });
++                created
++            })
++            .ok()
++    }
++
++    fn record(&self, slot: &ThreadSlot, event: Event, cap: usize) {
++        let Ok(mut buf) = slot.buf.lock() else {
++            self.core.dropped.fetch_add(1, Ordering::Relaxed);
++            return;
++        };
++        if buf.len() < cap {
++            buf.push(event);
++            return;
++        }
++        let full = std::mem::take(&mut *buf);
++        let mut reused = self.core.enqueue_batch(full, cap);
++        reused.push(event);
++        *buf = reused;
++    }
++
++    fn drain_slot(&self, slot: &ThreadSlot) -> bool {
++        let Ok(mut buf) = slot.buf.lock() else {
++            return false;
++        };
++        if buf.is_empty() {
++            return false;
++        }
++        let cap = buf.capacity().max(self.external_cap);
++        let batch = std::mem::take(&mut *buf);
++        *buf = self.core.enqueue_batch(batch, cap);
++        true
++    }
++
++    fn flush_all(&self) {
++        let live: Vec<Arc<ThreadSlot>> = {
++            let Ok(mut slots) = self.slots.lock() else {
++                return;
++            };
++            let mut live = Vec::with_capacity(slots.len());
++            slots.retain(|weak| match weak.upgrade() {
++                Some(arc) => {
++                    live.push(arc);
++                    true
++                }
++                None => false,
++            });
++            live
++        };
++        for slot in live {
++            let _ = self.drain_slot(&slot);
++        }
++        self.core.flush_sync();
++    }
++
++    #[cfg(test)]
++    fn stats(&self) -> (u64, u64) {
++        (
++            self.core.dropped.load(Ordering::Relaxed),
++            self.core.io_errors.load(Ordering::Relaxed),
++        )
++    }
++}
++
++impl SchedulerObserver for HotlapSink {
++    fn on_event(&self, event: Event) {
++        let cap = if event.worker.is_some() {
++            self.core.worker_cap
++        } else {
++            self.external_cap
++        };
++        if let Some(sink) = SINK.get().copied() {
++            if std::ptr::eq(sink, self) {
++                if let Some(slot) = sink.slot_for_current(cap) {
++                    sink.record(&slot, event, cap);
++                    return;
++                }
++            }
++        }
++        // Fallback during TLS teardown or direct unit tests.
++        let _ = self.core.enqueue_batch(vec![event], 1);
++    }
++
++    fn flush_thread(&self) {
++        if let Ok(slot) = THREAD_SLOT.try_with(|cell| {
++            cell.borrow().as_ref().map(|handle| Arc::clone(&handle.slot))
++        }) {
++            if let Some(slot) = slot {
++                let _ = self.drain_slot(&slot);
++            }
++        }
++    }
++
++    fn flush_external(&self) {
++        self.flush_thread();
++        self.core.flush_sync();
++    }
++
++    fn flush_pool(&self, _pool_id: Option<u64>) {
++        self.flush_all();
++    }
++}
++
++#[inline]
++fn push_u64(out: &mut Vec<u8>, mut n: u64) {
++    let mut buf = [0u8; 20];
++    let mut i = buf.len();
++    loop {
++        i -= 1;
++        buf[i] = b'0' + (n % 10) as u8;
++        n /= 10;
++        if n == 0 {
++            break;
++        }
++    }
++    out.extend_from_slice(&buf[i..]);
++}
++
++#[inline]
++fn push_opt_u64(out: &mut Vec<u8>, key: &[u8], val: Option<u64>) {
++    if let Some(v) = val {
++        out.extend_from_slice(key);
++        push_u64(out, v);
++    }
++}
++
++fn format_event(out: &mut Vec<u8>, event: &Event) {
++    out.extend_from_slice(b"{\"kind\":\"");
++    out.extend_from_slice(event.kind.as_str().as_bytes());
++    out.extend_from_slice(b"\",\"worker\":");
++    match event.worker {
++        Some(worker) => push_u64(out, worker as u64),
++        None => out.extend_from_slice(b"null"),
++    }
++    push_opt_u64(out, b",\"pool_id\":", event.pool_id);
++    push_opt_u64(out, b",\"tid\":", event.tid);
++    push_opt_u64(out, b",\"job_id\":", event.job_id);
++    push_opt_u64(out, b",\"parent_id\":", event.parent_id);
++    push_opt_u64(out, b",\"child_id\":", event.child_id);
++    push_opt_u64(out, b",\"child_pool_id\":", event.child_pool_id);
++    push_opt_u64(out, b",\"scope_id\":", event.scope_id);
++    if let Some(status) = event.status {
++        out.extend_from_slice(b",\"status\":\"");
++        out.extend_from_slice(status.as_bytes());
++        out.extend_from_slice(b"\"");
++    }
++    if event.kind == EventKind::Loss {
++        out.extend_from_slice(b",\"dropped\":");
++        push_u64(out, event.dropped);
++        out.extend_from_slice(b",\"io_errors\":");
++        push_u64(out, event.io_errors);
++    }
++    out.extend_from_slice(b",\"pid\":");
++    push_u64(out, event.pid as u64);
++    out.extend_from_slice(b",\"mono_ns\":");
++    push_u64(out, event.mono_ns);
++    out.extend_from_slice(b",\"unix_ns\":");
++    push_u64(out, event.unix_ns);
++    out.extend_from_slice(b"}\n");
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs;
++    use std::time::{SystemTime, UNIX_EPOCH};
++
++    fn unique_path(name: &str) -> std::path::PathBuf {
++        let nanos = SystemTime::now()
++            .duration_since(UNIX_EPOCH)
++            .unwrap()
++            .as_nanos();
++        std::env::temp_dir().join(format!(
++            "hotlap-rayon-sink-{name}-{}-{nanos}.jsonl",
++            std::process::id()
++        ))
++    }
++
++    #[test]
++    fn queue_saturation_drops_and_emits_loss_record() {
++        let path = unique_path("loss");
++        // Bounded queue holds at most 2 batches of 4 events = 8 queued events.
++        let sink = HotlapSink::open(&path, 4, 4, 2);
++        let slot = Arc::new(ThreadSlot {
++            buf: Mutex::new(Vec::with_capacity(4)),
++        });
++
++        // Writer thread is not started yet, so enqueueing > 2 batches saturates the queue.
++        for i in 1..=17 {
++            sink.record(
++                &slot,
++                Event::new(EventKind::Enqueue, Some(1), Some(0), Some(i), None, None),
++                4,
++            );
++        }
++        // Events 1..=4 -> batch 1, 5..=8 -> batch 2, 9..=12 -> dropped (4), 13..=16 -> dropped (4),
++        // event 17 remains in slot buffer.
++        assert_eq!(sink.stats(), (8, 0));
++
++        // Drain before starting writer so event 17 also hits the full queue deterministically.
++        sink.drain_slot(&slot);
++        assert_eq!(sink.stats(), (9, 0));
++
++        // Start writer and flush queued batches + loss record.
++        sink.start_writer();
++        sink.core.flush_sync();
++
++        let text = fs::read_to_string(&path).unwrap();
++        let _ = fs::remove_file(&path);
++        let lines: Vec<&str> = text.lines().collect();
++        // 2 queued batches (8 events) + 1 loss record = 9 lines.
++        assert_eq!(lines.len(), 9, "{text}");
++        let loss_line = lines.iter().find(|l| l.contains("\"kind\":\"loss\"")).unwrap();
++        assert!(loss_line.contains("\"dropped\":9"), "{loss_line}");
++        assert!(loss_line.contains("\"io_errors\":0"), "{loss_line}");
++        assert!(loss_line.contains("\"mono_ns\":"), "{loss_line}");
++        assert!(loss_line.contains("\"pid\":"), "{loss_line}");
++    }
++
++    #[test]
++    fn unwritable_path_records_io_error_and_flush_never_hangs() {
++        let path = Path::new("/nonexistent/hotlap-rayon-sink-test/trace.jsonl");
++        let sink = HotlapSink::open(path, 4, 4, 2);
++        sink.start_writer();
++        let slot = Arc::new(ThreadSlot {
++            buf: Mutex::new(Vec::with_capacity(4)),
++        });
++        for i in 1..=5 {
++            sink.record(
++                &slot,
++                Event::new(EventKind::Start, Some(1), Some(0), Some(i), None, None),
++                4,
++            );
++        }
++        sink.drain_slot(&slot);
++        sink.core.flush_sync();
++        assert_eq!(sink.stats(), (5, 1));
++    }
++
++    #[test]
++    fn join_wait_and_resume_format_includes_child_id() {
++        let mut out = Vec::new();
++        format_event(
++            &mut out,
++            &Event::new(EventKind::JoinWait, Some(7), Some(0), Some(10), None, Some(11)),
++        );
++        format_event(
++            &mut out,
++            &Event::new(EventKind::JoinResume, Some(7), Some(0), Some(10), None, Some(11)),
++        );
++        let text = String::from_utf8(out).unwrap();
++        let lines: Vec<&str> = text.lines().collect();
++        assert!(lines[0].contains("\"kind\":\"join_wait\""), "{}", lines[0]);
++        assert!(lines[0].contains("\"pool_id\":7"), "{}", lines[0]);
++        assert!(lines[0].contains("\"job_id\":10"), "{}", lines[0]);
++        assert!(lines[0].contains("\"child_id\":11"), "{}", lines[0]);
++        assert!(lines[1].contains("\"kind\":\"join_resume\""), "{}", lines[1]);
++        assert!(lines[1].contains("\"job_id\":10"), "{}", lines[1]);
++        assert!(lines[1].contains("\"child_id\":11"), "{}", lines[1]);
++    }
++
++    #[test]
++    fn cross_pool_scope_and_status_format_fields() {
++        let mut out = Vec::new();
++        format_event(
++            &mut out,
++            &Event::new(EventKind::JoinWait, Some(1), Some(0), Some(10), None, Some(20))
++                .with_child_pool_id(Some(2)),
++        );
++        format_event(
++            &mut out,
++            &Event::new(EventKind::ScopeSpawn, Some(2), Some(1), Some(20), None, Some(21))
++                .with_child_pool_id(Some(2))
++                .with_scope_id(Some(9)),
++        );
++        format_event(
++            &mut out,
++            &Event::new(EventKind::ScopeResume, Some(1), Some(0), Some(10), None, None)
++                .with_child_pool_id(Some(2))
++                .with_scope_id(Some(9))
++                .with_status(Some("panicked")),
++        );
++        let text = String::from_utf8(out).unwrap();
++        let lines: Vec<&str> = text.lines().collect();
++        assert!(lines[0].contains("\"child_pool_id\":2"), "{}", lines[0]);
++        assert!(!lines[0].contains("\"status\""), "{}", lines[0]);
++        assert!(lines[1].contains("\"kind\":\"scope_spawn\""), "{}", lines[1]);
++        assert!(lines[1].contains("\"scope_id\":9"), "{}", lines[1]);
++        assert!(lines[1].contains("\"child_id\":21"), "{}", lines[1]);
++        assert!(lines[2].contains("\"kind\":\"scope_resume\""), "{}", lines[2]);
++        assert!(lines[2].contains("\"child_pool_id\":2"), "{}", lines[2]);
++        assert!(lines[2].contains("\"scope_id\":9"), "{}", lines[2]);
++        assert!(lines[2].contains("\"status\":\"panicked\""), "{}", lines[2]);
++    }
++
++    #[test]
++    fn observer_catches_panics_and_blocks_reentrancy() {
++        use std::sync::atomic::AtomicUsize;
++
++        struct PanicOnceObserver(AtomicUsize);
++        impl SchedulerObserver for PanicOnceObserver {
++            fn on_event(&self, _event: Event) {
++                let n = self.0.fetch_add(1, Ordering::Relaxed);
++                if n == 0 {
++                    panic!("boom");
++                }
++                // Re-entrant emit and flush must be suppressed without deadlocking.
++                observer::enqueue(1, 999, None);
++                observer::flush();
++            }
++        }
++
++        let obs = Box::leak(Box::new(PanicOnceObserver(AtomicUsize::new(0))));
++        let _ = observer::set_observer(obs);
++        observer::enqueue(1, 1, None);
++        observer::enqueue(1, 2, None);
++        assert_eq!(obs.0.load(Ordering::Relaxed), 2);
++    }
++}
+--- a/src/job.rs
++++ b/src/job.rs
+@@ -33,6 +33,8 @@
+ pub(super) struct JobRef {
+     pointer: *const (),
+     execute_fn: unsafe fn(*const ()),
++    job_id: u64,
++    parent_id: Option<u64>,
+ }
+
+ unsafe impl Send for JobRef {}
+@@ -45,10 +47,13 @@
+     where
+         T: Job,
+     {
++        let (job_id, parent_id) = crate::observer::new_job();
+         // erase types:
+         JobRef {
+             pointer: data as *const (),
+             execute_fn: <T as Job>::execute,
++            job_id,
++            parent_id,
+         }
+     }
+
+@@ -61,7 +66,14 @@
+
+     #[inline]
+     pub(super) unsafe fn execute(self) {
+-        (self.execute_fn)(self.pointer)
++        let guard = crate::observer::JobGuard::start(self.job_id, self.parent_id);
++        (self.execute_fn)(self.pointer);
++        drop(guard);
++    }
++
++    #[inline]
++    pub(super) fn trace_ids(&self) -> (u64, Option<u64>) {
++        (self.job_id, self.parent_id)
+     }
+ }
+
+@@ -105,6 +117,11 @@
+     pub(super) unsafe fn into_result(self) -> R {
+         self.result.into_inner().into_return_value()
+     }
++
++    #[inline]
++    pub(super) unsafe fn is_panicked(&self) -> bool {
++        matches!(*self.result.get(), JobResult::Panic(_))
++    }
+ }
+
+ impl<L, F, R> Job for StackJob<L, F, R>
+@@ -217,7 +234,10 @@
+     fn call(func: impl FnOnce(bool) -> T) -> Self {
+         match unwind::halt_unwinding(|| func(true)) {
+             Ok(x) => JobResult::Ok(x),
+-            Err(x) => JobResult::Panic(x),
++            Err(x) => {
++                crate::observer::mark_current_job_panicked();
++                JobResult::Panic(x)
++            }
+         }
+     }
+
+--- a/src/join/mod.rs
++++ b/src/join/mod.rs
+@@ -136,13 +136,14 @@
+         let job_b = StackJob::new(call_b(oper_b), SpinLatch::new(worker_thread));
+         let job_b_ref = job_b.as_job_ref();
+         let job_b_id = job_b_ref.id();
++        let (child_id, child_parent) = job_b_ref.trace_ids();
+         worker_thread.push(job_b_ref);
+
+         // Execute task a; hopefully b gets stolen in the meantime.
+         let status_a = unwind::halt_unwinding(call_a(oper_a, injected));
+         let result_a = match status_a {
+             Ok(v) => v,
+-            Err(err) => join_recover_from_panic(worker_thread, &job_b.latch, err),
++            Err(err) => join_recover_from_panic(worker_thread, &job_b.latch, child_id, err),
+         };
+
+         // Now that task A has finished, try to pop job B from the
+@@ -154,14 +155,18 @@
+             let Some(job) = worker_thread.take_local_job() else {
+                 // Local deque is empty. Time to steal from other
+                 // threads.
++                let wait =
++                    crate::observer::JoinWaitGuard::start(worker_thread.pool_id(), child_id);
+                 worker_thread.wait_until(&job_b.latch);
+                 debug_assert!(job_b.latch.probe());
++                wait.finish(job_b.is_panicked());
+                 break;
+             };
+             if job_b_id == job.id() {
+                 // Found it! Let's run it.
+                 //
+                 // Note that this could panic, but it's ok if we unwind here.
++                let _guard = crate::observer::JobGuard::start(child_id, child_parent);
+                 let result_b = job_b.run_inline(injected);
+                 return (result_a, result_b);
+             }
+@@ -179,8 +184,11 @@
+ unsafe fn join_recover_from_panic(
+     worker_thread: &WorkerThread,
+     job_b_latch: &SpinLatch<'_>,
++    child_id: u64,
+     err: Box<dyn Any + Send>,
+ ) -> ! {
++    let wait = crate::observer::JoinWaitGuard::start(worker_thread.pool_id(), child_id);
+     worker_thread.wait_until(job_b_latch);
++    wait.finish(true);
+     unwind::resume_unwinding(err)
+ }
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -72,7 +72,9 @@
+ mod private;
+
+ mod broadcast;
++mod hotlap_sink;
+ mod job;
++pub mod observer;
+ mod join;
+ mod latch;
+ mod registry;
+--- a/src/observer.rs
++++ b/src/observer.rs
+@@ -0,0 +1,751 @@
++//! Optional, sink-agnostic scheduler observation hooks.
++//!
++//! This module contains no sink, environment variable, or I/O dependencies.
++//! When no [`SchedulerObserver`] is registered, each hook returns after a
++//! single relaxed/acquire `OnceLock` check.
++
++use std::cell::Cell;
++use std::panic::{catch_unwind, AssertUnwindSafe};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::OnceLock;
++use std::time::{Instant, SystemTime, UNIX_EPOCH};
++
++static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
++static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
++static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
++static MONO_ORIGIN: OnceLock<Instant> = OnceLock::new();
++static PID: OnceLock<u32> = OnceLock::new();
++static OBSERVER: OnceLock<&'static dyn SchedulerObserver> = OnceLock::new();
++
++thread_local! {
++    static WORKER: Cell<Option<(u64, usize)>> = const { Cell::new(None) };
++    static CURRENT_JOB: Cell<Option<u64>> = const { Cell::new(None) };
++    static CURRENT_JOB_PANICKED: Cell<bool> = const { Cell::new(false) };
++    static IN_OBSERVER: Cell<bool> = const { Cell::new(false) };
++    static OS_TID: Option<u64> = fetch_os_tid();
++}
++
++/// Scheduler lifecycle event kinds emitted to a [`SchedulerObserver`].
++#[non_exhaustive]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum EventKind {
++    /// A job reference was pushed to a local deque, broadcast queue, or injector.
++    Enqueue,
++    /// A job reference was popped locally or taken from an injector/broadcast queue.
++    Dequeue,
++    /// A job reference was stolen from another worker's deque.
++    Steal,
++    /// Execution of a job started (either stolen/injected or run inline).
++    Start,
++    /// Execution of a job ended, including via unwinding.
++    End,
++    /// A worker thread decided to block in the sleep loop.
++    Park,
++    /// A sleeping worker thread was notified to wake up.
++    Wake,
++    /// The waiting job began waiting on a child job's latch inside `join` or cross-pool `install`.
++    JoinWait,
++    /// The waiting job resumed after waiting on a child job's latch inside `join` or cross-pool `install`.
++    JoinResume,
++    /// A job was registered into a `scope` or `scope_fifo`.
++    ScopeSpawn,
++    /// The waiting job began waiting on a scope's completion latch.
++    ScopeWait,
++    /// The waiting job resumed after waiting on a scope's completion latch.
++    ScopeResume,
++    /// One or more events were dropped or failed to write in the observer sink.
++    Loss,
++}
++
++impl EventKind {
++    /// Stable lowercase string representation of this event kind.
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Self::Enqueue => "enqueue",
++            Self::Dequeue => "dequeue",
++            Self::Steal => "steal",
++            Self::Start => "start",
++            Self::End => "end",
++            Self::Park => "park",
++            Self::Wake => "wake",
++            Self::JoinWait => "join_wait",
++            Self::JoinResume => "join_resume",
++            Self::ScopeSpawn => "scope_spawn",
++            Self::ScopeWait => "scope_wait",
++            Self::ScopeResume => "scope_resume",
++            Self::Loss => "loss",
++        }
++    }
++}
++
++/// A single scheduler observation record.
++#[non_exhaustive]
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Event {
++    /// Event classification.
++    pub kind: EventKind,
++    /// Monotonic process-local pool identifier, when associated with a pool.
++    pub pool_id: Option<u64>,
++    /// Zero-based worker index in `pool_id`, or `None` for non-worker or cross-pool threads.
++    pub worker: Option<usize>,
++    /// OS thread identifier when available on the current platform.
++    pub tid: Option<u64>,
++    /// Positive process-local job identifier, when applicable.
++    ///
++    /// For `JoinWait` and `JoinResume`, this identifies the waiting job.
++    pub job_id: Option<u64>,
++    /// Positive process-local parent job identifier (creation edge), when present.
++    pub parent_id: Option<u64>,
++    /// Positive process-local child job identifier for `JoinWait`, `JoinResume`, and `ScopeSpawn`.
++    pub child_id: Option<u64>,
++    /// Target pool identifier when a wait or scope spawn references a pool different from `pool_id`.
++    pub child_pool_id: Option<u64>,
++    /// Positive process-local scope identifier for `ScopeSpawn`, `ScopeWait`, and `ScopeResume`.
++    pub scope_id: Option<u64>,
++    /// Optional completion/unwind status (for example `"panicked"`). `None` indicates normal completion.
++    pub status: Option<&'static str>,
++    /// Number of dropped events reported by a `Loss` record.
++    pub dropped: u64,
++    /// Number of I/O errors reported by a `Loss` record.
++    pub io_errors: u64,
++    /// Operating system process ID.
++    pub pid: u32,
++    /// Monotonic nanoseconds since the first observation timestamp in this process.
++    pub mono_ns: u64,
++    /// Wall-clock nanoseconds since the Unix epoch.
++    pub unix_ns: u64,
++}
++
++impl Event {
++    /// Construct a new event stamped with process, thread, and clock fields.
++    pub fn new(
++        kind: EventKind,
++        pool_id: Option<u64>,
++        worker: Option<usize>,
++        job_id: Option<u64>,
++        parent_id: Option<u64>,
++        child_id: Option<u64>,
++    ) -> Self {
++        Self {
++            kind,
++            pool_id,
++            worker,
++            tid: current_tid(),
++            job_id: job_id.filter(|&id| id > 0),
++            parent_id: parent_id.filter(|&id| id > 0),
++            child_id: child_id.filter(|&id| id > 0),
++            child_pool_id: None,
++            scope_id: None,
++            status: None,
++            dropped: 0,
++            io_errors: 0,
++            pid: pid(),
++            mono_ns: mono_ns(),
++            unix_ns: unix_ns(),
++        }
++    }
++
++    /// Attach an optional target pool identifier for cross-pool waits or scope edges.
++    pub fn with_child_pool_id(mut self, child_pool_id: Option<u64>) -> Self {
++        self.child_pool_id = child_pool_id.filter(|&id| id > 0);
++        self
++    }
++
++    /// Attach an optional scope identifier for scope events.
++    pub fn with_scope_id(mut self, scope_id: Option<u64>) -> Self {
++        self.scope_id = scope_id.filter(|&id| id > 0);
++        self
++    }
++
++    /// Attach an optional completion/unwind status string.
++    pub fn with_status(mut self, status: Option<&'static str>) -> Self {
++        self.status = status;
++        self
++    }
++
++    /// Construct a `Loss` event reporting dropped events and/or I/O errors.
++    pub fn loss(pool_id: Option<u64>, worker: Option<usize>, dropped: u64, io_errors: u64) -> Self {
++        let mut event = Self::new(EventKind::Loss, pool_id, worker, None, None, None);
++        if pool_id.is_none() && worker.is_none() {
++            event.tid = None;
++        }
++        event.dropped = dropped;
++        event.io_errors = io_errors;
++        event
++    }
++}
++
++/// Sink interface for receiving scheduler lifecycle events from `rayon-core`.
++///
++/// Implementations must be thread-safe and should avoid blocking on hot paths.
++/// Panics thrown by observer methods are caught and suppressed so scheduler
++/// invariants remain intact. Re-entrant calls on the same thread are ignored.
++pub trait SchedulerObserver: Send + Sync {
++    /// Record one scheduler event.
++    fn on_event(&self, event: Event);
++
++    /// Flush any events buffered by the calling thread.
++    ///
++    /// Called at worker sleep and exit boundaries. Implementations should keep
++    /// this cheap and non-blocking when possible.
++    fn flush_thread(&self) {}
++
++    /// Flush buffered events at an external blocking-call boundary.
++    ///
++    /// Called before `in_worker_cold` returns to a non-worker caller.
++    /// Defaults to [`Self::flush_thread`].
++    fn flush_external(&self) {
++        self.flush_thread();
++    }
++
++    /// Flush any events buffered for the given pool (or all pools when `None`).
++    ///
++    /// Called when a pool begins terminating or via [`flush`].
++    fn flush_pool(&self, _pool_id: Option<u64>) {}
++}
++
++/// Install a process-wide [`SchedulerObserver`].
++///
++/// Returns `Err(observer)` if an observer has already been installed.
++pub fn set_observer(
++    observer: &'static dyn SchedulerObserver,
++) -> Result<(), &'static dyn SchedulerObserver> {
++    OBSERVER.set(observer)
++}
++
++/// Returns `true` if a [`SchedulerObserver`] is currently installed.
++#[inline]
++pub fn is_enabled() -> bool {
++    OBSERVER.get().is_some()
++}
++
++/// Request that the installed observer flush any buffered events.
++pub fn flush() {
++    with_observer(|obs| obs.flush_pool(None));
++}
++
++#[inline]
++fn active() -> Option<&'static dyn SchedulerObserver> {
++    OBSERVER.get().copied()
++}
++
++struct ReentryGuard;
++
++impl Drop for ReentryGuard {
++    fn drop(&mut self) {
++        IN_OBSERVER.with(|flag| flag.set(false));
++    }
++}
++
++#[inline]
++fn with_observer(f: impl FnOnce(&'static dyn SchedulerObserver)) {
++    let Some(obs) = active() else { return };
++    let entered = IN_OBSERVER.with(|flag| {
++        if flag.get() {
++            false
++        } else {
++            flag.set(true);
++            true
++        }
++    });
++    if !entered {
++        return;
++    }
++    let _guard = ReentryGuard;
++    let _ = catch_unwind(AssertUnwindSafe(|| f(obs)));
++}
++
++#[inline]
++fn pid() -> u32 {
++    *PID.get_or_init(std::process::id)
++}
++
++#[inline]
++fn mono_ns() -> u64 {
++    let origin = *MONO_ORIGIN.get_or_init(Instant::now);
++    Instant::now()
++        .saturating_duration_since(origin)
++        .as_nanos()
++        .min(u64::MAX as u128) as u64
++}
++
++#[inline]
++fn unix_ns() -> u64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .unwrap_or_default()
++        .as_nanos()
++        .min(u64::MAX as u128) as u64
++}
++
++#[inline]
++fn current_tid() -> Option<u64> {
++    OS_TID.with(|tid| *tid)
++}
++
++#[cfg(target_os = "macos")]
++fn fetch_os_tid() -> Option<u64> {
++    extern "C" {
++        fn pthread_threadid_np(thread: *const std::ffi::c_void, thread_id: *mut u64) -> i32;
++    }
++    let mut tid = 0u64;
++    // SAFETY: Passing a null pthread_t queries the calling thread's ID into valid stack storage.
++    let rc = unsafe { pthread_threadid_np(std::ptr::null(), &mut tid) };
++    (rc == 0 && tid != 0).then_some(tid)
++}
++
++#[cfg(target_os = "linux")]
++fn fetch_os_tid() -> Option<u64> {
++    extern "C" {
++        fn gettid() -> i32;
++    }
++    // SAFETY: `gettid` takes no arguments and returns the calling thread's kernel TID.
++    let tid = unsafe { gettid() };
++    (tid > 0).then_some(tid as u64)
++}
++
++#[cfg(not(any(target_os = "macos", target_os = "linux")))]
++fn fetch_os_tid() -> Option<u64> {
++    None
++}
++
++#[inline]
++pub(crate) fn next_pool_id() -> u64 {
++    NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed)
++}
++
++#[inline]
++pub(crate) fn new_job() -> (u64, Option<u64>) {
++    if active().is_none() {
++        return (0, None);
++    }
++    let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
++    let parent = CURRENT_JOB.with(Cell::get);
++    (id, parent)
++}
++
++#[inline]
++pub(crate) fn new_scope_id_if_in_job() -> u64 {
++    if active().is_none() {
++        return 0;
++    }
++    if CURRENT_JOB.with(Cell::get).is_none() {
++        return 0;
++    }
++    NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed)
++}
++
++#[inline]
++pub(crate) fn mark_current_job_panicked() {
++    if active().is_none() {
++        return;
++    }
++    CURRENT_JOB_PANICKED.with(|flag| flag.set(true));
++}
++
++#[inline]
++pub(crate) fn set_worker(pool_id: u64, index: usize) {
++    WORKER.with(|worker| worker.set(Some((pool_id, index))));
++}
++
++#[inline]
++pub(crate) fn clear_worker() {
++    WORKER.with(|worker| worker.set(None));
++}
++
++#[inline]
++fn current_worker() -> Option<(u64, usize)> {
++    WORKER.with(Cell::get)
++}
++
++#[inline]
++fn worker_for_pool(pool_id: u64) -> Option<usize> {
++    current_worker().and_then(|(p, idx)| (p == pool_id).then_some(idx))
++}
++
++#[inline]
++fn emit(
++    kind: EventKind,
++    pool_id: Option<u64>,
++    worker: Option<usize>,
++    job_id: Option<u64>,
++    parent_id: Option<u64>,
++    child_id: Option<u64>,
++) {
++    emit_full(
++        kind, pool_id, worker, job_id, parent_id, child_id, None, None, None,
++    );
++}
++
++#[inline]
++#[allow(clippy::too_many_arguments)]
++fn emit_full(
++    kind: EventKind,
++    pool_id: Option<u64>,
++    worker: Option<usize>,
++    job_id: Option<u64>,
++    parent_id: Option<u64>,
++    child_id: Option<u64>,
++    child_pool_id: Option<u64>,
++    scope_id: Option<u64>,
++    status: Option<&'static str>,
++) {
++    if active().is_none() {
++        return;
++    }
++    with_observer(|obs| {
++        obs.on_event(
++            Event::new(kind, pool_id, worker, job_id, parent_id, child_id)
++                .with_child_pool_id(child_pool_id)
++                .with_scope_id(scope_id)
++                .with_status(status),
++        );
++    });
++}
++
++#[inline]
++pub(crate) fn scope_spawn(scope_pool_id: u64, scope_id: u64, child_id: u64) {
++    if active().is_none() || scope_id == 0 || child_id == 0 {
++        return;
++    }
++    let spawner_job_id = CURRENT_JOB.with(Cell::get);
++    emit_full(
++        EventKind::ScopeSpawn,
++        Some(scope_pool_id),
++        worker_for_pool(scope_pool_id),
++        spawner_job_id,
++        None,
++        Some(child_id),
++        Some(scope_pool_id),
++        Some(scope_id),
++        None,
++    );
++}
++
++#[inline]
++pub(crate) fn enqueue(pool_id: u64, job_id: u64, parent_id: Option<u64>) {
++    if active().is_none() {
++        return;
++    }
++    emit(
++        EventKind::Enqueue,
++        Some(pool_id),
++        worker_for_pool(pool_id),
++        Some(job_id),
++        parent_id,
++        None,
++    );
++}
++
++#[inline]
++pub(crate) fn dequeue(pool_id: u64, job_id: u64) {
++    if active().is_none() {
++        return;
++    }
++    emit(
++        EventKind::Dequeue,
++        Some(pool_id),
++        worker_for_pool(pool_id),
++        Some(job_id),
++        None,
++        None,
++    );
++}
++
++#[inline]
++pub(crate) fn steal(pool_id: u64, job_id: u64) {
++    if active().is_none() {
++        return;
++    }
++    emit(
++        EventKind::Steal,
++        Some(pool_id),
++        worker_for_pool(pool_id),
++        Some(job_id),
++        None,
++        None,
++    );
++}
++
++#[inline]
++pub(crate) fn park(pool_id: u64, worker: usize) {
++    if active().is_none() {
++        return;
++    }
++    emit(EventKind::Park, Some(pool_id), Some(worker), None, None, None);
++}
++
++#[inline]
++pub(crate) fn wake(pool_id: u64, worker: usize) {
++    if active().is_none() {
++        return;
++    }
++    emit(EventKind::Wake, Some(pool_id), Some(worker), None, None, None);
++}
++
++#[inline]
++pub(crate) fn flush_worker(_pool_id: u64, _worker: usize) {
++    if active().is_none() {
++        return;
++    }
++    with_observer(|obs| obs.flush_thread());
++}
++
++#[inline]
++pub(crate) fn flush_external() {
++    if active().is_none() {
++        return;
++    }
++    with_observer(|obs| obs.flush_external());
++}
++
++#[inline]
++pub(crate) fn flush_pool(pool_id: u64) {
++    if active().is_none() {
++        return;
++    }
++    with_observer(|obs| obs.flush_pool(Some(pool_id)));
++}
++
++pub(crate) struct JobGuard {
++    previous: Option<u64>,
++    previous_panicked: bool,
++    pool_id: Option<u64>,
++    worker: Option<usize>,
++    job_id: u64,
++    active: bool,
++}
++
++impl JobGuard {
++    #[inline]
++    pub(crate) fn start(job_id: u64, parent_id: Option<u64>) -> Self {
++        if active().is_none() {
++            return Self {
++                previous: None,
++                previous_panicked: false,
++                pool_id: None,
++                worker: None,
++                job_id,
++                active: false,
++            };
++        }
++        let current = current_worker();
++        let pool_id = current.map(|(p, _)| p);
++        let worker = current.map(|(_, w)| w);
++        let previous = CURRENT_JOB.with(|slot| slot.replace((job_id > 0).then_some(job_id)));
++        let previous_panicked = CURRENT_JOB_PANICKED.with(|flag| flag.replace(false));
++        emit(
++            EventKind::Start,
++            pool_id,
++            worker,
++            (job_id > 0).then_some(job_id),
++            parent_id,
++            None,
++        );
++        Self {
++            previous,
++            previous_panicked,
++            pool_id,
++            worker,
++            job_id,
++            active: true,
++        }
++    }
++}
++
++impl Drop for JobGuard {
++    #[inline]
++    fn drop(&mut self) {
++        if !self.active {
++            return;
++        }
++        let panicked =
++            CURRENT_JOB_PANICKED.with(|flag| flag.replace(self.previous_panicked))
++                || std::thread::panicking();
++        emit_full(
++            EventKind::End,
++            self.pool_id,
++            self.worker,
++            (self.job_id > 0).then_some(self.job_id),
++            None,
++            None,
++            None,
++            None,
++            panicked.then_some("panicked"),
++        );
++        CURRENT_JOB.with(|slot| slot.set(self.previous));
++    }
++}
++
++pub(crate) struct JoinWaitGuard {
++    pool_id: u64,
++    worker: Option<usize>,
++    waiting_job_id: Option<u64>,
++    child_id: u64,
++    child_pool_id: Option<u64>,
++    panicked: bool,
++    active: bool,
++}
++
++impl JoinWaitGuard {
++    #[inline]
++    pub(crate) fn start(pool_id: u64, child_id: u64) -> Self {
++        Self::start_inner(pool_id, None, child_id)
++    }
++
++    #[inline]
++    pub(crate) fn start_cross(pool_id: u64, child_pool_id: u64, child_id: u64) -> Self {
++        let cross = (child_pool_id != pool_id).then_some(child_pool_id);
++        Self::start_inner(pool_id, cross, child_id)
++    }
++
++    #[inline]
++    fn start_inner(pool_id: u64, child_pool_id: Option<u64>, child_id: u64) -> Self {
++        if active().is_none() {
++            return Self {
++                pool_id,
++                worker: None,
++                waiting_job_id: None,
++                child_id,
++                child_pool_id,
++                panicked: false,
++                active: false,
++            };
++        }
++        let worker = worker_for_pool(pool_id);
++        let waiting_job_id = CURRENT_JOB.with(Cell::get);
++        emit_full(
++            EventKind::JoinWait,
++            Some(pool_id),
++            worker,
++            waiting_job_id,
++            None,
++            (child_id > 0).then_some(child_id),
++            child_pool_id,
++            None,
++            None,
++        );
++        Self {
++            pool_id,
++            worker,
++            waiting_job_id,
++            child_id,
++            child_pool_id,
++            panicked: false,
++            active: true,
++        }
++    }
++
++    #[inline]
++    pub(crate) fn finish(mut self, panicked: bool) {
++        self.panicked = panicked;
++    }
++}
++
++impl Drop for JoinWaitGuard {
++    #[inline]
++    fn drop(&mut self) {
++        if !self.active {
++            return;
++        }
++        let panicked = self.panicked || std::thread::panicking();
++        emit_full(
++            EventKind::JoinResume,
++            Some(self.pool_id),
++            self.worker,
++            self.waiting_job_id,
++            None,
++            (self.child_id > 0).then_some(self.child_id),
++            self.child_pool_id,
++            None,
++            panicked.then_some("panicked"),
++        );
++    }
++}
++
++pub(crate) struct ScopeWaitGuard {
++    pool_id: u64,
++    worker: Option<usize>,
++    waiting_job_id: Option<u64>,
++    scope_id: u64,
++    child_pool_id: Option<u64>,
++    panicked: bool,
++    active: bool,
++}
++
++impl ScopeWaitGuard {
++    #[inline]
++    pub(crate) fn start(owner_pool_id: u64, scope_pool_id: u64, scope_id: u64) -> Self {
++        if active().is_none() || scope_id == 0 {
++            return Self {
++                pool_id: owner_pool_id,
++                worker: None,
++                waiting_job_id: None,
++                scope_id,
++                child_pool_id: None,
++                panicked: false,
++                active: false,
++            };
++        }
++        let waiting_job_id = CURRENT_JOB.with(Cell::get);
++        if waiting_job_id.is_none() {
++            return Self {
++                pool_id: owner_pool_id,
++                worker: None,
++                waiting_job_id: None,
++                scope_id,
++                child_pool_id: None,
++                panicked: false,
++                active: false,
++            };
++        }
++        let worker = worker_for_pool(owner_pool_id);
++        let child_pool_id = (scope_pool_id != owner_pool_id).then_some(scope_pool_id);
++        emit_full(
++            EventKind::ScopeWait,
++            Some(owner_pool_id),
++            worker,
++            waiting_job_id,
++            None,
++            None,
++            child_pool_id,
++            Some(scope_id),
++            None,
++        );
++        Self {
++            pool_id: owner_pool_id,
++            worker,
++            waiting_job_id,
++            scope_id,
++            child_pool_id,
++            panicked: false,
++            active: true,
++        }
++    }
++
++    #[inline]
++    pub(crate) fn finish(mut self, panicked: bool) {
++        self.panicked = panicked;
++    }
++}
++
++impl Drop for ScopeWaitGuard {
++    #[inline]
++    fn drop(&mut self) {
++        if !self.active {
++            return;
++        }
++        let panicked = self.panicked || std::thread::panicking();
++        emit_full(
++            EventKind::ScopeResume,
++            Some(self.pool_id),
++            self.worker,
++            self.waiting_job_id,
++            None,
++            None,
++            self.child_pool_id,
++            Some(self.scope_id),
++            panicked.then_some("panicked"),
++        );
++    }
++}
+--- a/src/registry.rs
++++ b/src/registry.rs
+@@ -126,6 +126,7 @@
+ }
+
+ pub(super) struct Registry {
++    pool_id: u64,
+     thread_infos: Vec<ThreadInfo>,
+     sleep: Sleep,
+     injected_jobs: Injector<JobRef>,
+@@ -268,9 +269,13 @@
+             })
+             .unzip();
+
++        let pool_id = crate::observer::next_pool_id();
++        crate::hotlap_sink::maybe_install();
++
+         let registry = Arc::new(Registry {
++            pool_id,
+             thread_infos: stealers.into_iter().map(ThreadInfo::new).collect(),
+-            sleep: Sleep::new(n_threads),
++            sleep: Sleep::new(n_threads, pool_id),
+             injected_jobs: Injector::new(),
+             broadcasts: Mutex::new(broadcasts),
+             terminate_count: AtomicUsize::new(1),
+@@ -305,6 +310,7 @@
+
+                 unsafe {
+                     WorkerThread::set_current(worker_thread);
++                    crate::observer::set_worker(registry.pool_id, index);
+                     Latch::set(&registry.thread_infos[index].primed);
+                 }
+                 continue;
+@@ -408,6 +414,12 @@
+     // So long as all of the worker threads are hanging out in their
+     // top-level loop, there is no work to be done.
+
++    /// Returns the monotonic process-local pool ID of this registry.
++    #[inline]
++    pub(super) fn pool_id(&self) -> u64 {
++        self.pool_id
++    }
++
+     /// Push a job into the given `registry`. If we are running on a
+     /// worker thread for the registry, this will push onto the
+     /// deque. Else, it will inject from the outside (which is slower).
+@@ -439,6 +451,8 @@
+
+         let queue_was_empty = self.injected_jobs.is_empty();
+
++        let (job_id, parent_id) = injected_job.trace_ids();
++        crate::observer::enqueue(self.pool_id, job_id, parent_id);
+         self.injected_jobs.push(injected_job);
+         self.sleep.new_injected_jobs(1, queue_was_empty);
+     }
+@@ -450,7 +464,10 @@
+     fn pop_injected_job(&self) -> Option<JobRef> {
+         loop {
+             match self.injected_jobs.steal() {
+-                Steal::Success(job) => return Some(job),
++                Steal::Success(job) => {
++                    crate::observer::dequeue(self.pool_id, job.trace_ids().0);
++                    return Some(job);
++                }
+                 Steal::Empty => return None,
+                 Steal::Retry => {}
+             }
+@@ -480,6 +497,8 @@
+
+             assert_eq!(broadcasts.len(), injected_jobs.len());
+             for (worker, job_ref) in broadcasts.iter().zip(injected_jobs) {
++                let (job_id, parent_id) = job_ref.trace_ids();
++                crate::observer::enqueue(self.pool_id, job_id, parent_id);
+                 worker.push(job_ref);
+             }
+         }
+@@ -534,6 +553,7 @@
+             );
+             self.inject(job.as_job_ref());
+             job.latch.wait_and_reset(); // Make sure we can use the same latch again next time.
++            crate::observer::flush_external();
+
+             job.into_result()
+         })
+@@ -557,8 +577,16 @@
+             },
+             latch,
+         );
+-        self.inject(job.as_job_ref());
++        let job_ref = job.as_job_ref();
++        let child_id = job_ref.trace_ids().0;
++        let wait = crate::observer::JoinWaitGuard::start_cross(
++            current_thread.pool_id(),
++            self.pool_id,
++            child_id,
++        );
++        self.inject(job_ref);
+         current_thread.wait_until(&job.latch);
++        wait.finish(job.is_panicked());
+         job.into_result()
+     }
+
+@@ -596,6 +624,7 @@
+             for (i, thread_info) in self.thread_infos.iter().enumerate() {
+                 unsafe { OnceLatch::set_and_tickle_one(&thread_info.terminate, self, i) };
+             }
++            crate::observer::flush_pool(self.pool_id);
+         }
+     }
+
+@@ -686,6 +715,8 @@
+
+ impl Drop for WorkerThread {
+     fn drop(&mut self) {
++        crate::observer::flush_worker(self.registry.pool_id, self.index);
++        crate::observer::clear_worker();
+         // Undo `set_current`
+         WORKER_THREAD_STATE.with(|t| {
+             assert!(t.get().eq(&(self as *const _)));
+@@ -718,6 +749,12 @@
+         &self.registry
+     }
+
++    /// Returns the monotonic pool ID of the registry that owns this worker thread.
++    #[inline]
++    pub(super) fn pool_id(&self) -> u64 {
++        self.registry.pool_id
++    }
++
+     /// Our index amongst the worker threads (ranges from `0..self.num_threads()`).
+     #[inline]
+     pub(super) fn index(&self) -> usize {
+@@ -727,12 +764,16 @@
+     #[inline]
+     pub(super) unsafe fn push(&self, job: JobRef) {
+         let queue_was_empty = self.worker.is_empty();
++        let (job_id, parent_id) = job.trace_ids();
++        crate::observer::enqueue(self.pool_id(), job_id, parent_id);
+         self.worker.push(job);
+         self.registry.sleep.new_internal_jobs(1, queue_was_empty);
+     }
+
+     #[inline]
+     pub(super) unsafe fn push_fifo(&self, job: JobRef) {
++        let (job_id, parent_id) = job.trace_ids();
++        crate::observer::enqueue(self.pool_id(), job_id, parent_id);
+         self.push(self.fifo.push(job));
+     }
+
+@@ -747,15 +788,17 @@
+     /// bottom.
+     #[inline]
+     pub(super) fn take_local_job(&self) -> Option<JobRef> {
+-        let popped_job = self.worker.pop();
+-
+-        if popped_job.is_some() {
+-            return popped_job;
++        if let Some(job) = self.worker.pop() {
++            crate::observer::dequeue(self.pool_id(), job.trace_ids().0);
++            return Some(job);
+         }
+
+         loop {
+             match self.stealer.steal() {
+-                Steal::Success(job) => return Some(job),
++                Steal::Success(job) => {
++                    crate::observer::dequeue(self.pool_id(), job.trace_ids().0);
++                    return Some(job);
++                }
+                 Steal::Empty => return None,
+                 Steal::Retry => {}
+             }
+@@ -826,6 +869,8 @@
+         // Should not be any work left in our queue.
+         debug_assert!(self.take_local_job().is_none());
+
++        crate::observer::flush_worker(registry.pool_id, index);
++
+         // Let registry know we are done
+         Latch::set(&registry.thread_infos[index].stopped);
+     }
+@@ -890,7 +935,10 @@
+                 .find_map(|victim_index| {
+                     let victim = &thread_infos[victim_index];
+                     match victim.stealer.steal() {
+-                        Steal::Success(job) => Some(job),
++                        Steal::Success(job) => {
++                            crate::observer::steal(self.pool_id(), job.trace_ids().0);
++                            Some(job)
++                        }
+                         Steal::Empty => None,
+                         Steal::Retry => {
+                             retry = true;
+@@ -912,6 +960,7 @@
+     WorkerThread::set_current(worker_thread);
+     let registry = &*worker_thread.registry;
+     let index = worker_thread.index;
++    crate::observer::set_worker(registry.pool_id, index);
+
+     // let registry know we are ready to do work
+     Latch::set(&registry.thread_infos[index].primed);
+--- a/src/scope/mod.rs
++++ b/src/scope/mod.rs
+@@ -38,6 +38,9 @@
+     /// should spawn jobs.
+     registry: Arc<Registry>,
+
++    /// Process-local observer scope ID (0 when disabled or outside a Rayon job).
++    scope_id: u64,
++
+     /// if some job panicked, the error is stored here; it will be
+     /// propagated to the one who created the scope
+     panic: AtomicPtr<Box<dyn Any + Send + 'static>>,
+@@ -596,6 +599,8 @@
+         match self.base.registry.current_thread() {
+             Some(worker) => {
+                 let fifo = &self.fifos[worker.index()];
++                let (child_id, child_parent) = job_ref.trace_ids();
++                crate::observer::enqueue(worker.pool_id(), child_id, child_parent);
+                 // SAFETY: this job will execute before the scope ends.
+                 unsafe { worker.push(fifo.push(job_ref)) };
+             }
+@@ -633,6 +638,7 @@
+
+         ScopeBase {
+             registry: Arc::clone(registry),
++            scope_id: crate::observer::new_scope_id_if_in_job(),
+             panic: AtomicPtr::new(ptr::null_mut()),
+             job_completed_latch: CountLatch::new(owner),
+             marker: PhantomData,
+@@ -645,7 +651,15 @@
+     {
+         unsafe {
+             self.job_completed_latch.increment();
+-            job.into_job_ref()
++            let job_ref = job.into_job_ref();
++            if self.scope_id > 0 {
++                crate::observer::scope_spawn(
++                    self.registry.pool_id(),
++                    self.scope_id,
++                    job_ref.trace_ids().0,
++                );
++            }
++            job_ref
+         }
+     }
+
+@@ -656,7 +670,15 @@
+         let n_threads = self.registry.num_threads();
+         let job_refs = (0..n_threads).map(|_| unsafe {
+             self.job_completed_latch.increment();
+-            ArcJob::as_job_ref(&job)
++            let job_ref = ArcJob::as_job_ref(&job);
++            if self.scope_id > 0 {
++                crate::observer::scope_spawn(
++                    self.registry.pool_id(),
++                    self.scope_id,
++                    job_ref.trace_ids().0,
++                );
++            }
++            job_ref
+         });
+
+         self.registry.inject_broadcast(job_refs);
+@@ -668,8 +690,21 @@
+     where
+         FUNC: FnOnce() -> R,
+     {
+-        let result = unsafe { Self::execute_job_closure(self, func) };
++        let result = unsafe { Self::execute_job_closure(self, func, false) };
++        let wait_guard = owner.and_then(|worker| {
++            (self.scope_id > 0).then(|| {
++                crate::observer::ScopeWaitGuard::start(
++                    worker.pool_id(),
++                    self.registry.pool_id(),
++                    self.scope_id,
++                )
++            })
++        });
+         self.job_completed_latch.wait(owner);
++        let panicked = !self.panic.load(Ordering::Acquire).is_null();
++        if let Some(wait_guard) = wait_guard {
++            wait_guard.finish(panicked);
++        }
+         self.maybe_propagate_panic();
+         result.unwrap() // only None if `op` panicked, and that would have been propagated
+     }
+@@ -680,19 +715,26 @@
+     where
+         FUNC: FnOnce(),
+     {
+-        let _: Option<()> = Self::execute_job_closure(this, func);
++        let _: Option<()> = Self::execute_job_closure(this, func, true);
+     }
+
+     /// Executes `func` as a job in scope. Adjusts the "job completed"
+     /// counters and also catches any panic and stores it into
+     /// `scope`.
+-    unsafe fn execute_job_closure<FUNC, R>(this: *const Self, func: FUNC) -> Option<R>
++    unsafe fn execute_job_closure<FUNC, R>(
++        this: *const Self,
++        func: FUNC,
++        mark_panicked: bool,
++    ) -> Option<R>
+     where
+         FUNC: FnOnce() -> R,
+     {
+         let result = match unwind::halt_unwinding(func) {
+             Ok(r) => Some(r),
+             Err(err) => {
++                if mark_panicked {
++                    crate::observer::mark_current_job_panicked();
++                }
+                 (*this).job_panicked(err);
+                 None
+             }
+--- a/src/sleep/mod.rs
++++ b/src/sleep/mod.rs
+@@ -24,6 +24,8 @@
+     worker_sleep_states: Vec<CachePadded<WorkerSleepState>>,
+
+     counters: AtomicCounters,
++
++    pool_id: u64,
+ }
+
+ /// An instance of this struct is created when a thread becomes idle.
+@@ -57,11 +59,12 @@
+ const ROUNDS_UNTIL_SLEEPING: u32 = ROUNDS_UNTIL_SLEEPY + 1;
+
+ impl Sleep {
+-    pub(super) fn new(n_threads: usize) -> Sleep {
++    pub(super) fn new(n_threads: usize, pool_id: u64) -> Sleep {
+         assert!(n_threads <= THREADS_MAX);
+         Sleep {
+             worker_sleep_states: (0..n_threads).map(|_| Default::default()).collect(),
+             counters: AtomicCounters::new(),
++            pool_id,
+         }
+     }
+
+@@ -127,6 +130,9 @@
+             return;
+         }
+
++        // Drain buffered observer events before blocking on the sleep mutex.
++        crate::observer::flush_worker(self.pool_id, worker_index);
++
+         let sleep_state = &self.worker_sleep_states[worker_index];
+         let mut is_blocked = sleep_state.is_blocked.lock().unwrap();
+         debug_assert!(!*is_blocked);
+@@ -182,6 +188,7 @@
+             // that whomever is coming to wake us will have to wait until we
+             // release the mutex in the call to `wait`, so they will see this
+             // boolean as true.)
++            crate::observer::park(self.pool_id, worker_index);
+             *is_blocked = true;
+             while *is_blocked {
+                 is_blocked = sleep_state.condvar.wait(is_blocked).unwrap();
+@@ -288,26 +295,32 @@
+     fn wake_specific_thread(&self, index: usize) -> bool {
+         let sleep_state = &self.worker_sleep_states[index];
+
+-        let mut is_blocked = sleep_state.is_blocked.lock().unwrap();
+-        if *is_blocked {
+-            *is_blocked = false;
+-            sleep_state.condvar.notify_one();
+-
+-            // When the thread went to sleep, it will have incremented
+-            // this value. When we wake it, its our job to decrement
+-            // it. We could have the thread do it, but that would
+-            // introduce a delay between when the thread was
+-            // *notified* and when this counter was decremented. That
+-            // might mislead people with new work into thinking that
+-            // there are sleeping threads that they should try to
+-            // wake, when in fact there is nothing left for them to
+-            // do.
+-            self.counters.sub_sleeping_thread();
+-
+-            true
+-        } else {
+-            false
++        let woke = {
++            let mut is_blocked = sleep_state.is_blocked.lock().unwrap();
++            if *is_blocked {
++                *is_blocked = false;
++                sleep_state.condvar.notify_one();
++
++                // When the thread went to sleep, it will have incremented
++                // this value. When we wake it, its our job to decrement
++                // it. We could have the thread do it, but that would
++                // introduce a delay between when the thread was
++                // *notified* and when this counter was decremented. That
++                // might mislead people with new work into thinking that
++                // there are sleeping threads that they should try to
++                // wake, when in fact there is nothing left for them to
++                // do.
++                self.counters.sub_sleeping_thread();
++
++                true
++            } else {
++                false
++            }
++        };
++        if woke {
++            crate::observer::wake(self.pool_id, index);
+         }
++        woke
+     }
+ }

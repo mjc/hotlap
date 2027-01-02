@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum AsyncInstrumentationKind {
     InstrumentedFutures,
+    RayonJobs,
+    RayonScheduler,
     TracingSpans,
     RuntimeMetrics,
     RuntimeHooks,
@@ -27,6 +29,8 @@ impl AsyncInstrumentationKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::RayonScheduler => "rayon_scheduler",
+            Self::RayonJobs => "rayon_jobs",
             Self::InstrumentedFutures => "instrumented_futures",
             Self::TracingSpans => "tracing_spans",
             Self::RuntimeMetrics => "runtime_metrics",
@@ -43,6 +47,8 @@ impl AsyncInstrumentationKind {
 #[serde(rename_all = "snake_case")]
 pub enum AsyncCoverageKind {
     SelectedFutures,
+    SelectedJobs,
+    SchedulerEvents,
     EnabledSpans,
     RuntimeWide,
     OsThreadsOnly,
@@ -53,6 +59,8 @@ impl AsyncCoverageKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::SchedulerEvents => "scheduler_events",
+            Self::SelectedJobs => "selected_jobs",
             Self::SelectedFutures => "selected_futures",
             Self::EnabledSpans => "enabled_spans",
             Self::RuntimeWide => "runtime_wide",
@@ -69,6 +77,8 @@ impl AsyncCoverageKind {
 pub struct AsyncCapabilityFlags {
     pub runtime_metrics: bool,
     pub poll_intervals: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub job_intervals: bool,
     pub os_thread_attribution: bool,
     pub runtime_wide_task_observation: bool,
     pub scheduling_delay: bool,
@@ -156,6 +166,7 @@ impl AsyncInstrumentationInfo {
             coverage,
             tokio_unstable,
             capabilities: AsyncCapabilityFlags {
+                job_intervals: false,
                 runtime_metrics: evidence.has_runtime_metrics,
                 poll_intervals: evidence.has_poll_intervals,
                 os_thread_attribution: evidence.has_os_threads,
@@ -163,6 +174,17 @@ impl AsyncInstrumentationInfo {
                 scheduling_delay: false,
                 wake_attribution: false,
             },
+        }
+    }
+
+    pub(super) fn include_rayon(&mut self, jobs: bool, mixed: bool) {
+        if mixed { "mixed" } else { "rayon" }.clone_into(&mut self.runtime);
+        self.coverage = AsyncCoverageKind::SelectedJobs;
+        self.capabilities.job_intervals = jobs;
+        self.capabilities.poll_intervals &= mixed;
+        self.capabilities.runtime_wide_task_observation = false;
+        if jobs {
+            self.instrumentation = AsyncInstrumentationKind::RayonJobs;
         }
     }
 
@@ -175,6 +197,7 @@ impl AsyncInstrumentationInfo {
             coverage: AsyncCoverageKind::RuntimeWide,
             tokio_unstable: true,
             capabilities: AsyncCapabilityFlags {
+                job_intervals: false,
                 runtime_metrics: false,
                 poll_intervals: false,
                 os_thread_attribution: has_os_threads,
@@ -194,6 +217,7 @@ impl AsyncInstrumentationInfo {
             coverage: AsyncCoverageKind::OsThreadsOnly,
             tokio_unstable: false,
             capabilities: AsyncCapabilityFlags {
+                job_intervals: false,
                 runtime_metrics: false,
                 poll_intervals: false,
                 os_thread_attribution: true,
@@ -215,17 +239,24 @@ impl AsyncInstrumentationInfo {
         let _ = writeln!(out, "runtime: {runtime}");
         let _ = writeln!(out, "instrumentation: {instrumentation}");
         let _ = writeln!(out, "coverage: {coverage}");
-        let _ = writeln!(out, "tokio unstable: {}", yes_no(self.tokio_unstable));
+        if runtime != "rayon" {
+            let _ = writeln!(out, "tokio unstable: {}", yes_no(self.tokio_unstable));
+        }
         let _ = writeln!(
             out,
             "runtime metrics: {}",
             yes_no(capabilities.runtime_metrics)
         );
-        let _ = writeln!(
-            out,
-            "poll intervals: {}",
-            yes_no(capabilities.poll_intervals)
-        );
+        if runtime != "rayon" {
+            let _ = writeln!(
+                out,
+                "poll intervals: {}",
+                yes_no(capabilities.poll_intervals)
+            );
+        }
+        if self.coverage == AsyncCoverageKind::SelectedJobs {
+            let _ = writeln!(out, "job intervals: {}", yes_no(capabilities.job_intervals));
+        }
         let _ = writeln!(
             out,
             "os thread attribution: {}",
@@ -263,6 +294,18 @@ impl AsyncInstrumentationInfo {
             );
         }
         match self.coverage {
+            AsyncCoverageKind::SchedulerEvents => {
+                warnings.push("Experimental scheduler counts cover observed rayon-core events. Worker indices are local to their pool.".to_owned());
+            }
+            AsyncCoverageKind::SelectedJobs => {
+                warnings.push("Rayon covers only instrumented jobs. Busy time includes waits inside those jobs. Queue depth counts pending external submissions through the wrapper. Only the optional scheduler trace observes parks and steals.".to_owned());
+                if self.runtime == "mixed" {
+                    warnings.push(
+                        "Tokio polls and Rayon jobs share one timeline. See the parallelism report for measured overlap when available."
+                            .to_owned(),
+                    );
+                }
+            }
             AsyncCoverageKind::SelectedFutures => warnings.push(
                 "only instrumented futures are recorded; third-party spawns are unattributed"
                     .to_owned(),
@@ -350,6 +393,7 @@ mod tests {
         assert_eq!(
             info.capabilities,
             AsyncCapabilityFlags {
+                job_intervals: false,
                 runtime_metrics: true,
                 poll_intervals: true,
                 os_thread_attribution: true,

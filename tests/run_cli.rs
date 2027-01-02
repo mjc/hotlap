@@ -654,7 +654,9 @@ fn assert_bpftrace_offcpu_probe(command: &hotlap::process::CommandSpec, forbidde
     assert!(program[1].contains("tracepoint:sched:sched_switch"));
     assert!(program[1].contains("cpid"));
     assert!(program[1].contains("nsecs"));
-    assert!(program[1].contains("sum((int64)"));
+    assert!(program[1].contains("$elapsed = (int64)(nsecs - @start[args->next_pid]);"));
+    assert!(program[1].contains("@offcpu[@stack[args->next_pid]] = sum($elapsed);"));
+    assert!(program[1].contains("@thread_offcpu[args->next_pid] = sum($elapsed);"));
     assert!(program[1].contains("kstack(perf)"));
 }
 

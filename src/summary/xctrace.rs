@@ -12,6 +12,8 @@ pub(crate) struct CpuSummary<'a> {
     #[serde(flatten)]
     folded: FoldedStackSummary,
     profile: Activity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rayon: Option<super::rayon::RayonProfileSummary>,
 }
 
 #[derive(Serialize)]
@@ -120,7 +122,13 @@ impl<'a> CpuSummary<'a> {
             native,
             folded,
             profile,
+            rayon: None,
         }
+    }
+
+    pub(crate) fn with_rayon(mut self, rayon: Option<super::rayon::RayonProfileSummary>) -> Self {
+        self.rayon = rayon;
+        self
     }
 
     pub(crate) fn text(&self) -> String {
@@ -142,6 +150,13 @@ impl<'a> CpuSummary<'a> {
                 "thread {} ({}): {} samples, {} {}, cores {:?}",
                 t.tid, t.comm, t.samples, t.weighted_samples, p.weight_unit, t.cpus
             );
+        }
+        if let Some(rayon) = &self.rayon {
+            text.push('\n');
+            text.push_str(&super::rayon::render_rayon_summary_text(
+                rayon,
+                p.weight_unit,
+            ));
         }
         text.push_str("Top stacks by weight\n");
         for s in self.folded.top_stacks.iter().take(20) {
